@@ -1,0 +1,365 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+
+namespace hf {
+
+// Bit-exact EXL3 mul1 (cb == 2) codebook constants from ExLlamaV3 codebook.cuh
+static constexpr uint32_t EXL3_MUL1_CONST  = 0x83DCD12Du;
+static constexpr uint32_t EXL3_MUL1_ACC    = 0x6400u;     // fp16 1024.0 .. 2047.0
+static constexpr uint32_t EXL3_MUL1_KINV2  = 0x1eee1eeeu; // fp16 0.00677 = 1/147.7
+static constexpr uint32_t EXL3_MUL1_KBIAS2 = 0xc931c931u; // fp16 -10.39
+static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) = 1/sqrt(128)
+
+#define HF_FSHF_IMM(dst, lo, hi, imm) \
+    asm("shf.r.wrap.b32 %0, %1, %2, " #imm ";" : "=r"(dst) : "r"(lo), "r"(hi))
+
+#define HF_BFE16_IMM(dst, src, imm) \
+    asm("bfe.u32 %0, %1, " #imm ", 16;" : "=r"(dst) : "r"(src))
+
+// Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
+__device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
+    uint32_t x0 = (w0 & 0xFFFFu) * EXL3_MUL1_CONST;
+    uint32_t x1 = (w1 & 0xFFFFu) * EXL3_MUL1_CONST;
+    uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
+    uint32_t sum1 = __dp4a(x1, 0x01010101u, EXL3_MUL1_ACC);
+    uint32_t h01  = __byte_perm(sum0, sum1, 0x5410u);
+    uint32_t ki   = EXL3_MUL1_KINV2;
+    uint32_t kb   = EXL3_MUL1_KBIAS2;
+    return __hfma2(*reinterpret_cast<const half2*>(&h01),
+                   *reinterpret_cast<const half2*>(&ki),
+                   *reinterpret_cast<const half2*>(&kb));
+}
+
+// Single-value EXL3 mul1 decode (used by PLE tail-biting ring dequant).
+__device__ __forceinline__ half decode_mul1_1(uint32_t w) {
+    uint32_t x = (w & 0xFFFFu) * EXL3_MUL1_CONST;
+    uint32_t sum = __dp4a(x, 0x01010101u, EXL3_MUL1_ACC);
+    uint16_t h16 = static_cast<uint16_t>(sum);
+    return __hfma(__ushort_as_half(h16), __ushort_as_half(0x1eee), __ushort_as_half(0xc931));
+}
+
+// Precomputed lane metadata for K=6 bit extraction (hoisted outside K-loop).
+struct Dq6LaneMeta {
+    uint32_t idx0, idx1, idx2, sh;
+    __device__ __forceinline__ explicit Dq6LaneMeta(int lane_id) {
+        idx2 = static_cast<uint32_t>(((48 * lane_id + 1583) >> 5) - 48);
+        idx1 = idx2 - 1u;
+        idx0 = idx1 ? (idx1 - 1u) : 47u;
+        sh   = (lane_id & 1) ? 0u : 16u;
+    }
+};
+
+// Decode 8 weights of a 16x16 EXL3 mul1 trellis tile for `lane_id` directly into
+// mma.sync.aligned.m16n8k16.row.col Operand-A registers of W^T (16 N-rows x 16 K-cols):
+//   a0 = frag0[0] (n=lane>>2,   k=(lane&3)*2..+1)
+//   a1 = frag1[0] (n=lane>>2+8, k=(lane&3)*2..+1)
+//   a2 = frag0[1] (n=lane>>2,   k=(lane&3)*2+8..+9)
+//   a3 = frag1[1] (n=lane>>2+8, k=(lane&3)*2+8..+9)
+// Zero shuffle / zero transpose required!
+// Zero-Smem register-shuffle K=4 decode: 1 coalesced 128-byte LDG across the warp + 1 warp shuffle!
+__device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a(
+    uint32_t b, // tile_u32[lane_id] loaded via coalesced LDG
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    uint32_t a = __shfl_sync(0xFFFFFFFFu, b, (lane_id + 31) & 31);
+    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_FSHF_IMM(s, b, a, 20);
+    // Reuse b_sh4 = b >> 4 so w4 uses single-instruction PRMT instead of SHF+SGXT!
+    uint32_t b_sh4 = b >> 4;
+    w7 = b & 0xFFFFu;
+    w6 = b_sh4 & 0xFFFFu;
+    w5 = __byte_perm(b, 0u, 0x7721u);
+    w4 = __byte_perm(b_sh4, 0u, 0x7721u);
+    w3 = b >> 16;
+    w2 = s & 0xFFFFu;
+    HF_BFE16_IMM(w1, s, 4);
+    w0 = __byte_perm(s, 0u, 0x7721u);
+
+    half2 f00 = decode_mul1_2(w0, w1);
+    half2 f01 = decode_mul1_2(w2, w3);
+    half2 f10 = decode_mul1_2(w4, w5);
+    half2 f11 = decode_mul1_2(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+// VarA Zero-Shuffle K=6 decode via direct L1 __ldg (0 __shfl_sync, 40 regs -> 48 warps/SM, 870 GB/s!)
+__device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    const Dq6LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    uint32_t u0 = __ldg(tile_ptr + m.idx0);
+    uint32_t u1 = __ldg(tile_ptr + m.idx1);
+    uint32_t u2 = __ldg(tile_ptr + m.idx2);
+    uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
+    uint32_t mid = __funnelshift_r(u1, u0, m.sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_FSHF_IMM(m0, lo, mid, 18);
+    w7 = lo & 0xFFFFu;
+    HF_BFE16_IMM(w6, lo, 6);
+    HF_BFE16_IMM(w5, lo, 12);
+    w4 = m0 & 0xFFFFu;
+    HF_BFE16_IMM(w3, m0, 6);
+    HF_BFE16_IMM(w2, m0, 12);
+    HF_BFE16_IMM(w1, mid, 4);
+    HF_BFE16_IMM(w0, mid, 10);
+
+    half2 f00 = decode_mul1_2(w0, w1);
+    half2 f01 = decode_mul1_2(w2, w3);
+    half2 f10 = decode_mul1_2(w4, w5);
+    half2 f11 = decode_mul1_2(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+// Zero-Smem register-shuffle K=6 decode: 48 u32s = 128B (lanes 0..31) + 64B (lanes 0..15)!
+__device__ __forceinline__ void dq8_mul1_6bit_reg_mma_a(
+    uint32_t w_lo, // tile_u32[lane_id]
+    uint32_t w_hi, // (lane_id < 16) ? tile_u32[32 + lane_id] : 0
+    const Dq6LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    auto fetch48 = [&](uint32_t idx) -> uint32_t {
+        uint32_t lo_val = __shfl_sync(0xFFFFFFFFu, w_lo, idx & 31u);
+        uint32_t hi_val = __shfl_sync(0xFFFFFFFFu, w_hi, idx & 15u);
+        return (idx < 32u) ? lo_val : hi_val;
+    };
+    uint32_t u0 = fetch48(m.idx0);
+    uint32_t u1 = fetch48(m.idx1);
+    uint32_t u2 = fetch48(m.idx2);
+    uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
+    uint32_t mid = __funnelshift_r(u1, u0, m.sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_FSHF_IMM(m0, lo, mid, 18);
+    w7 = lo & 0xFFFFu;
+    HF_BFE16_IMM(w6, lo, 6);
+    HF_BFE16_IMM(w5, lo, 12);
+    w4 = m0 & 0xFFFFu;
+    HF_BFE16_IMM(w3, m0, 6);
+    HF_BFE16_IMM(w2, m0, 12);
+    HF_BFE16_IMM(w1, mid, 4);
+    HF_BFE16_IMM(w0, mid, 10);
+
+    half2 f00 = decode_mul1_2(w0, w1);
+    half2 f01 = decode_mul1_2(w2, w3);
+    half2 f10 = decode_mul1_2(w4, w5);
+    half2 f11 = decode_mul1_2(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+__device__ __forceinline__ void dq8_mul1_4bit_mma_a(
+    const uint32_t* __restrict__ tile_u32,
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    // t_offset = lane_id << 3 -> i1 = lane_id
+    uint32_t i1 = static_cast<uint32_t>(lane_id);
+    uint32_t i0 = (i1 + 31u) & 31u;
+    uint32_t a = tile_u32[i0];
+    uint32_t b = tile_u32[i1];
+    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_FSHF_IMM(s, b, a, 20);
+    w7 = b & 0xFFFFu;
+    HF_BFE16_IMM(w6, b, 4);
+    HF_BFE16_IMM(w5, b, 8);
+    HF_BFE16_IMM(w4, b, 12);
+    HF_BFE16_IMM(w3, b, 16);
+    w2 = s & 0xFFFFu;
+    HF_BFE16_IMM(w1, s, 4);
+    HF_BFE16_IMM(w0, s, 8);
+
+    half2 f00 = decode_mul1_2(w0, w1);
+    half2 f01 = decode_mul1_2(w2, w3);
+    half2 f10 = decode_mul1_2(w4, w5);
+    half2 f11 = decode_mul1_2(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+__device__ __forceinline__ void dq8_mul1_6bit_mma_a(
+    const uint32_t* __restrict__ tile_u32,
+    const Dq6LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    uint32_t u0 = tile_u32[m.idx0];
+    uint32_t u1 = tile_u32[m.idx1];
+    uint32_t u2 = tile_u32[m.idx2];
+    uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
+    uint32_t mid = __funnelshift_r(u1, u0, m.sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    HF_FSHF_IMM(m0, lo, mid, 18);
+    w7 = lo & 0xFFFFu;
+    HF_BFE16_IMM(w6, lo, 6);
+    HF_BFE16_IMM(w5, lo, 12);
+    w4 = m0 & 0xFFFFu;
+    HF_BFE16_IMM(w3, m0, 6);
+    HF_BFE16_IMM(w2, m0, 12);
+    HF_BFE16_IMM(w1, mid, 4);
+    HF_BFE16_IMM(w0, mid, 10);
+
+    half2 f00 = decode_mul1_2(w0, w1);
+    half2 f01 = decode_mul1_2(w2, w3);
+    half2 f10 = decode_mul1_2(w4, w5);
+    half2 f11 = decode_mul1_2(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+// Also unpack directly to FragB layout (f00, f01, f10, f11) for Smem-staged prefill
+template <int K_BITS>
+__device__ __forceinline__ void dq8_mul1_fragb(
+    const uint32_t* __restrict__ tile_u32,
+    int lane_id,
+    const Dq6LaneMeta& m6,
+    half2& f00, half2& f01, half2& f10, half2& f11
+) {
+    uint32_t a0, a1, a2, a3;
+    if constexpr (K_BITS == 4) {
+        dq8_mul1_4bit_mma_a(tile_u32, lane_id, a0, a1, a2, a3);
+    } else {
+        dq8_mul1_6bit_mma_a(tile_u32, m6, a0, a1, a2, a3);
+    }
+    f00 = *reinterpret_cast<const half2*>(&a0);
+    f10 = *reinterpret_cast<const half2*>(&a1);
+    f01 = *reinterpret_cast<const half2*>(&a2);
+    f11 = *reinterpret_cast<const half2*>(&a3);
+}
+
+// Exact warp-level WHT-128 butterfly (32 threads x 4 floats = 128 elements),
+// matching ExLlamaV3 hadamard_inner.cuh bit-for-bit.
+__device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2, float& v3, int lane_id) {
+    // 4-element in-thread WHT
+    float s0 = v0 + v1;
+    float d0 = v0 - v1;
+    float s1 = v2 + v3;
+    float d1 = v2 - v3;
+    float h0 = s0 + s1;
+    float h1 = d0 + d1;
+    float h2 = s0 - s1;
+    float h3 = d0 - d1;
+
+    // 32-element across-warp WHT
+    #pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+        uint32_t i0 = __float_as_uint(h0);
+        uint32_t i1 = __float_as_uint(h1);
+        uint32_t i2 = __float_as_uint(h2);
+        uint32_t i3 = __float_as_uint(h3);
+        uint64_t p01 = static_cast<uint64_t>(i0) | (static_cast<uint64_t>(i1) << 32);
+        uint64_t p23 = static_cast<uint64_t>(i2) | (static_cast<uint64_t>(i3) << 32);
+        uint64_t q01 = __shfl_xor_sync(0xFFFFFFFFu, p01, stride);
+        uint64_t q23 = __shfl_xor_sync(0xFFFFFFFFu, p23, stride);
+        float q0 = __uint_as_float(static_cast<uint32_t>(q01 & 0xFFFFFFFFu));
+        float q1 = __uint_as_float(static_cast<uint32_t>(q01 >> 32));
+        float q2 = __uint_as_float(static_cast<uint32_t>(q23 & 0xFFFFFFFFu));
+        float q3 = __uint_as_float(static_cast<uint32_t>(q23 >> 32));
+        uint32_t sign_mask = (lane_id & stride) ? 0x80000000u : 0u;
+        h0 = __uint_as_float(i0 ^ sign_mask) + q0;
+        h1 = __uint_as_float(i1 ^ sign_mask) + q1;
+        h2 = __uint_as_float(i2 ^ sign_mask) + q2;
+        h3 = __uint_as_float(i3 ^ sign_mask) + q3;
+    }
+
+    v0 = h0 * WHT128_RSCALE;
+    v1 = h1 * WHT128_RSCALE;
+    v2 = h2 * WHT128_RSCALE;
+    v3 = h3 * WHT128_RSCALE;
+}
+
+// Inline PTX mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 (sm_80/sm_86 71-TFLOPS TF32!)
+__device__ __forceinline__ uint32_t f32_to_tf32_rna(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void mma_m16n8k8_f32_tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// Inline PTX mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// GA102 full-rate 142-TFLOPS mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+__device__ __forceinline__ void mma_m16n8k16_f16_f16(
+    uint32_t& d01, uint32_t& d23,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, "
+        "{%2, %3, %4, %5}, "
+        "{%6, %7}, "
+        "{%0, %1};\n"
+        : "+r"(d01), "+r"(d23)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// cp.async.cg.shared.global (16-byte global -> shared bypass L1)
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :: "r"(smem_addr), "l"(glob_ptr)
+    );
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N_WAIT>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+}
+
+} // namespace hf

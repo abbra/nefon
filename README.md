@@ -2,10 +2,17 @@
 
 By **catonooka**: [X / Twitter](https://x.com/catonooka) -
 [GitHub](https://github.com/catonooka) -
-[Hugging Face](https://huggingface.co/catonooka) (target quant, abliterated build:
+[Hugging Face](https://huggingface.co/catonooka) (Qwen3.8-27B target quant:
 [Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8),
 bf16 source:
-[Qwen3.8-27B-Heretic-Abliterated](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated)).
+[Qwen3.8-27B-Heretic-Abliterated](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated);
+Qwen4-35B-A3B target quant:
+[Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)).
+
+This repository contains two separate single-GPU EXL3 serving tracks:
+
+1. **`hyperfold/`** — Standalone C++20 / CUDA serving engine (`hyperfold-serve`, zero Python at runtime) for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ GPU (RTX 3090 / 4090 / 5090), with native OpenAI (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`) APIs. See [hyperfold/README.md](hyperfold/README.md) to build and serve.
+2. **`engine/`, `serve/`, `benches/`** — The original Python / [exllamav3](https://github.com/turboderp/exllamav3) v1.6.6 DSpine speculative decoding campaign and server for **Qwen3.8-27B EXL3 4.0bpw-h8** on a single RTX 3090 (documented below).
 
 Creative-prose and code decode speed for **Qwen3.8-27B EXL3 4.0bpw-h8 on a single
 RTX 3090**, drafted with **DSpine** (Tencent's parallel 5-layer drafter) - a full
@@ -99,11 +106,13 @@ n-gram hybrid as **static + hyb8 on prose** (+5-8%), EXL3 5.0bpw-h8 drafter quan
 ## Repository layout
 
 ```
-engine/    exllamav3 v1.6.6 campaign diff (one patch) + dspine.py / tree_engine.py
-benches/   every harness that produced a reported number, + raw result JSONs
-serve/     serve_prose.py - OpenAI-compatible server (stdlib only, no deps)
-REPORT.md  the deep report: paper vs rig, camp-by-camp ladder, laws, verdicts
-RESEARCH.md  sourced solutions to the four measured blockers (graphs, draft tail, SPS, trees)
+hyperfold/  Standalone C++20/CUDA server (hyperfold-serve) for Qwen4-35B-A3B EXL3 4.0bpw
+            (OpenAI + Anthropic Messages APIs; see hyperfold/README.md)
+engine/     exllamav3 v1.6.6 campaign diff (one patch) + dspine.py / tree_engine.py
+benches/    every harness that produced a reported number, + raw result JSONs
+serve/      serve_prose.py - OpenAI-compatible server (stdlib only, no deps)
+REPORT.md   the deep report: paper vs rig, camp-by-camp ladder, laws, verdicts
+RESEARCH.md sourced solutions to the four measured blockers (graphs, draft tail, SPS, trees)
 ```
 
 ## Quick start
@@ -147,18 +156,15 @@ the copies in `benches/results/`.
 
 ## Credits
 
-- **[turboderp](https://github.com/turboderp) and the exllamav3 contributors** - the
-  engine everything here runs on, including the in-tree dynamic-verification and
-  n-gram machinery this campaign tuned. The speed baseline (dense 42.4 t/s, the whole
-  verify path) is their work.
-- **Tencent's DSpine team** - the drafter architecture this project is built around:
-  [paper (arXiv 2609.36173)](https://arxiv.org/abs/2609.36173), [GitHub](https://github.com/Tencent/DSpine),
-  [HF drafter](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16). Our contribution
-  is the deployment-side campaign: quantizing the drafter to EXL3, the verification-width
-  and hybrid sweeps, and the negative results.
-- **z-lab** - DFlash2, used as the comparison lane throughout.
-- The target quant is published at
-  [catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8).
+- **[turboderp](https://github.com/turboderp) and the [exllamav3](https://github.com/turboderp/exllamav3) contributors** - the
+  EXL3 quantization format (`mul1` codebook, WHT-128 Hadamard transforms) and engine that the Qwen3.8-27B campaign runs on, and whose format specification and reference kernels `hyperfold/` implements natively in CUDA.
+- **Qwen Team (Alibaba Cloud)** - Qwen3.8-27B and Qwen4-35B-A3B model architectures.
+- **Tencent's DSpine & [AngelSlim](https://github.com/Tencent/AngelSlim) teams** - the DSpine drafter architecture ([paper (arXiv 2609.36173)](https://arxiv.org/abs/2609.36173), [GitHub](https://github.com/Tencent/DSpine), [HF drafter](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)) and AngelSpec / DFly speculative decoding lineage.
+- **[z-lab](https://github.com/z-lab/dflash)** - DFlash / DFlash2, used as the comparison lane and block-diffusion drafter inspiration.
+- **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [hyperfold/README.md#credits--acknowledgments](hyperfold/README.md#credits--acknowledgments) for full attribution.
+- Target EXL3 quants published at
+  [catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8) and
+  [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw).
 
 ## License
 
