@@ -12,6 +12,7 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
 - `libpcre2-dev` and `pkg-config` (`sudo apt install libpcre2-dev pkg-config`)
 - Host RAM: `>= 32 GiB` minimum (`>= 64 GiB` recommended if enabling `--tier2-kv` and prefix ring cache; optional 2 MB Linux HugePages improve host-to-GPU DMA throughput)
 - Model weights: Qwen4-35B-A3B EXL3 4.0bpw (`mul1` codebook), e.g. [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)
+- Optional adapters (PHOTON v3 `112 MiB` + DFly2 `116 MiB`): [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold)
 
 ## Build
 
