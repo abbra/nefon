@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 86)
 endif()
-project(hyperfold LANGUAGES C CXX CUDA)
+project(nefon LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,14 +19,14 @@ add_compile_options(
     "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo;--expt-relaxed-constexpr;-Xcompiler=-Wall,-Wno-unused-parameter>"
 )
 
-set(HYPERFOLD_INCLUDE_DIRS
+set(NEFON_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
     ${PCRE2_INCLUDE_DIRS}
 )
 
-set(HYPERFOLD_CORE_SOURCES
+set(NEFON_CORE_SOURCES
     csrc/runtime/arena_allocator.cu
     csrc/runtime/host_hugepage_dma.cu
     csrc/runtime/safetensors_loader.cpp
@@ -54,9 +54,9 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "--maxrregcount=128"
 )
 
-add_library(hyperfold_core STATIC ${HYPERFOLD_CORE_SOURCES})
-target_include_directories(hyperfold_core PUBLIC ${HYPERFOLD_INCLUDE_DIRS})
-target_link_libraries(hyperfold_core PUBLIC
+add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
+target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
+target_link_libraries(nefon_core PUBLIC
     CUDA::cudart
     CUDA::cuda_driver
     CUDA::cublas
@@ -64,5 +64,5 @@ target_link_libraries(hyperfold_core PUBLIC
     Threads::Threads
 )
 
-add_executable(hyperfold-serve csrc/server/main_serve.cpp)
-target_link_libraries(hyperfold-serve PRIVATE hyperfold_core)
+add_executable(nefon-serve csrc/server/main_serve.cpp)
+target_link_libraries(nefon-serve PRIVATE nefon_core)

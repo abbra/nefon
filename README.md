@@ -1,18 +1,41 @@
-# Dspine-senorita
+# Nefon
+
+*(Formerly `Dspine-senorita`)*
 
 By **catonooka**: [X / Twitter](https://x.com/catonooka) -
 [GitHub](https://github.com/catonooka) -
-[Hugging Face](https://huggingface.co/catonooka) (Qwen3.8-27B target quant:
-[Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8),
-bf16 source:
-[Qwen3.8-27B-Heretic-Abliterated](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated);
-Qwen4-35B-A3B target quant:
-[Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)).
+[Hugging Face](https://huggingface.co/catonooka)
 
 This repository contains two separate single-GPU EXL3 serving tracks:
 
-1. **`hyperfold/`** — Standalone C++20 / CUDA serving engine (`hyperfold-serve`, zero Python at runtime) for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ GPU (RTX 3090 / 4090 / 5090), with native OpenAI (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`) APIs. See [hyperfold/README.md](hyperfold/README.md) to build and serve.
+1. **`nefon/`** — Standalone C++20 / CUDA serving engine (`nefon-serve`, zero Python at runtime) for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ GPU (RTX 3090 / 4090 / 5090), with native OpenAI (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`) APIs, optional **PHOTON v3** 8× prefill compression (`112 MiB`), and optional **DFly2** speculative decoding (`116 MiB`). See [nefon/README.md](nefon/README.md) to build and serve.
 2. **`engine/`, `serve/`, `benches/`** — The original Python / [exllamav3](https://github.com/turboderp/exllamav3) v1.6.6 DSpine speculative decoding campaign and server for **Qwen3.8-27B EXL3 4.0bpw-h8** on a single RTX 3090 (documented below).
+
+## Where to Get the Models
+
+### Track 1: Nefon (`nefon/` — Qwen4-35B-A3B EXL3 4.0bpw)
+
+| Component | Required? | Size | Hugging Face Link |
+| :--- | :---: | :---: | :--- |
+| **Base Model** (Qwen4-35B-A3B EXL3 4.0bpw) | **Required** | ~30 GB | [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) |
+| **PHOTON v3 + DFly2 Adapters** (`photon_qwen4_adapter_v3.hfp` + `dfly2_qwen4_130m.hfd`) | Optional | ~230 MiB | [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold) |
+
+```bash
+# 1. Download base Qwen4-35B-A3B EXL3 4.0bpw weights
+hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
+  --local-dir ./models/qwen4-35b-a3b-exl3
+
+# 2. (Optional) Download PHOTON v3 (8x prefill) + DFly2 (speculative decode) adapters
+hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
+  --local-dir ./models/nefon-adapters
+```
+
+### Track 2: Legacy DSpine (`engine/`, `serve/`, `benches/` — Qwen3.8-27B)
+
+- **EXL3 4.0bpw-h8 target quant**: [catonooka/Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated-EXL3-4.0bpw-h8)
+- **BF16 source**: [catonooka/Qwen3.8-27B-Heretic-Abliterated](https://huggingface.co/catonooka/Qwen3.8-27B-Heretic-Abliterated)
+
+---
 
 Creative-prose and code decode speed for **Qwen3.8-27B EXL3 4.0bpw-h8 on a single
 RTX 3090**, drafted with **DSpine** (Tencent's parallel 5-layer drafter) - a full

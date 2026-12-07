@@ -1,6 +1,6 @@
 *.log
 __pycache__/
-hyperfold/build/
+nefon/build/
 *.hfd
 *.hfp
 *.bin

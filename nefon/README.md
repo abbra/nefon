@@ -1,8 +1,27 @@
-# HyperFold (`hyperfold-serve`)
+# Nefon (`nefon-serve`)
 
 Standalone C++20 / CUDA inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (zero Python at runtime).
 
 Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
+
+## Where to Get the Models
+
+1. **Base Model Weights (Required, ~30 GB)** — Qwen4-35B-A3B EXL3 4.0bpw (`mul1` codebook):
+   - Hugging Face: [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)
+   ```bash
+   hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
+     --local-dir ./models/qwen4-35b-a3b-exl3
+   ```
+
+2. **Optional Sidecar Adapters (~230 MiB total)** — Pre-distilled for Qwen4-35B-A3B:
+   - Hugging Face: [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold)
+     - `photon_qwen4_adapter_v3.hfp` (`112.46 MiB`) — **PHOTON v3 (`HFP5`)**: 8× prefill compression (`8.7K–14K tok/s` on 1× RTX 3090)
+     - `dfly2_qwen4_130m.hfd` (`116.14 MiB`) — **DFly2**: zero-KV-overhead speculative decoding draft head
+   ```bash
+   hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
+     --local-dir ./models/nefon-adapters
+   ```
+   Both adapters are **optional** and can be enabled independently (`--photon`, `--dfly2`).
 
 ## Requirements
 
@@ -11,13 +30,11 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
 - CMake `>= 3.24` and a C++20 compiler (`g++` or `clang++`)
 - `libpcre2-dev` and `pkg-config` (`sudo apt install libpcre2-dev pkg-config`)
 - Host RAM: `>= 32 GiB` minimum (`>= 64 GiB` recommended if enabling `--tier2-kv` and prefix ring cache; optional 2 MB Linux HugePages improve host-to-GPU DMA throughput)
-- Model weights: Qwen4-35B-A3B EXL3 4.0bpw (`mul1` codebook), e.g. [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)
-- Optional adapters (PHOTON v3 `112 MiB` + DFly2 `116 MiB`): [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold)
 
 ## Build
 
 ```bash
-cd hyperfold
+cd nefon
 
 # RTX 3090 (sm_86 — default)
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
@@ -28,26 +45,26 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j$(nproc)
 ```
 
-This produces `./build/hyperfold-serve`.
+This produces `./build/nefon-serve`.
 
 ## Quick Start
 
-### Basic launch (single RTX 3090, 24 GB)
+### Basic launch (single RTX 3090, 24 GB, no adapters)
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/hyperfold-serve \
-  --model /path/to/Qwen4-35B-A3B-EXL3-4.0bpw \
+CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+  --model ./models/qwen4-35b-a3b-exl3 \
   --host 0.0.0.0 \
   --port 8902
 ```
 
-### Full serving launch (with optional adapters and Tier-2 host KV)
+### Full serving launch (with PHOTON v3 + DFly2 adapters and Tier-2 host KV)
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/hyperfold-serve \
-  --model /path/to/Qwen4-35B-A3B-EXL3-4.0bpw \
-  --dfly2 /path/to/dfly2_drafter.hfd \
-  --photon /path/to/photon_adapter.hfp \
+CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+  --model ./models/qwen4-35b-a3b-exl3 \
+  --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
   --tier2-kv \
   --host 0.0.0.0 \
   --port 8902
@@ -58,8 +75,8 @@ CUDA_VISIBLE_DEVICES=0 ./build/hyperfold-serve \
 Pass `--vram-arena-mib 30720` to allocate the larger static VRAM arena (use `--no-prefix-ring` on hosts with tighter RAM):
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/hyperfold-serve \
-  --model /path/to/Qwen4-35B-A3B-EXL3-4.0bpw \
+CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+  --model ./models/qwen4-35b-a3b-exl3 \
   --vram-arena-mib 30720 \
   --no-prefix-ring \
   --host 0.0.0.0 \
