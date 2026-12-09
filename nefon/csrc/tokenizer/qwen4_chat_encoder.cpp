@@ -396,7 +396,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     {"type", "function"},
                     {"function", {
                         {"name", fn_name},
-                        {"arguments", args.dump()}
+                        {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}
                     }}
                 });
             }
@@ -409,7 +409,9 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
                         nlohmann::json args = j.contains("arguments") ? j["arguments"] : nlohmann::json::object();
-                        std::string args_str = args.is_string() ? args.get<std::string>() : args.dump();
+                        std::string args_str = args.is_string()
+                            ? args.get<std::string>()
+                            : args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         if (!fn_name.empty()) {
                             out_tool_calls.push_back({
                                 {"id", id_prefix + std::to_string(++call_idx)},

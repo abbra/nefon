@@ -379,18 +379,23 @@ std::string Qwen4Tokenizer::decode_one(int64_t id, bool skip_special_tokens) con
 std::string Utf8StreamDecoder::push(std::string_view bytes) {
     pending_.append(bytes.data(), bytes.size());
     size_t valid_end = 0;
-    const size_t n = pending_.size();
     size_t i = 0;
-    while (i < n) {
-        unsigned char c = static_cast<unsigned char>(pending_[i]);
+    while (i < pending_.size()) {
+        const unsigned char c = static_cast<unsigned char>(pending_[i]);
         size_t need = 1;
         if ((c & 0x80) == 0x00) need = 1;
         else if ((c & 0xE0) == 0xC0) need = 2;
         else if ((c & 0xF0) == 0xE0) need = 3;
         else if ((c & 0xF8) == 0xF0) need = 4;
-        else { ++i; valid_end = i; continue; } // stray continuation byte -> emit as-is
+        else {
+            // A stray continuation byte is not the start of anything. Emitting it put
+            // invalid UTF-8 into the response text, and the JSON serializer refused
+            // the whole reply (HTTP 500).
+            pending_.erase(i, 1);
+            continue;
+        }
 
-        if (i + need > n) break; // incomplete trailing codepoint -> hold in pending_
+        if (i + need > pending_.size()) break; // incomplete trailing codepoint -> hold in pending_
         i += need;
         valid_end = i;
     }
@@ -400,9 +405,10 @@ std::string Utf8StreamDecoder::push(std::string_view bytes) {
 }
 
 std::string Utf8StreamDecoder::flush() {
-    std::string out = std::move(pending_);
+    // push() only ever holds back an incomplete trailing codepoint. A generation that
+    // stopped in the middle of one leaves bytes that are not text: drop them.
     pending_.clear();
-    return out;
+    return std::string();
 }
 
 } // namespace hf
