@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,11 @@ namespace hf {
 struct ForwardDebugHooks {
     // Optional callback invoked at key checkpoints with (name, d_ptr_f32_or_f16, num_floats, is_f16)
     std::function<void(const char*, const void*, size_t, bool)> on_snap;
+};
+
+// Thrown from long prefill when the client of the current request has gone away.
+struct RequestCancelled : std::runtime_error {
+    RequestCancelled() : std::runtime_error("request cancelled: client disconnected") {}
 };
 
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
@@ -73,6 +79,9 @@ public:
     // or it is too large (`footprint` = prompt + max new tokens). Prefer GuestScope below.
     bool begin_guest(const int64_t* tokens, int M, int footprint);
     void end_guest();
+
+    // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
+    void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
 
     // Post-L2 PHOTON Prefill (Invariant 4):
     //   - N < photon_threshold (or adapter unloaded): falls back to exact 1x `forward_tokens`.
@@ -366,6 +375,8 @@ private:
     };
     SessionStash stash_;
     bool guest_ = false;
+    std::function<bool()> cancel_;
+    void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
     bool initialized_ = false;

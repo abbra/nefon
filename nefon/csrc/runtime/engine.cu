@@ -883,6 +883,7 @@ const float* HyperFoldEngine::forward_tokens(
     const float* last_logits_ptr = nullptr;
 
     while (offset < M) {
+        check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
         const bool is_last_chunk = (offset + chunk == M);
         const int past_len = kv_.seq_len;
@@ -1643,6 +1644,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     int pos = 0;
     while (pos < N_pre) {
+        check_cancel();
         const int win = std::min(MAX_WIN, N_pre - pos); // guaranteed multiple of 8!
         const int M_c = win / 8;
         const int kv_win_start = kv_.seq_len;
