@@ -701,6 +701,10 @@ def test_t7_routes(url, sizer, samples, target):
 
 def test_t8_guest(url, sizer, target):
     """A small unrelated request must not cost the session its state."""
+    health = json.loads(urllib.request.urlopen(url + "/health").read().decode())
+    if "session_resume" not in health.get("features", []):
+        return "MEASURE", {"error": "not exercised: session resume is off on this server "
+                                    "(--session-resume enables it and the guest requests with it)"}
     again = "\n\nState the three passkeys again, in the same format and nothing else."
     # Short enough for an exact prefill (no PHOTON): the case an in-place resume is made for.
     doc, needles = sizer.build(5000, [0.15, 0.50, 0.85], ["ALPHA", "BETA", "GAMMA"])
