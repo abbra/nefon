@@ -1,4 +1,7 @@
 #include "http_server.hpp"
+#ifndef NEFON_VERSION
+#define NEFON_VERSION "dev"
+#endif
 #define CPPHTTPLIB_TCP_NODELAY true
 #include "httplib.h"
 #include "json.hpp"
@@ -621,6 +624,16 @@ void OpenAiHttpServer::run() {
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "hyperfold-3090"},
+            {"version", NEFON_VERSION},
+#if defined(NEFON_USE_HIP)
+            {"backend", "hip"},
+#else
+            {"backend", "cuda"},
+#endif
+            // What this server can do beyond plain prefill and decode; clients may key off it.
+            {"features", nlohmann::json::array({"prefix_ring_capture", "session_resume", "guest", "cancel",
+                                                 "ngram_draft", "pin_system_prefix", "think_budget"})},
+            {"think_budget", cfg_.think_budget},
             {"model_id", cfg_.model_id},
             {"busy", busy_.load()},
             {"requests", req_count_.load()},

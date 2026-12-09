@@ -25,7 +25,11 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::runtime_error("Missing value for " + a);
             return argv[++i];
         };
-        if (a == "--model" || a == "-m") model_dir = next();
+        if (a == "--version") {
+            std::printf("nefon-serve %s\n", NEFON_VERSION);
+            return 0;
+        }
+        else if (a == "--model" || a == "-m") model_dir = next();
         else if (a == "--host") scfg.host = next();
         else if (a == "--port") scfg.port = std::stoi(next());
         else if (a == "--model-id") scfg.model_id = next();
