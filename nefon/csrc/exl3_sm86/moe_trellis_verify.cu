@@ -2067,6 +2067,22 @@ void moe_gate_up_m1_shared_first_kernel(
         const size_t kt_stride = static_cast<size_t>(N_TILES) * TILE_U32;
         const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * TILE_U32;
         Dq6LaneMeta m6(lane);
+#if defined(__HIP_PLATFORM_AMD__)
+        (void)valid_b;
+        const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+            const uint32_t b0 = __ldg(x_ptr0);
+            const uint32_t b1 = __ldg(x_ptr0 + 4);
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+            tile_ptr += kt_stride;
+            x_ptr0   += 8;
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+#else
         uint32_t p_lo = __ldg(tile_ptr + lane);
         uint32_t p_hi = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
         for (int kt = k_start; kt < k_end; ++kt) {
@@ -2087,6 +2103,7 @@ void moe_gate_up_m1_shared_first_kernel(
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             p_lo = n_lo_w; p_hi = n_hi_w; tile_ptr = nxt_ptr;
         }
+#endif
     } else {
         const int e = (job - 2) >> 1;
         const int is_up = job & 1;
@@ -2096,6 +2113,24 @@ void moe_gate_up_m1_shared_first_kernel(
         constexpr int TILE_U32 = 32;
         const size_t kt_stride = static_cast<size_t>(N_TILES) * TILE_U32;
         const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * TILE_U32;
+#if defined(__HIP_PLATFORM_AMD__)
+        (void)valid_b;
+        const uint32_t* tp_lane = tile_ptr + lane;
+        const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_tok + (k_start << 4) + k_off0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t p_lo = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
+            const uint32_t b0 = __ldg(x_ptr0);
+            const uint32_t b1 = __ldg(x_ptr0 + 4);
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+            tp_lane += kt_stride;
+            x_ptr0  += 8;
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+#else
         uint32_t p_lo = __ldg(tile_ptr + lane);
         for (int kt = k_start; kt < k_end; ++kt) {
             const uint32_t* nxt_ptr = tile_ptr + kt_stride;
@@ -2111,6 +2146,7 @@ void moe_gate_up_m1_shared_first_kernel(
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             p_lo = n_lo_w; tile_ptr = nxt_ptr;
         }
+#endif
     }
 
     if (tid_in_g == 0) {
@@ -2220,6 +2256,22 @@ void moe_down_m1_zero_smem_splitk_kernel(
         const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * TILE_U32;
         const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES_TOTAL + n_tile) * TILE_U32;
         Dq6LaneMeta m6(lane);
+#if defined(__HIP_PLATFORM_AMD__)
+        (void)valid_b;
+        const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_ptr + (k_start << 4) + k_off0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+            const uint32_t b0 = __ldg(x_ptr0);
+            const uint32_t b1 = __ldg(x_ptr0 + 4);
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+            tile_ptr += kt_stride;
+            x_ptr0   += 8;
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+#else
         uint32_t p_lo = __ldg(tile_ptr + lane);
         uint32_t p_hi = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
         for (int kt = k_start; kt < k_end; ++kt) {
@@ -2240,6 +2292,7 @@ void moe_down_m1_zero_smem_splitk_kernel(
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             p_lo = n_lo_w; p_hi = n_hi_w; tile_ptr = next_ptr;
         }
+#endif
     } else {
         const int eid = topk_ids[e_slot - 1];
         constexpr int TILE_U32 = 32;
@@ -2247,6 +2300,24 @@ void moe_down_m1_zero_smem_splitk_kernel(
             down_trellis + static_cast<size_t>(eid) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE);
         const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * TILE_U32;
         const uint32_t* tile_ptr = tr + (static_cast<size_t>(k_start) * N_TILES_TOTAL + n_tile) * TILE_U32;
+#if defined(__HIP_PLATFORM_AMD__)
+        (void)valid_b;
+        const uint32_t* tp_lane = tile_ptr + lane;
+        const uint32_t* x_ptr0 = reinterpret_cast<const uint32_t*>(x_ptr + (k_start << 4) + k_off0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t cur_w = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
+            const uint32_t b0 = __ldg(x_ptr0);
+            const uint32_t b1 = __ldg(x_ptr0 + 4);
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+            tp_lane += kt_stride;
+            x_ptr0  += 8;
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+#else
         uint32_t cur_w = __ldg(tile_ptr + lane);
         for (int kt = k_start; kt < k_end; ++kt) {
             const uint32_t* next_ptr = tile_ptr + kt_stride;
@@ -2262,6 +2333,7 @@ void moe_down_m1_zero_smem_splitk_kernel(
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             cur_w = nxt_w; tile_ptr = next_ptr;
         }
+#endif
     }
 
     if (tid_in_g == 0) {
@@ -3197,6 +3269,22 @@ static void launch_moe_shared_gate_up_swiglu_6bit(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+static inline bool prefer_single_stream_moe_hip() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static bool single_stream = []() {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            return (prop.integrated != 0 || prop.multiProcessorCount <= 16);
+        }
+        return false;
+    }();
+    return single_stream;
+#else
+    return false;
+#endif
+}
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
@@ -3208,7 +3296,7 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join
 ) {
-    if (M == 1 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr) {
+    if (M == 1 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr && !prefer_single_stream_moe_hip()) {
         // DUAL-STREAM M=1 MoE: 6-bpw Shared Expert overlaps 100% on stream_aux while stream_compute runs PURE 4-bpw Routed!
         ScratchBumpAllocator sb(scratch, 64ULL << 20);
         auto* router_partials = sb.alloc_typed<float>(2 * 257);
@@ -3291,7 +3379,7 @@ void launch_moe_decode_verify(
     }
 
     const int max_slots = M * 8;
-    const bool has_aux  = (stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool has_aux  = (stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr) && !prefer_single_stream_moe_hip();
     cudaStream_t sh_stream = has_aux ? stream_aux : stream;
 
     ScratchBumpAllocator sb(scratch, 64ULL << 20);
