@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include <cstdint>
@@ -6,6 +7,12 @@
 
 #include "arena_allocator.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
+
+namespace hf {
+void launch_qsa_select_top512_blocks(
+    const float* scores, int32_t* sel_blocks, int32_t* sel_counts,
+    int past_len, int M, int score_stride, cudaStream_t stream);
+}
 
 using namespace hf;
 
@@ -325,6 +332,102 @@ int main() {
         if (!p) return 5;
         arena.release();
         std::printf("[PASS=1] StaticGpuArena 64 MiB alloc/release\n");
+    }
+
+    // --- 7. QSA Top-512 radix selection parity (nb_q = 16384 = 64k ctx, ties + negatives) ---
+    {
+        constexpr int M = 4;
+        constexpr int NB = 16384;
+        constexpr int K = 512;
+        std::vector<float> h_scores(static_cast<size_t>(M) * NB, 0.0f);
+        uint32_t rng = 0x13579BDFu;
+        auto next_f = [&]() {
+            rng = rng * 1664525u + 1013904223u;
+            return (static_cast<float>(rng >> 8) / 16777216.0f) * 20.0f - 10.0f;
+        };
+        // Row 0: random positive & negative scores
+        for (int b = 0; b < NB; ++b) h_scores[0 * NB + b] = next_f();
+        // Row 1: heavy -1e30f masking + sparse scores
+        for (int b = 0; b < NB; ++b) {
+            h_scores[1 * NB + b] = (b % 17 == 0) ? (next_f() + 5.0f) : -1e30f;
+        }
+        // Row 2: intentional ties across the 512th boundary (300 > 7.5f, 600 == 7.5f, rest < 7.5f)
+        for (int b = 0; b < NB; ++b) h_scores[2 * NB + b] = -5.0f + (b % 100) * 0.01f;
+        for (int i = 0; i < 300; ++i) h_scores[2 * NB + (i * 53) % NB] = 10.0f + i * 0.01f;
+        for (int i = 0; i < 600; ++i) {
+            int idx = (i * 23 + 7) % NB;
+            if (h_scores[2 * NB + idx] < 7.5f) h_scores[2 * NB + idx] = 7.5f;
+        }
+        // Row 3: all identical scores
+        for (int b = 0; b < NB; ++b) h_scores[3 * NB + b] = 3.14159f;
+
+        float* d_scores = nullptr;
+        int32_t* d_sel = nullptr;
+        int32_t* d_cnt = nullptr;
+        (void)cudaMalloc(&d_scores, h_scores.size() * sizeof(float));
+        (void)cudaMalloc(&d_sel, static_cast<size_t>(M) * K * sizeof(int32_t));
+        (void)cudaMalloc(&d_cnt, M * sizeof(int32_t));
+        (void)cudaMemcpy(d_scores, h_scores.data(), h_scores.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        // past_len = NB * 4 - 1 so abs_pos = NB * 4 - 1 + m -> (abs_pos + 1) >> 2 >= NB, clamped to score_stride = NB
+        launch_qsa_select_top512_blocks(d_scores, d_sel, d_cnt, NB * 4 - 1, M, NB, nullptr);
+        (void)cudaDeviceSynchronize();
+
+        std::vector<int32_t> h_sel(static_cast<size_t>(M) * K, -1);
+        std::vector<int32_t> h_cnt(M, 0);
+        (void)cudaMemcpy(h_sel.data(), d_sel, h_sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h_cnt.data(), d_cnt, h_cnt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        (void)cudaFree(d_scores);
+        (void)cudaFree(d_sel);
+        (void)cudaFree(d_cnt);
+
+        int failures = 0;
+        for (int m = 0; m < M; ++m) {
+            if (h_cnt[m] != K) {
+                std::printf("[FAIL] top512 row %d count=%d != %d\n", m, h_cnt[m], K);
+                ++failures;
+                continue;
+            }
+            // Build CPU reference: sort by (score desc, block asc), take top K, then sort selected blocks asc
+            std::vector<int32_t> ref_idx(NB);
+            for (int b = 0; b < NB; ++b) ref_idx[b] = b;
+            const float* row = h_scores.data() + static_cast<size_t>(m) * NB;
+            std::partial_sort(ref_idx.begin(), ref_idx.begin() + K, ref_idx.end(),
+                [&](int32_t a, int32_t b) {
+                    if (row[a] != row[b]) return row[a] > row[b];
+                    return a < b;
+                });
+            ref_idx.resize(K);
+            std::sort(ref_idx.begin(), ref_idx.end());
+
+            // Check exact set match (including deterministic lowest-index tie-breaking)
+            std::vector<int32_t> got_idx(h_sel.begin() + m * K, h_sel.begin() + (m + 1) * K);
+            if (m < 2) {
+                // Distinct threshold: Pass 1 single-pass compaction must be strictly ascending
+                for (int i = 1; i < K; ++i) {
+                    if (got_idx[i] <= got_idx[i - 1]) {
+                        std::printf("[FAIL] top512 row %d not strictly ascending at %d: %d <= %d\n",
+                                    m, i, got_idx[i], got_idx[i - 1]);
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+            std::sort(got_idx.begin(), got_idx.end());
+            for (int i = 0; i < K; ++i) {
+                if (got_idx[i] != ref_idx[i]) {
+                    std::printf("[FAIL] top512 row %d pos %d: got blk=%d (%.6f), exp blk=%d (%.6f)\n",
+                                m, i, got_idx[i],
+                                (got_idx[i] >= 0 && got_idx[i] < NB) ? row[got_idx[i]] : -999.f,
+                                ref_idx[i], row[ref_idx[i]]);
+                    ++failures;
+                    break;
+                }
+            }
+        }
+        std::printf("[PASS=%d] qsa_select_top512_blocks (nb_q=%d, 4 rows incl. ties & masks)\n",
+                    failures == 0, NB);
+        if (failures != 0) return 7;
     }
 
     std::printf("ALL HIP PRIMITIVE PARITY TESTS PASSED!\n");

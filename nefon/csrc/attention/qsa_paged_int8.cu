@@ -867,9 +867,142 @@ void qsa_select_top512_blocks_kernel(
         return;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Order-preserving IEEE-754 float -> uint32 radix key (valid for all finite +/- floats).
+    auto f32_to_ord = [](float f) -> uint32_t {
+        uint32_t u = __float_as_uint(f);
+        uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+        return u ^ mask;
+    };
+    auto ord_to_f32 = [](uint32_t k) -> float {
+        uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+        return __uint_as_float(k ^ mask);
+    };
+
+    const float* g_row = scores + static_cast<size_t>(m) * score_stride;
+
+    // 3-pass 11+11+10-bit radix Top-512 in 8 KiB LDS (works at ANY context length 2k..512k
+    // with 4 global reads instead of 30 DRAM passes when nb_q > 8192, and 4x CTA occupancy!).
+    __shared__ uint32_t s_hist[2048];
+    __shared__ float    s_max_red[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_done;
+
+    // Pass 1: top 11 bits [31:21] (2048 bins) + max score
+    #pragma unroll
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+
+    float lmax = -1e30f;
+    for (int b = tid; b < nb_q; b += 256) {
+        const float v = __ldg(g_row + b);
+        if (v > lmax) lmax = v;
+        const uint32_t key = f32_to_ord(v);
+        atomicAdd(&s_hist[key >> 21], 1u);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_down_sync(0xFFFFFFFFu, lmax, off));
+    if ((tid & 31) == 0) s_max_red[tid >> 5] = lmax;
+    __syncthreads();
+
+    if (tid == 0) {
+        float mx = s_max_red[0];
+        for (int i = 1; i < 8; ++i) mx = fmaxf(mx, s_max_red[i]);
+        s_max_red[0] = mx;
+
+        uint32_t acc = 0u;
+        uint32_t bkt = 0u;
+        for (int i = 2047; i >= 0; --i) {
+            const uint32_t c = s_hist[i];
+            if (acc + c >= static_cast<uint32_t>(KSEL)) {
+                bkt = static_cast<uint32_t>(i);
+                break;
+            }
+            acc += c;
+        }
+        s_prefix = bkt << 21;
+        s_rem    = static_cast<uint32_t>(KSEL) - acc;
+        s_done   = (s_hist[bkt] == s_rem && acc + s_hist[bkt] == static_cast<uint32_t>(KSEL)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    // Pass 2: middle 11 bits [20:10] (2048 bins)
+    if (s_done == 0u) {
+        const uint32_t p1 = s_prefix;
+        #pragma unroll
+        for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+
+        for (int b = tid; b < nb_q; b += 256) {
+            const uint32_t key = f32_to_ord(__ldg(g_row + b));
+            if ((key & 0xFFE00000u) == p1) {
+                atomicAdd(&s_hist[(key >> 10) & 2047u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            uint32_t bkt = 0u;
+            const uint32_t rem = s_rem;
+            for (int i = 2047; i >= 0; --i) {
+                const uint32_t c = s_hist[i];
+                if (acc + c >= rem) {
+                    bkt = static_cast<uint32_t>(i);
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = p1 | (bkt << 10);
+            s_rem    = rem - acc;
+            s_done   = (s_hist[bkt] == s_rem) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+
+    // Pass 3: bottom 10 bits [9:0] (1024 bins) -> 100% bit-exact 32-bit float threshold!
+    if (s_done == 0u) {
+        const uint32_t p2 = s_prefix;
+        #pragma unroll
+        for (int i = tid; i < 1024; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+
+        for (int b = tid; b < nb_q; b += 256) {
+            const uint32_t key = f32_to_ord(__ldg(g_row + b));
+            if ((key & 0xFFFFFC00u) == p2) {
+                atomicAdd(&s_hist[key & 1023u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            uint32_t bkt = 0u;
+            const uint32_t rem = s_rem;
+            for (int i = 1023; i >= 0; --i) {
+                const uint32_t c = s_hist[i];
+                if (acc + c >= rem) {
+                    bkt = static_cast<uint32_t>(i);
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = p2 | bkt;
+            s_done   = (s_hist[bkt] == (rem - acc)) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh_key = s_prefix;
+    const bool exact_ge = (s_done != 0u);
+    const float thresh = ord_to_f32(thresh_key);
+    const float max_val = s_max_red[0];
+    const float* row = g_row;
+#else
+    const float* g_row = scores + static_cast<size_t>(m) * score_stride;
     // Cache scores in Smem when nb_q <= 8192 (<= 32K ctx) so all binary-search + compaction passes hit Smem!
     __shared__ float s_sc[8192];
-    const float* g_row = scores + static_cast<size_t>(m) * score_stride;
     const bool use_smem = (nb_q <= 8192);
     float lmin = 1e30f, lmax = -1e30f;
     if (use_smem) {
@@ -924,6 +1057,8 @@ void qsa_select_top512_blocks_kernel(
         else hi = mid;
     }
     const float thresh = hi;
+    const float max_val = s_max[0];
+#endif
 
     // Deterministic ascending-order compaction (ZERO atomicAdd reordering -> 100% deterministic + monotonic KV reads!)
     __shared__ uint32_t s_warp_cnt[8];
@@ -936,13 +1071,19 @@ void qsa_select_top512_blocks_kernel(
     const int lane = tid & 31;
     const uint32_t lane_mask = (1u << lane) - 1u;
 
-    // Pass 1: strictly > thresh in ascending block order
+    // Pass 1: strictly > thresh (or >= thresh_key when exact_ge on HIP) in ascending block order
     const bool do_probe = (probe_blk_excess != nullptr && m >= probe_m_start);
     const int lazy_max_b = (d_lazy_max_blk != nullptr) ? *d_lazy_max_blk : 0;
-    const float inv_span = 1.0f / fmaxf(s_max[0] - thresh, 1e-4f);
+    const float inv_span = 1.0f / fmaxf(max_val - thresh, 1e-4f);
     for (int blk_base = 0; blk_base < nb_q; blk_base += 256) {
         const int b = blk_base + tid;
+#if defined(__HIP_PLATFORM_AMD__)
+        const bool keep = (b < nb_q) && (exact_ge
+            ? (f32_to_ord(__ldg(row + b)) >= thresh_key)
+            : (f32_to_ord(__ldg(row + b)) > thresh_key));
+#else
         const bool keep = (b < nb_q) && (row[b] > thresh);
+#endif
         const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
         const uint32_t w_off = __popc(mask & lane_mask);
         if (lane == 0) s_warp_cnt[warp] = __popc(mask);
@@ -975,7 +1116,11 @@ void qsa_select_top512_blocks_kernel(
     if (s_base < static_cast<uint32_t>(KSEL)) {
         for (int blk_base = 0; blk_base < nb_q; blk_base += 256) {
             const int b = blk_base + tid;
+#if defined(__HIP_PLATFORM_AMD__)
+            const bool keep = (b < nb_q) && (f32_to_ord(__ldg(row + b)) == thresh_key);
+#else
             const bool keep = (b < nb_q) && (row[b] <= thresh && row[b] >= lo - 1e-6f);
+#endif
             const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
             const uint32_t w_off = __popc(mask & lane_mask);
             if (lane == 0) s_warp_cnt[warp] = __popc(mask);
@@ -2473,6 +2618,20 @@ void launch_qsa_forward(
         }
         launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
     }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_qsa_select_top512_blocks(
+    const float* scores,
+    int32_t* sel_blocks,
+    int32_t* sel_counts,
+    int past_len,
+    int M,
+    int score_stride,
+    cudaStream_t stream
+) {
+    qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
+        scores, sel_blocks, sel_counts, past_len, nullptr, M, score_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
