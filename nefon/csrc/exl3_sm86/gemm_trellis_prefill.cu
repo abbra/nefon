@@ -69,11 +69,19 @@ void exl3_prefill_gemm_142t_kernel(
     };
     __shared__ SharedMem smem;
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    wmma_fv8_t wacc[4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        wacc[ni] = wmma_fv8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+#else
     float acc[WN_TILES][4];
     #pragma unroll
     for (int ni = 0; ni < WN_TILES; ++ni) {
         acc[ni][0] = 0.0f; acc[ni][1] = 0.0f; acc[ni][2] = 0.0f; acc[ni][3] = 0.0f;
     }
+#endif
 
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int n_tiles_total = N >> 4;
@@ -167,6 +175,23 @@ void exl3_prefill_gemm_142t_kernel(
         cp_async_wait<0>();
         __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        // 3. Native RDNA3 / RDNA3.5 / RDNA4 Wave32 16x16x16 FP16->FP32 WMMA over BK=64!
+        const int l16 = lane_id & 15;
+        const int hi  = lane_id >> 4;
+        const int ar  = warp_m * 16 + l16;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_base = ks * 16;
+            const wmma_hv_t fa = ld_wmma_hv(&smem.gemm.A[ar][k_base], hi);
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int br = warp_n * 64 + ni * 16 + l16;
+                const wmma_hv_t fb = ld_wmma_hv(&smem.gemm.B[br][k_base], hi);
+                wacc[ni] = wmma_f16_f32_16x16x16(fa, fb, wacc[ni]);
+            }
+        }
+#else
         // 3. Full-rate GA102 142-TFLOPS FP16-accum MMA over BK=64 (4 k16 steps), then FP32 promote!
         uint32_t h01[WN_TILES], h23[WN_TILES];
         #pragma unroll
@@ -199,6 +224,7 @@ void exl3_prefill_gemm_142t_kernel(
             acc[ni][0] += f01.x; acc[ni][1] += f01.y;
             acc[ni][2] += f23.x; acc[ni][3] += f23.y;
         }
+#endif
         __syncthreads();
     }
 
@@ -210,6 +236,19 @@ void exl3_prefill_gemm_142t_kernel(
     const float sv0 = __low2float(s0), sv1 = __high2float(s0);
     const float sv2 = __low2float(s1), sv3 = __high2float(s1);
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    const int ep_l16 = lane_id & 15;
+    const int ep_hi  = lane_id >> 4;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const int c = warp_n * 64 + ni * 16 + ep_l16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = warp_m * 16 + wmma_acc_row(i, ep_hi);
+            smem.ep[r][c] = wacc[ni][i];
+        }
+    }
+#else
     const int r0 = warp_m * 16 + group_id;
     const int r1 = r0 + 8;
     #pragma unroll
@@ -220,6 +259,7 @@ void exl3_prefill_gemm_142t_kernel(
         smem.ep[r1][c0]     = acc[ni][2];
         smem.ep[r1][c0 + 1] = acc[ni][3];
     }
+#endif
     __syncthreads();
 
     #pragma unroll
