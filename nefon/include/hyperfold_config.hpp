@@ -108,7 +108,11 @@ struct EngineRuntimeConfig {
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;
     int photon_threshold = 8192;         // Exact 1x if N <= 4096, PHOTON if N >= 8192
-    int photon_front_exact = 8192;       // Protected Exact 1x Front Anchor (covers <tools> + system prompt)
+    // Tokens at the start of a PHOTON prompt kept exact (system prompt, tool schemas).
+    // 512 is what the engine always used: cold prefill costs nothing extra. Raise it to
+    // 2048-10240 when cold turns must see a large <tools> block exactly; a cache-hit
+    // turn does not depend on it.
+    int photon_front_exact = 512;
 };
 
 } // namespace hf

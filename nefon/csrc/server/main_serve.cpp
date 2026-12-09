@@ -47,10 +47,11 @@ int main(int argc, char** argv) {
                         "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                         "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                         "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
-                        "[--photon-front-exact 8192] [--photon-mode-b] "
+                        "[--photon-front-exact 512] [--photon-mode-b] "
                         "[--vram-kv-cap <tok>] [--max-context <tok>]\n");
             return 0;
         }
+        else std::fprintf(stderr, "warning: unknown flag ignored: %s\n", a.c_str());
     }
 
     if (model_dir.empty()) {
