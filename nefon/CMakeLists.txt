@@ -87,6 +87,11 @@ if(BUILD_TESTING)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
     set_tests_properties(prefix_ring_cache PROPERTIES LABELS "gpu")
 
+    # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
+    add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
+    target_include_directories(test_photon_prefix_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME photon_prefix_layout COMMAND test_photon_prefix_layout)
+
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added
     # the API; checks for a missing feature report SKIP instead of failing.

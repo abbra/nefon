@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "photon_prefix_layout.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -1333,8 +1334,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     // ------------------------------------------------------------------
     int eff_start = start_offset;
     if (!cfg_.photon_mode_b) {
-        const int sink_target = std::max(512, (cfg_.photon_front_exact / 16) * 16);
-        if (eff_start < sink_target && (total_M - sink_target) >= 2048) {
+        const int sink_target = photon_front_anchor_target(cfg_.photon_front_exact, total_M);
+        if (eff_start < sink_target) {
             Hash128 h_front{};
             if (prefix_ring_.enabled()) {
                 for (int b = 0; b + PrefixRingCache::BLOCK_TOKENS <= eff_start; b += PrefixRingCache::BLOCK_TOKENS) {
@@ -1366,13 +1367,14 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     // Invariant 4 (PHOTON v3): L0 -> L1.ple -> L1 -> L2 run at EXACT 1x resolution.
     // Partition N_pre as a multiple of 48 (6 x C=8 chunks = 12 QSA blocks -> gap-free 48-tok refresh tiles!)
     // leaving trailing N_tail >= 2,304 tokens when PrefixRing is enabled so a 2,048-boundary falls inside exact tail.
-    const int align_unit = (!cfg_.photon_mode_b && eff_start >= 16) ? 48 : 8;
-    const int min_tail   = (prefix_ring_.enabled() && !cfg_.photon_mode_b) ? 2304 : 1024;
+    const PhotonSplit split = photon_split_prefix(M, eff_start, cfg_.photon_mode_b, prefix_ring_.enabled());
+    const int align_unit = split.align_unit;
+    const int min_tail   = split.min_tail;
     if (M <= min_tail) {
         return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
     }
-    const int N_pre  = align_unit * ((M - min_tail) / align_unit);
-    const int N_tail = M - N_pre;
+    const int N_pre  = split.n_pre;
+    const int N_tail = split.n_tail;
     if (N_pre <= 0) {
         return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
     }
@@ -1572,8 +1574,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     if (N_tail_pre > 0) {
         const int tail_start = eff_start + N_pre;
         const int tail_end   = tail_start + N_tail_pre;
-        const int last_b     = (tail_end / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
-        if (prefix_ring_.enabled() && last_b >= tail_start && last_b < total_M && last_b <= kv_.max_tokens) {
+        const int last_b     = photon_tail_leaf_boundary(tail_start, tail_end, total_M, PrefixRingCache::BLOCK_TOKENS);
+        if (prefix_ring_.enabled() && last_b > 0 && last_b <= kv_.max_tokens) {
             if (last_b > tail_start) {
                 forward_tokens(full_tokens + tail_start, last_b - tail_start, /*compute_logits=*/false, nullptr);
             }
