@@ -206,6 +206,14 @@ Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count
     return out;
 }
 
+Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks) {
+    Hash128 h{};
+    for (int b = 0; b < n_blocks; ++b) {
+        h = blake3_128_chain(h, tokens + static_cast<size_t>(b) * BLOCK_TOKENS, BLOCK_TOKENS);
+    }
+    return h;
+}
+
 void PrefixRingCache::init(void* hugepage_base, size_t total_bytes) {
     clear();
     if (!hugepage_base || total_bytes < KV_CHUNK_BYTES + STATE_TOTAL_BYTES) {
@@ -279,7 +287,8 @@ int PrefixRingCache::restore_prefix(
     QsaPagedKvCache& kv,
     void* gpu_scratch,
     cudaStream_t stream_dma,
-    cudaStream_t stream_compute
+    cudaStream_t stream_compute,
+    LeafInfo* out_info
 ) const {
     if (!enabled_) return 0;
     auto it = entries_.find(target_hash);
@@ -357,7 +366,34 @@ int PrefixRingCache::restore_prefix(
     kv.seq_len = leaf.prefix_len;
     state.ple_last_ids[0] = leaf.ple_last_ids[0];
     state.ple_last_ids[1] = leaf.ple_last_ids[1];
+    if (out_info) {
+        out_info->comp_start = leaf.comp_start;
+        out_info->comp_end   = leaf.comp_end;
+        out_info->n_tiles    = std::min(leaf.n_tiles, MAX_LEAF_TILES);
+        for (int i = 0; i < out_info->n_tiles; ++i) out_info->tiles[i] = leaf.tiles[i];
+    }
     return leaf.prefix_len;
+}
+
+void PrefixRingCache::attach_tiles(const Hash128& leaf_hash, const std::vector<int>& sorted_tiles) {
+    if (!enabled_) return;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return;
+    ImprintEntry& e = it->second;
+    e.n_tiles = std::min(static_cast<int>(sorted_tiles.size()), MAX_LEAF_TILES);
+    for (int i = 0; i < e.n_tiles; ++i) e.tiles[i] = sorted_tiles[static_cast<size_t>(i)];
+}
+
+bool PrefixRingCache::copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const {
+    if (!enabled_ || dst_gpu == nullptr) return false;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return false;
+    const ImprintEntry& e = it->second;
+    if (e.state_slot < 0 || e.state_slot >= num_state_slots_ || state_slot_gen_[e.state_slot] != e.state_gen) return false;
+    const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(e.state_slot) * STATE_TOTAL_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, st_src, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
 }
 
 void PrefixRingCache::capture_boundary(
@@ -367,7 +403,9 @@ void PrefixRingCache::capture_boundary(
     const DualSlotRecurrentState& state,
     const QsaPagedKvCache& kv,
     void* gpu_scratch,
-    cudaStream_t stream_compute
+    cudaStream_t stream_compute,
+    int comp_start,
+    int comp_end
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     if (prefix_len > kv.max_tokens) return; // Tier-2 cold KV chunks stay outside VRAM ring
@@ -435,6 +473,8 @@ void PrefixRingCache::capture_boundary(
     e.kv_gen = kv_gen;
     e.ple_last_ids[0] = state.ple_last_ids[0];
     e.ple_last_ids[1] = state.ple_last_ids[1];
+    e.comp_start = comp_start;
+    e.comp_end   = comp_end;
     entries_[boundary_hash] = e;
 }
 
@@ -477,8 +517,21 @@ void PrefixRingCache::capture_kv_only_boundary(
     e.hash = boundary_hash;
     e.parent_hash = parent_hash;
     e.prefix_len = prefix_len;
-    e.state_slot = -1;
-    e.state_gen = 0;
+    // An existing entry keeps its imprint: this call only replaces an evicted KV chunk,
+    // and a leaf that was a restore point must stay one.
+    if (existing != entries_.end()) {
+        e.state_slot    = existing->second.state_slot;
+        e.state_gen     = existing->second.state_gen;
+        e.comp_start    = existing->second.comp_start;
+        e.comp_end      = existing->second.comp_end;
+        e.n_tiles       = existing->second.n_tiles;
+        std::memcpy(e.tiles, existing->second.tiles, sizeof(e.tiles));
+        e.ple_last_ids[0] = existing->second.ple_last_ids[0];
+        e.ple_last_ids[1] = existing->second.ple_last_ids[1];
+    } else {
+        e.state_slot = -1;
+        e.state_gen  = 0;
+    }
     e.kv_slot = kv_slot;
     e.kv_gen = kv_gen;
     entries_[boundary_hash] = e;

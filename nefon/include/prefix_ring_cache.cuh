@@ -70,21 +70,52 @@ public:
     // Find the longest cached prefix strictly shorter than `total_len` (aligned to 2,048 tokens)
     // whose recurrent state AND entire chain of ancestor KV chunks are still intact in the ring.
     // Returns matched prefix length (0 if miss) and populates `out_hash`.
+    // Most exact tiles a leaf can remember (Stage 3b picks at most 36, lazy bursts add more).
+    static constexpr int MAX_LEAF_TILES = 64;
+
+    // What a restored leaf knows about the prefix it was written for.
+    struct LeafInfo {
+        // Token range that a Post-L2 PHOTON prefill left compressed in front of this
+        // leaf [comp_start, comp_end). Both 0 when an exact prefill wrote the leaf.
+        int comp_start = 0;
+        int comp_end   = 0;
+        // 48-token tiles of that range the cold prefill made exact in front of the leaf
+        // (tile t starts at comp_start + 48 * t), ascending and unique. A restore replays
+        // them: the entry's KV chunks were packed before the cold span refresh ran.
+        int n_tiles = 0;
+        int tiles[MAX_LEAF_TILES];
+    };
+
+    // Remember the exact tiles in front of a leaf (ascending, clamped to MAX_LEAF_TILES).
+    // No-op for an unknown leaf.
+    void attach_tiles(const Hash128& leaf_hash, const std::vector<int>& sorted_tiles);
+
+    // Hash of the first `n_blocks` 2,048-token blocks of `tokens`: the key of that boundary.
+    static Hash128 chain_hash(const int64_t* tokens, int n_blocks);
+
     int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash) const;
 
     // Restore matched prefix (`out_hash`) from Host HugePages -> GPU VRAM (double-buffered DMA + GPU scatter).
     // Returns restored prefix length in tokens (0 if entry was invalidated).
+    // `out_info` receives the leaf's compressed range when the restore succeeds.
     int restore_prefix(
         const Hash128& target_hash,
         DualSlotRecurrentState& state,
         QsaPagedKvCache& kv,
         void* gpu_scratch,
         cudaStream_t stream_dma,
-        cudaStream_t stream_compute
+        cudaStream_t stream_compute,
+        LeafInfo* out_info = nullptr
     ) const;
+
+    // Copy the 30-layer FP32 GDN state (60 MiB) of the imprint at `leaf_hash` to
+    // `dst_gpu`. Returns false when the entry is gone or its imprint was evicted.
+    bool copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const;
 
     // Capture a newly completed 2,048-token boundary `[prefix_len - 2048 .. prefix_len - 1]`
     // into the HugePage ring (packs the 22.5 MiB KV chunk + 61.56 MiB recurrent state via async D2H).
+    // `comp_start`/`comp_end` record the compressed range in front of the leaf (see LeafInfo);
+    // a capture that continues a restored PHOTON leaf passes the same range on.
     void capture_boundary(
         const Hash128& parent_hash,
         const Hash128& boundary_hash,
@@ -92,7 +123,9 @@ public:
         const DualSlotRecurrentState& state,
         const QsaPagedKvCache& kv,
         void* gpu_scratch,
-        cudaStream_t stream_compute
+        cudaStream_t stream_compute,
+        int comp_start = 0,
+        int comp_end = 0
     );
 
     // Capture ONLY the 22.5 MiB QSA KV chunk at `[prefix_len - 2048 .. prefix_len - 1]`
@@ -115,6 +148,10 @@ private:
         uint64_t state_gen = 0;
         int kv_slot = -1;
         uint64_t kv_gen = 0;
+        int comp_start = 0; // compressed range in front of this leaf (0 / 0 = exact prefill)
+        int comp_end   = 0;
+        int n_tiles    = 0; // exact tiles of that range (see LeafInfo)
+        int tiles[MAX_LEAF_TILES] = {};
         int64_t ple_last_ids[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
     };
 

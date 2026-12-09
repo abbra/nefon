@@ -10,6 +10,9 @@
 //   4. Eviction: a dead state slot drops that restore point only. A dead HEAD chunk
 //      drops the whole chain while its other chunks are still live.
 //   5. Guards: misaligned or oversized captures must be no-ops.
+//   6. What a leaf remembers for a restore (builds with LeafInfo): the compressed range
+//      a PHOTON prefill left in front of it, the boundary hash helper, and the GDN
+//      state copy a cache-hit turn uses to seed span refreshes.
 //
 // Needs a CUDA device. Does NOT load model weights (< 1 GiB VRAM, <= 512 MiB pinned).
 //
@@ -330,6 +333,8 @@ size_t verify_state(const GpuState& g, int tag, int64_t ple0, int64_t ple1) {
     return bad;
 }
 
+bool same_hash(const Hash128& a, const Hash128& b) { return a.hi == b.hi && a.lo == b.lo; }
+
 struct PinnedRing {
     void* p = nullptr;
     explicit PinnedRing(size_t bytes) { HF_CUDA_CHECK(cudaMallocHost(&p, bytes)); }
@@ -566,6 +571,15 @@ void test_eviction(int device) {
         check(lookup(ring, toks, BLOCK + 10) == 0, "state eviction: 2,048 leaf is gone");
         check(lookup(ring, toks, 2 * BLOCK + 10) == 2 * BLOCK, "state eviction: 4,096 leaf survives");
         check(lookup(ring, toks, 19 * BLOCK) == 3 * BLOCK, "longest live leaf (6,144) found");
+#ifdef NEFON_HAS_LEAF_INFO
+        {
+            float* scratch = g.st.gdn_state[g.st.working]; // any 60 MiB GPU buffer
+            check(!ring.copy_gdn_state(hash_after(toks, 1), scratch, g.compute),
+                  "state eviction: the evicted imprint is not copyable");
+            check(ring.copy_gdn_state(hash_after(toks, 2), scratch, g.compute),
+                  "state eviction: a live imprint still is");
+        }
+#endif
 
         // Twelve more leaves fill the ring exactly (3 + 12 = 15 chunks). With two
         // imprints only the two newest leaves keep a state.
@@ -583,6 +597,98 @@ void test_eviction(int device) {
               "head eviction: even the newest leaf is unreachable without the chain head");
     }
     g.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// 6. What a leaf remembers for a restore (builds with LeafInfo)
+// ---------------------------------------------------------------------------
+void test_leaf_info(int device) {
+#ifdef NEFON_HAS_LEAF_INFO
+    std::printf("-- leaf info: compressed range, boundary hash, GDN state copy\n");
+    GpuState g;
+    g.init(device, 256);
+    {
+        Expected e;
+        e.build(g);
+        upload_kv_pattern(g, e);
+        const size_t ring_bytes = 768ULL << 20;
+        PinnedRing mem(ring_bytes);
+        PrefixRingCache ring;
+        ring.init(mem.p, ring_bytes);
+        const auto toks = make_tokens(5 * BLOCK + 100, 21);
+
+        bool chain_ok = true;
+        for (int k = 1; k <= 4; ++k) chain_ok = chain_ok && same_hash(PrefixRingCache::chain_hash(toks.data(), k), hash_after(toks, k));
+        check(chain_ok, "chain_hash equals the per-block chain the engine builds");
+
+        // A lookup walks the chain from token 0, so the leaf needs its ancestors.
+        upload_state(g, BLOCK, 11, 12);
+        capture_full(ring, toks, 1, g);
+        upload_state(g, 2 * BLOCK, 13, 14);
+        capture_full(ring, toks, 2, g);
+        upload_state(g, 3 * BLOCK, 15, 16);
+        capture_full(ring, toks, 3, g);
+        upload_state(g, 8192, 21, 22);
+        ring.capture_boundary(hash_after(toks, 3), hash_after(toks, 4), 4 * BLOCK, g.st, g.kv, g.scratch, g.compute,
+                              /*comp_start=*/1536, /*comp_end=*/4 * BLOCK);
+        g.sync();
+
+        wipe(g);
+        Hash128 hit{};
+        check(ring.lookup_longest_prefix(toks.data(), 5 * BLOCK, hit) == 4 * BLOCK, "leaf found");
+        // The tiles the cold span refresh made exact are attached after the leaf is packed.
+        const std::vector<int> tids{3, 4, 5, 20};
+        ring.attach_tiles(hit, tids);
+        Hash128 unknown{};
+        unknown.hi = 0x7ULL;
+        ring.attach_tiles(unknown, tids); // unknown leaf: no-op
+
+        PrefixRingCache::LeafInfo info;
+        const int got = ring.restore_prefix(hit, g.st, g.kv, g.scratch, g.dma, g.compute, &info);
+        check(got == 4 * BLOCK, "leaf restored");
+        check(info.comp_start == 1536 && info.comp_end == 4 * BLOCK, "leaf carries the compressed range it was captured with");
+        bool tiles_ok = (info.n_tiles == 4);
+        for (int i = 0; tiles_ok && i < info.n_tiles; ++i) tiles_ok = (info.tiles[i] == tids[static_cast<size_t>(i)]);
+        check(tiles_ok, "leaf carries the exact tiles attached to it, ascending");
+        std::vector<int> too_many(100);
+        for (int i = 0; i < 100; ++i) too_many[static_cast<size_t>(i)] = i;
+        ring.attach_tiles(hit, too_many);
+        ring.restore_prefix(hit, g.st, g.kv, g.scratch, g.dma, g.compute, &info);
+        bool clamp_ok = (info.n_tiles == PrefixRingCache::MAX_LEAF_TILES);
+        for (int i = 0; clamp_ok && i < info.n_tiles; ++i) clamp_ok = (info.tiles[i] == i);
+        check(clamp_ok, "a tile list longer than MAX_LEAF_TILES is clamped, lowest tiles kept");
+        check(verify_state(g, 8192, 21, 22) == 0, "leaf state restored bit-exact alongside the range");
+
+        // A leaf captured without a range (exact prefill) reports none.
+        upload_kv_pattern(g, e);
+        upload_state(g, 2 * BLOCK, 33, 34);
+        capture_full(ring, toks, 2, g);
+        wipe(g);
+        ring.restore_prefix(hash_after(toks, 2), g.st, g.kv, g.scratch, g.dma, g.compute, &info);
+        check(info.comp_start == 0 && info.comp_end == 0 && info.n_tiles == 0,
+              "a leaf written by an exact prefill has no compressed range and no tiles");
+
+        // GDN state of a live imprint: found and byte-exact. Unknown leaf: not found.
+        upload_kv_pattern(g, e);
+        upload_state(g, 8192, 21, 22);
+        capture_full(ring, toks, 4, g);
+        g.sync();
+        const Hash128 leaf_h = hash_after(toks, 4);
+        check(ring.copy_gdn_state(leaf_h, g.st.gdn_state[g.st.working], g.compute), "copy_gdn_state: live imprint found");
+        {
+            auto r = download(g.st.gdn_state[g.st.working], GDN_N * sizeof(float));
+            const size_t bad = compare<float>(r, GDN_N, [&](size_t i) { return pat_gdn(i, 8192); }, "copied gdn_state");
+            check(bad == 0, "copy_gdn_state: bytes equal the imprint's GDN state");
+        }
+        Hash128 bogus{};
+        bogus.hi = 0x1234567890ABCDEFULL;
+        check(!ring.copy_gdn_state(bogus, g.st.gdn_state[g.st.working], g.compute), "copy_gdn_state: unknown leaf returns false");
+    }
+    g.destroy();
+#else
+    (void)device;
+    std::printf("-- leaf info: [SKIP] this build has no LeafInfo\n");
+#endif
 }
 
 // A full leaf whose KV chunk was evicted, re-captured by the PHOTON tail loop through
@@ -629,6 +735,7 @@ int main(int argc, char** argv) {
     test_round_trip(device);
     test_kv_only_chain(device);
     test_eviction(device);
+    test_leaf_info(device);
     test_known_issue_recapture_drops_state(device);
 
     std::printf("== prefix ring cache: %d passed, %d failed, %d known issue(s) ==\n", g_pass, g_fail, g_known);
