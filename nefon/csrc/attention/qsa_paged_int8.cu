@@ -867,9 +867,142 @@ void qsa_select_top512_blocks_kernel(
         return;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Order-preserving IEEE-754 float -> uint32 radix key (valid for all finite +/- floats).
+    auto f32_to_ord = [](float f) -> uint32_t {
+        uint32_t u = __float_as_uint(f);
+        uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+        return u ^ mask;
+    };
+    auto ord_to_f32 = [](uint32_t k) -> float {
+        uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+        return __uint_as_float(k ^ mask);
+    };
+
+    const float* g_row = scores + static_cast<size_t>(m) * score_stride;
+
+    // 3-pass 11+11+10-bit radix Top-512 in 8 KiB LDS (works at ANY context length 2k..512k
+    // with 4 global reads instead of 30 DRAM passes when nb_q > 8192, and 4x CTA occupancy!).
+    __shared__ uint32_t s_hist[2048];
+    __shared__ float    s_max_red[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_done;
+
+    // Pass 1: top 11 bits [31:21] (2048 bins) + max score
+    #pragma unroll
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+
+    float lmax = -1e30f;
+    for (int b = tid; b < nb_q; b += 256) {
+        const float v = __ldg(g_row + b);
+        if (v > lmax) lmax = v;
+        const uint32_t key = f32_to_ord(v);
+        atomicAdd(&s_hist[key >> 21], 1u);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_down_sync(0xFFFFFFFFu, lmax, off));
+    if ((tid & 31) == 0) s_max_red[tid >> 5] = lmax;
+    __syncthreads();
+
+    if (tid == 0) {
+        float mx = s_max_red[0];
+        for (int i = 1; i < 8; ++i) mx = fmaxf(mx, s_max_red[i]);
+        s_max_red[0] = mx;
+
+        uint32_t acc = 0u;
+        uint32_t bkt = 0u;
+        for (int i = 2047; i >= 0; --i) {
+            const uint32_t c = s_hist[i];
+            if (acc + c >= static_cast<uint32_t>(KSEL)) {
+                bkt = static_cast<uint32_t>(i);
+                break;
+            }
+            acc += c;
+        }
+        s_prefix = bkt << 21;
+        s_rem    = static_cast<uint32_t>(KSEL) - acc;
+        s_done   = (s_hist[bkt] == s_rem && acc + s_hist[bkt] == static_cast<uint32_t>(KSEL)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    // Pass 2: middle 11 bits [20:10] (2048 bins)
+    if (s_done == 0u) {
+        const uint32_t p1 = s_prefix;
+        #pragma unroll
+        for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+
+        for (int b = tid; b < nb_q; b += 256) {
+            const uint32_t key = f32_to_ord(__ldg(g_row + b));
+            if ((key & 0xFFE00000u) == p1) {
+                atomicAdd(&s_hist[(key >> 10) & 2047u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            uint32_t bkt = 0u;
+            const uint32_t rem = s_rem;
+            for (int i = 2047; i >= 0; --i) {
+                const uint32_t c = s_hist[i];
+                if (acc + c >= rem) {
+                    bkt = static_cast<uint32_t>(i);
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = p1 | (bkt << 10);
+            s_rem    = rem - acc;
+            s_done   = (s_hist[bkt] == s_rem) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+
+    // Pass 3: bottom 10 bits [9:0] (1024 bins) -> 100% bit-exact 32-bit float threshold!
+    if (s_done == 0u) {
+        const uint32_t p2 = s_prefix;
+        #pragma unroll
+        for (int i = tid; i < 1024; i += 256) s_hist[i] = 0u;
+        __syncthreads();
+
+        for (int b = tid; b < nb_q; b += 256) {
+            const uint32_t key = f32_to_ord(__ldg(g_row + b));
+            if ((key & 0xFFFFFC00u) == p2) {
+                atomicAdd(&s_hist[key & 1023u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            uint32_t bkt = 0u;
+            const uint32_t rem = s_rem;
+            for (int i = 1023; i >= 0; --i) {
+                const uint32_t c = s_hist[i];
+                if (acc + c >= rem) {
+                    bkt = static_cast<uint32_t>(i);
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = p2 | bkt;
+            s_done   = (s_hist[bkt] == (rem - acc)) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh_key = s_prefix;
+    const bool exact_ge = (s_done != 0u);
+    const float thresh = ord_to_f32(thresh_key);
+    const float max_val = s_max_red[0];
+    const float* row = g_row;
+#else
+    const float* g_row = scores + static_cast<size_t>(m) * score_stride;
     // Cache scores in Smem when nb_q <= 8192 (<= 32K ctx) so all binary-search + compaction passes hit Smem!
     __shared__ float s_sc[8192];
-    const float* g_row = scores + static_cast<size_t>(m) * score_stride;
     const bool use_smem = (nb_q <= 8192);
     float lmin = 1e30f, lmax = -1e30f;
     if (use_smem) {
@@ -924,6 +1057,8 @@ void qsa_select_top512_blocks_kernel(
         else hi = mid;
     }
     const float thresh = hi;
+    const float max_val = s_max[0];
+#endif
 
     // Deterministic ascending-order compaction (ZERO atomicAdd reordering -> 100% deterministic + monotonic KV reads!)
     __shared__ uint32_t s_warp_cnt[8];
@@ -936,13 +1071,19 @@ void qsa_select_top512_blocks_kernel(
     const int lane = tid & 31;
     const uint32_t lane_mask = (1u << lane) - 1u;
 
-    // Pass 1: strictly > thresh in ascending block order
+    // Pass 1: strictly > thresh (or >= thresh_key when exact_ge on HIP) in ascending block order
     const bool do_probe = (probe_blk_excess != nullptr && m >= probe_m_start);
     const int lazy_max_b = (d_lazy_max_blk != nullptr) ? *d_lazy_max_blk : 0;
-    const float inv_span = 1.0f / fmaxf(s_max[0] - thresh, 1e-4f);
+    const float inv_span = 1.0f / fmaxf(max_val - thresh, 1e-4f);
     for (int blk_base = 0; blk_base < nb_q; blk_base += 256) {
         const int b = blk_base + tid;
+#if defined(__HIP_PLATFORM_AMD__)
+        const bool keep = (b < nb_q) && (exact_ge
+            ? (f32_to_ord(__ldg(row + b)) >= thresh_key)
+            : (f32_to_ord(__ldg(row + b)) > thresh_key));
+#else
         const bool keep = (b < nb_q) && (row[b] > thresh);
+#endif
         const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
         const uint32_t w_off = __popc(mask & lane_mask);
         if (lane == 0) s_warp_cnt[warp] = __popc(mask);
@@ -975,7 +1116,11 @@ void qsa_select_top512_blocks_kernel(
     if (s_base < static_cast<uint32_t>(KSEL)) {
         for (int blk_base = 0; blk_base < nb_q; blk_base += 256) {
             const int b = blk_base + tid;
+#if defined(__HIP_PLATFORM_AMD__)
+            const bool keep = (b < nb_q) && (f32_to_ord(__ldg(row + b)) == thresh_key);
+#else
             const bool keep = (b < nb_q) && (row[b] <= thresh && row[b] >= lo - 1e-6f);
+#endif
             const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
             const uint32_t w_off = __popc(mask & lane_mask);
             if (lane == 0) s_warp_cnt[warp] = __popc(mask);
@@ -1459,7 +1604,11 @@ void qsa_gqa8_dense_fa2_8q_kernel(
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     constexpr int TILE_T = 16;
     constexpr int K_STRIDE = 264; // 528 B (16B aligned + bank-conflict-free)
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    constexpr int T_STRIDE = 24;  // 48 B  (16B aligned for native WMMA ld_wmma_hv)
+#else
     constexpr int T_STRIDE = 18;  // 36 B  (9 u32s = ODD -> ZERO MMA bank conflicts!)
+#endif
 
     const int m_base = blockIdx.x * 8;
     const int kvh    = blockIdx.y; // 0..1
@@ -1511,11 +1660,21 @@ void qsa_gqa8_dense_fa2_8q_kernel(
         s_sum[warp][lane] = 0.0f;
     }
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    wmma_fv8_t o_wacc[16];
+    #pragma unroll
+    for (int di = 0; di < 16; ++di) {
+        o_wacc[di] = wmma_fv8_t{0,0,0,0,0,0,0,0};
+    }
+#else
     float o_acc[16][4];
     #pragma unroll
     for (int di = 0; di < 16; ++di) {
         o_acc[di][0] = 0.0f; o_acc[di][1] = 0.0f; o_acc[di][2] = 0.0f; o_acc[di][3] = 0.0f;
     }
+#endif
 
     const int q0_idx = tg * 2;
     const int q1_idx = q0_idx + 1;
@@ -1546,6 +1705,21 @@ void qsa_gqa8_dense_fa2_8q_kernel(
 
         // 2. Each warp computes S[16, 8] = K[16, 256] @ Q_m[8, 256]^T + warp-local causal softmax!
         if (valid_m && base <= abs_pos_m) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            wmma_fv8_t s_wacc = wmma_fv8_t{0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (int ks = 0; ks < 16; ++ks) {
+                const wmma_hv_t kf = ld_wmma_hv(&s_kv.K[l16][ks * 16], hi);
+                const wmma_hv_t qf = mma_b8_to_wmma_hv(q_reg[ks][0], q_reg[ks][1], lane);
+                s_wacc = wmma_f16_f32_16x16x16(kf, qf, s_wacc);
+            }
+            if (l16 < 8) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s_S[warp][wmma_acc_row(i, hi)][l16] = s_wacc[i];
+                }
+            }
+#else
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             #pragma unroll
             for (int ks = 0; ks < 16; ++ks) {
@@ -1559,6 +1733,7 @@ void qsa_gqa8_dense_fa2_8q_kernel(
             }
             s_S[warp][g][q0_idx]     = s0; s_S[warp][g][q1_idx]     = s1;
             s_S[warp][g + 8][q0_idx] = s2; s_S[warp][g + 8][q1_idx] = s3;
+#endif
             __syncwarp();
 
             const bool tok_ok = (ti_l < n_valid) && (base + ti_l <= abs_pos_m);
@@ -1621,6 +1796,17 @@ void qsa_gqa8_dense_fa2_8q_kernel(
 
         // 4. Each warp computes O_m^T[256, 8] += V^T[256, 16] @ P_m[16, 8] (16 MMAs/warp, ZERO bank conflicts!)
         if (valid_m && base <= abs_pos_m) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            const float c_q = (l16 < 8) ? s_corr[warp][l16] : 0.0f;
+            const wmma_hv_t pf = (l16 < 8) ? ld_wmma_hv(&s_P_T[warp][l16][0], hi) : wmma_hv_t{};
+            #pragma unroll
+            for (int di = 0; di < 16; ++di) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) o_wacc[di][i] *= c_q;
+                const wmma_hv_t vf = ld_wmma_hv(&s_kv.VT[di * 16 + l16][0], hi);
+                o_wacc[di] = wmma_f16_f32_16x16x16(vf, pf, o_wacc[di]);
+            }
+#else
             const float c0 = s_corr[warp][q0_idx];
             const float c1 = s_corr[warp][q1_idx];
             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_P_T[warp][g][tg * 2]);
@@ -1638,20 +1824,35 @@ void qsa_gqa8_dense_fa2_8q_kernel(
                 mma_m16n8k16_f32_f16(o_acc[di][0], o_acc[di][1], o_acc[di][2], o_acc[di][3],
                                      a0, a1, a2, a3, b0, b1);
             }
+#endif
         }
         __syncthreads();
     }
 
     // Epilogue: normalize, apply sigmoid(gate), write attn_out_f16
     if (valid_m) {
-        const float inv0 = 1.0f / fmaxf(s_sum[warp][q0_idx], 1e-12f);
-        const float inv1 = 1.0f / fmaxf(s_sum[warp][q1_idx], 1e-12f);
-        const size_t base0 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q0_idx)) * D;
-        const size_t base1 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q1_idx)) * D;
         auto sg = [](float v, float inv, half gh) -> half {
             float gf = __half2float(gh);
             return __float2half((v * inv) * (1.0f / (1.0f + __expf(-gf))));
         };
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        if (l16 < 8) {
+            const float inv = 1.0f / fmaxf(s_sum[warp][l16], 1e-12f);
+            const size_t base = (static_cast<size_t>(m) * 16 + (kvh * 8 + l16)) * D;
+            #pragma unroll
+            for (int di = 0; di < 16; ++di) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int dr = di * 16 + wmma_acc_row(i, hi);
+                    attn_out_f16[base + dr] = sg(o_wacc[di][i], inv, __ldg(gate_buf + base + dr));
+                }
+            }
+        }
+#else
+        const float inv0 = 1.0f / fmaxf(s_sum[warp][q0_idx], 1e-12f);
+        const float inv1 = 1.0f / fmaxf(s_sum[warp][q1_idx], 1e-12f);
+        const size_t base0 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q0_idx)) * D;
+        const size_t base1 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q1_idx)) * D;
         #pragma unroll
         for (int di = 0; di < 16; ++di) {
             const int dr0 = di * 16 + g;
@@ -1661,6 +1862,7 @@ void qsa_gqa8_dense_fa2_8q_kernel(
             attn_out_f16[base0 + dr1] = sg(o_acc[di][2], inv0, __ldg(gate_buf + base0 + dr1));
             attn_out_f16[base1 + dr1] = sg(o_acc[di][3], inv1, __ldg(gate_buf + base1 + dr1));
         }
+#endif
     }
 }
 
@@ -1685,7 +1887,11 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     constexpr int TILE_T = 32;
     constexpr int K_STRIDE = 264; // 528 B (16B-aligned + bank-conflict-free)
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    constexpr int T_STRIDE = 40;  // 80 B  (16B-aligned for native WMMA ld_wmma_hv)
+#else
     constexpr int T_STRIDE = 34;  // 68 B  (17 u32s = ODD -> ZERO MMA bank conflicts!)
+#endif
 
     const int m   = blockIdx.x;
     const int kvh = blockIdx.y; // 0..1
@@ -1722,7 +1928,11 @@ void qsa_gqa8_int8_attend_prefill_kernel(
 
     union KvSmem {
         half     K[TILE_T][K_STRIDE]; // 16,896 B
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        half     VT[D][T_STRIDE];     // 20,480 B (16B-aligned rows for direct ld_wmma_hv)
+#else
         uint32_t VT_u32[D][16];       // 16,384 B (XOR-swizzled: 0 MMA bank conflicts, 21.3 KiB total -> 4 CTAs/SM!)
+#endif
         float    O[8][D];             // 8,192 B (epilogue!)
     };
     __shared__ KvSmem s_kv;
@@ -1739,8 +1949,16 @@ void qsa_gqa8_int8_attend_prefill_kernel(
 
     if (tid < 8) { s_max[tid] = -1e30f; s_sum[tid] = 0.0f; }
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    wmma_fv8_t o_wacc[2];
+    o_wacc[0] = wmma_fv8_t{0,0,0,0,0,0,0,0};
+    o_wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
+#else
     // Each of 8 warps accumulates ONLY 2 x d16 = 32 output dims (8 FP32 regs!)
     float o_acc[2][4] = {{0.0f}};
+#endif
 
     const int abs_pos = d_span_starts
         ? (d_span_starts[m >> 6] + (m & 63))
@@ -1771,6 +1989,21 @@ void qsa_gqa8_int8_attend_prefill_kernel(
         __syncthreads();
 
         // 2. Tensor-Core S[32, 8] = K[32, 256] @ Q[8, 256]^T (ONLY 4 MMAs/warp!)
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        wmma_fv8_t s_wacc = wmma_fv8_t{0,0,0,0,0,0,0,0};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const wmma_hv_t kf = ld_wmma_hv(&s_kv.K[w_t * 16 + l16][w_k * 64 + ks * 16], hi);
+            const wmma_hv_t qf = mma_b8_to_wmma_hv(q_reg[ks][0], q_reg[ks][1], lane);
+            s_wacc = wmma_f16_f32_16x16x16(kf, qf, s_wacc);
+        }
+        if (l16 < 8) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_S_part[w_k][w_t * 16 + wmma_acc_row(i, hi)][l16] = s_wacc[i];
+            }
+        }
+#else
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         const int kt0 = w_t * 16 + g;
         const int kt1 = kt0 + 8;
@@ -1786,6 +2019,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
         }
         s_S_part[w_k][kt0][q0_idx] = s0; s_S_part[w_k][kt0][q1_idx] = s1;
         s_S_part[w_k][kt1][q0_idx] = s2; s_S_part[w_k][kt1][q1_idx] = s3;
+#endif
         __syncthreads();
 
         // 3. 1-Pass 8-Warp Online Softmax (warp=q 0..7, lane=ti 0..31 -> 10 ns!)
@@ -1836,6 +2070,16 @@ void qsa_gqa8_int8_attend_prefill_kernel(
                 const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
                 vh1 = dequant_i8x8_to_f16x8(vw, vs);
             }
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 0][ti0]) = __byte_perm(vh0.x, vh1.x, 0x5410u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 1][ti0]) = __byte_perm(vh0.x, vh1.x, 0x7632u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 2][ti0]) = __byte_perm(vh0.y, vh1.y, 0x5410u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 3][ti0]) = __byte_perm(vh0.y, vh1.y, 0x7632u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 4][ti0]) = __byte_perm(vh0.z, vh1.z, 0x5410u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 5][ti0]) = __byte_perm(vh0.z, vh1.z, 0x7632u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 6][ti0]) = __byte_perm(vh0.w, vh1.w, 0x5410u);
+            *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 7][ti0]) = __byte_perm(vh0.w, vh1.w, 0x7632u);
+#else
             s_kv.VT_u32[d0 + 0][vt_col_swz(d0 + 0, c_u32)] = __byte_perm(vh0.x, vh1.x, 0x5410u);
             s_kv.VT_u32[d0 + 1][vt_col_swz(d0 + 1, c_u32)] = __byte_perm(vh0.x, vh1.x, 0x7632u);
             s_kv.VT_u32[d0 + 2][vt_col_swz(d0 + 2, c_u32)] = __byte_perm(vh0.y, vh1.y, 0x5410u);
@@ -1844,10 +2088,29 @@ void qsa_gqa8_int8_attend_prefill_kernel(
             s_kv.VT_u32[d0 + 5][vt_col_swz(d0 + 5, c_u32)] = __byte_perm(vh0.z, vh1.z, 0x7632u);
             s_kv.VT_u32[d0 + 6][vt_col_swz(d0 + 6, c_u32)] = __byte_perm(vh0.w, vh1.w, 0x5410u);
             s_kv.VT_u32[d0 + 7][vt_col_swz(d0 + 7, c_u32)] = __byte_perm(vh0.w, vh1.w, 0x7632u);
+#endif
         }
         __syncthreads();
 
         // 5. Rescale o_acc[2][4] and Tensor-Core O^T[256, 8] += V^T[256, 32] @ P[32, 8] (ZERO bank conflicts!)
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        const float c_q = (l16 < 8) ? s_corr[l16] : 0.0f;
+        #pragma unroll
+        for (int di = 0; di < 2; ++di) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_wacc[di][i] *= c_q;
+        }
+        #pragma unroll
+        for (int th = 0; th < 2; ++th) {
+            if (th == 1 && n_valid <= 16) break;
+            const wmma_hv_t pf = (l16 < 8) ? ld_wmma_hv(&s_P_T[l16][th * 16], hi) : wmma_hv_t{};
+            #pragma unroll
+            for (int di = 0; di < 2; ++di) {
+                const wmma_hv_t vf = ld_wmma_hv(&s_kv.VT[warp * 32 + di * 16 + l16][th * 16], hi);
+                o_wacc[di] = wmma_f16_f32_16x16x16(vf, pf, o_wacc[di]);
+            }
+        }
+#else
         const float c0 = s_corr[q0_idx];
         const float c1 = s_corr[q1_idx];
         #pragma unroll
@@ -1876,6 +2139,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
                                      a0, a1, a2, a3, b0, b1);
             }
         }
+#endif
         __syncthreads();
     };
 
@@ -1910,6 +2174,17 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     }
 
     // Epilogue: scatter FP32 o_acc into s_kv.O[8][256], apply inv_sum * sigmoid(gate), write coalesced uint4!
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    if (l16 < 8) {
+        #pragma unroll
+        for (int di = 0; di < 2; ++di) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_kv.O[l16][warp * 32 + di * 16 + wmma_acc_row(i, hi)] = o_wacc[di][i];
+            }
+        }
+    }
+#else
     #pragma unroll
     for (int di = 0; di < 2; ++di) {
         const int dr0 = warp * 32 + di * 16 + g;
@@ -1919,6 +2194,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
         s_kv.O[q0_idx][dr1] = o_acc[di][2];
         s_kv.O[q1_idx][dr1] = o_acc[di][3];
     }
+#endif
     __syncthreads();
 
     const int qh = kvh * 8 + warp;
@@ -2342,6 +2618,20 @@ void launch_qsa_forward(
         }
         launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
     }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_qsa_select_top512_blocks(
+    const float* scores,
+    int32_t* sel_blocks,
+    int32_t* sel_counts,
+    int past_len,
+    int M,
+    int score_stride,
+    cudaStream_t stream
+) {
+    qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
+        scores, sel_blocks, sel_counts, past_len, nullptr, M, score_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

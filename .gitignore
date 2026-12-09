@@ -1,6 +1,7 @@
 *.log
 __pycache__/
 nefon/build/
+nefon/build-*/
 *.hfd
 *.hfp
 *.bin

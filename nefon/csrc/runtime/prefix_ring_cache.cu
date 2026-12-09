@@ -176,6 +176,18 @@ void prefix_unpack_kv_chunk_kernel(
 
 } // namespace
 
+void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream) {
+    prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool, d_dst,
+        kv.max_tokens, kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE, tok_start);
+}
+
+void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream) {
+    prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
+        d_src, kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        kv.max_tokens, kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE, tok_start);
+}
+
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count) {
     uint32_t cv[8];
     std::memcpy(cv, B3_IV, sizeof(cv));

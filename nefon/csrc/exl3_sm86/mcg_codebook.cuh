@@ -13,11 +13,19 @@ static constexpr uint32_t EXL3_MUL1_KINV2  = 0x1eee1eeeu; // fp16 0.00677 = 1/14
 static constexpr uint32_t EXL3_MUL1_KBIAS2 = 0xc931c931u; // fp16 -10.39
 static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) = 1/sqrt(128)
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define HF_FSHF_IMM(dst, lo, hi, imm) \
+    do { (dst) = __builtin_amdgcn_alignbit((hi), (lo), (imm)); } while (0)
+
+#define HF_BFE16_IMM(dst, src, imm) \
+    do { (dst) = __builtin_amdgcn_ubfe((src), (imm), 16u); } while (0)
+#else
 #define HF_FSHF_IMM(dst, lo, hi, imm) \
     asm("shf.r.wrap.b32 %0, %1, %2, " #imm ";" : "=r"(dst) : "r"(lo), "r"(hi))
 
 #define HF_BFE16_IMM(dst, src, imm) \
     asm("bfe.u32 %0, %1, " #imm ", 16;" : "=r"(dst) : "r"(src))
+#endif
 
 // Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
 __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
@@ -287,6 +295,254 @@ __device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2,
     v3 = h3 * WHT128_RSCALE;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Hardware v_dot2_f32_f16 (single-instruction FP16 dot2 -> FP32 accumulate on RDNA2/3/3.5/4).
+using hf_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
+#if (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(hf_f16x2_t, u),
+                                  __builtin_bit_cast(hf_f16x2_t, v),
+                                  acc, false);
+#else
+    const float2 fu = __half22float2(*reinterpret_cast<const half2*>(&u));
+    const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&v));
+    return fmaf(fu.x, fv.x, fmaf(fu.y, fv.y, acc));
+#endif
+}
+
+// Native RDNA3 / RDNA3.5 (gfx11) and RDNA4 (gfx12) Wave32 16x16x16 FP16->FP32 WMMA helpers.
+// Note: clang's host pass does not define __gfx11xx__/__gfx12xx__, so CMake defines
+// NEFON_HIP_WMMA_GFX11 / NEFON_HIP_WMMA_GFX12 and the builtin call is guarded by __HIP_DEVICE_COMPILE__.
+#if defined(NEFON_HIP_WMMA_GFX11) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+#define NEFON_HIP_HAS_WMMA 1
+using wmma_hv_t = _Float16 __attribute__((ext_vector_type(16)));
+using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
+using wmma_u32x8_t = uint32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int /*hi*/) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    wmma_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(wmma_hv_t, v);
+}
+
+__device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Prevent LLVM -O3 from sinking v_wmma into divergent lane-predicated blocks (e.g. if (l16 < 8)).
+    wmma_fv8_t res = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    asm volatile("" : "+v"(res));
+    return res;
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 2 * i + hi; }
+
+#elif defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+#define NEFON_HIP_HAS_WMMA 1
+using wmma_hv_t = _Float16 __attribute__((ext_vector_type(8)));
+using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int hi) {
+    const uint4 a = *reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(p) + hi * 8);
+    return __builtin_bit_cast(wmma_hv_t, a);
+}
+
+__device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    wmma_fv8_t res = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    asm volatile("" : "+v"(res));
+    return res;
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 8 * hi + i; }
+#else
+#define NEFON_HIP_HAS_WMMA 0
+#endif
+
+#if NEFON_HIP_HAS_WMMA
+// Convert Ampere m16n8k16 Operand-A registers (a0,a1,a2,a3 holding W[16][16] across the warp)
+// into native RDNA3/3.5/4 Wave32 16x16x16 WMMA operand layout (zero shared memory).
+// Note: use an opaque mask barrier so LLVM -O3 cannot sink __shfl (ds_bpermute) into a
+// divergent branch where source lanes would be masked off in EXEC.
+__device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane
+) {
+    const int l16 = lane & 15;
+    const int g_src = l16 & 7;
+    const int base = g_src << 2;
+    uint32_t m = (l16 >= 8) ? 0xFFFFFFFFu : 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(m));
+#endif
+    auto sel = [m](uint32_t lo, uint32_t hi_v) -> uint32_t {
+        return (lo & ~m) | (hi_v & m);
+    };
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    const int hi = lane >> 4;
+    const uint32_t s0_lo = hi ? a2 : a0;
+    const uint32_t s0_hi = hi ? a3 : a1;
+    uint32_t r0 = __shfl(s0_lo, base | 0, 32), r1 = __shfl(s0_lo, base | 1, 32);
+    uint32_t r2 = __shfl(s0_lo, base | 2, 32), r3 = __shfl(s0_lo, base | 3, 32);
+    uint32_t h0 = __shfl(s0_hi, base | 0, 32), h1 = __shfl(s0_hi, base | 1, 32);
+    uint32_t h2 = __shfl(s0_hi, base | 2, 32), h3 = __shfl(s0_hi, base | 3, 32);
+    uint4 u = make_uint4(sel(r0, h0), sel(r1, h1), sel(r2, h2), sel(r3, h3));
+    return __builtin_bit_cast(wmma_hv_t, u);
+#else
+    uint32_t r0 = __shfl(a0, base | 0, 32), r1 = __shfl(a0, base | 1, 32);
+    uint32_t r2 = __shfl(a0, base | 2, 32), r3 = __shfl(a0, base | 3, 32);
+    uint32_t h0 = __shfl(a1, base | 0, 32), h1 = __shfl(a1, base | 1, 32);
+    uint32_t h2 = __shfl(a1, base | 2, 32), h3 = __shfl(a1, base | 3, 32);
+    uint32_t r4 = __shfl(a2, base | 0, 32), r5 = __shfl(a2, base | 1, 32);
+    uint32_t r6 = __shfl(a2, base | 2, 32), r7 = __shfl(a2, base | 3, 32);
+    uint32_t h4 = __shfl(a3, base | 0, 32), h5 = __shfl(a3, base | 1, 32);
+    uint32_t h6 = __shfl(a3, base | 2, 32), h7 = __shfl(a3, base | 3, 32);
+    wmma_u32x8_t v = {
+        sel(r0, h0), sel(r1, h1), sel(r2, h2), sel(r3, h3),
+        sel(r4, h4), sel(r5, h5), sel(r6, h6), sel(r7, h7)
+    };
+    return __builtin_bit_cast(wmma_hv_t, v);
+#endif
+}
+
+// Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
+// into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
+__device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {
+    const int l16 = lane & 15;
+    const int base = (l16 & 7) << 2;
+    uint32_t m = (l16 < 8) ? 0xFFFFFFFFu : 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(m));
+#endif
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    const int hi = lane >> 4;
+    const uint32_t s = hi ? b1 : b0;
+    uint32_t r0 = __shfl(s, base | 0, 32), r1 = __shfl(s, base | 1, 32);
+    uint32_t r2 = __shfl(s, base | 2, 32), r3 = __shfl(s, base | 3, 32);
+    uint4 u = make_uint4(r0 & m, r1 & m, r2 & m, r3 & m);
+    return __builtin_bit_cast(wmma_hv_t, u);
+#else
+    uint32_t r0 = __shfl(b0, base | 0, 32), r1 = __shfl(b0, base | 1, 32);
+    uint32_t r2 = __shfl(b0, base | 2, 32), r3 = __shfl(b0, base | 3, 32);
+    uint32_t r4 = __shfl(b1, base | 0, 32), r5 = __shfl(b1, base | 1, 32);
+    uint32_t r6 = __shfl(b1, base | 2, 32), r7 = __shfl(b1, base | 3, 32);
+    wmma_u32x8_t v = {
+        r0 & m, r1 & m, r2 & m, r3 & m,
+        r4 & m, r5 & m, r6 & m, r7 & m
+    };
+    return __builtin_bit_cast(wmma_hv_t, v);
+#endif
+}
+#endif
+
+// Wave32 HIP implementations matching exact PTX mma.sync.aligned.m16n8k* fragment layouts.
+__device__ __forceinline__ uint32_t f32_to_tf32_rna(float x) {
+    return __float_as_uint(x);
+}
+
+__device__ __forceinline__ void mma_m16n8k8_f32_tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int g = lane >> 2; // 0..7
+    const int t = lane & 3;  // 0..3
+    const float fa0 = __uint_as_float(a0);
+    const float fa1 = __uint_as_float(a1);
+    const float fa2 = __uint_as_float(a2);
+    const float fa3 = __uint_as_float(a3);
+    const float fb0 = __uint_as_float(b0);
+    const float fb1 = __uint_as_float(b1);
+
+    #pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+        const int src_a  = (g << 2) | kg;
+        const int src_b0 = (t << 3) | kg;
+        const int src_b1 = src_b0 | 4;
+
+        const float ra0 = __shfl(fa0, src_a, 32);
+        const float ra1 = __shfl(fa1, src_a, 32);
+        const float ra2 = __shfl(fa2, src_a, 32);
+        const float ra3 = __shfl(fa3, src_a, 32);
+
+        const float rb0_0 = __shfl(fb0, src_b0, 32);
+        const float rb1_0 = __shfl(fb1, src_b0, 32);
+        const float rb0_1 = __shfl(fb0, src_b1, 32);
+        const float rb1_1 = __shfl(fb1, src_b1, 32);
+
+        d0 = fmaf(ra0, rb0_0, fmaf(ra2, rb1_0, d0));
+        d1 = fmaf(ra0, rb0_1, fmaf(ra2, rb1_1, d1));
+        d2 = fmaf(ra1, rb0_0, fmaf(ra3, rb1_0, d2));
+        d3 = fmaf(ra1, rb0_1, fmaf(ra3, rb1_1, d3));
+    }
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    #pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+        const int src_a  = (g << 2) | kg;
+        const int src_b0 = (t << 3) | kg;
+        const int src_b1 = src_b0 | 4;
+
+        const uint32_t ra0 = __shfl(a0, src_a, 32);
+        const uint32_t ra1 = __shfl(a1, src_a, 32);
+        const uint32_t ra2 = __shfl(a2, src_a, 32);
+        const uint32_t ra3 = __shfl(a3, src_a, 32);
+
+        const uint32_t rb0_0 = __shfl(b0, src_b0, 32);
+        const uint32_t rb1_0 = __shfl(b1, src_b0, 32);
+        const uint32_t rb0_1 = __shfl(b0, src_b1, 32);
+        const uint32_t rb1_1 = __shfl(b1, src_b1, 32);
+
+        d0 = dot2_f16_acc(ra0, rb0_0, dot2_f16_acc(ra2, rb1_0, d0));
+        d1 = dot2_f16_acc(ra0, rb0_1, dot2_f16_acc(ra2, rb1_1, d1));
+        d2 = dot2_f16_acc(ra1, rb0_0, dot2_f16_acc(ra3, rb1_0, d2));
+        d3 = dot2_f16_acc(ra1, rb0_1, dot2_f16_acc(ra3, rb1_1, d3));
+    }
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f16_f16(
+    uint32_t& d01, uint32_t& d23,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&d01));
+    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&d23));
+    mma_m16n8k16_f32_f16(f01.x, f01.y, f23.x, f23.y, a0, a1, a2, a3, b0, b1);
+    half2 h01 = __float22half2_rn(f01);
+    half2 h23 = __float22half2_rn(f23);
+    d01 = *reinterpret_cast<const uint32_t*>(&h01);
+    d23 = *reinterpret_cast<const uint32_t*>(&h23);
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(glob_ptr);
+}
+
+__device__ __forceinline__ void cp_async_commit() {}
+
+template <int N_WAIT>
+__device__ __forceinline__ void cp_async_wait() {}
+#else
 // Inline PTX mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 (sm_80/sm_86 71-TFLOPS TF32!)
 __device__ __forceinline__ uint32_t f32_to_tf32_rna(float x) {
     uint32_t r;
@@ -361,5 +617,6 @@ template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
+#endif
 
 } // namespace hf

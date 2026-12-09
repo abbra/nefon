@@ -98,6 +98,7 @@ struct EngineRuntimeConfig {
     bool load_dfly2 = false;             // Milestone 3 130 MiB DFly2 Cross-QSA drafter
     std::string dfly2_path;              // Path to quantized .hfd file
     int dfly2_draft_k = 5;               // Speculative draft length (1..5)
+    bool dfly2_draft_k_explicit = false; // True when set explicitly via --draft-k
     bool load_photon = false;            // Milestone 4 Post-L2 PHOTON adapter (~80 MiB <= 248 MiB)
     std::string photon_path;             // Path to .hfp adapter file
     bool photon_mode_b = false;          // false = Mode A Skip-KV (high recall); true = Mode B RecGen (8x KV)

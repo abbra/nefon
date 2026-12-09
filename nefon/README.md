@@ -92,7 +92,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--port <port>` | `8902` | HTTP listen port |
 | `--model-id <name>` | `qwen4-35b-a3b-heretic-exl3-4bpw` | Model ID reported by `/v1/models` |
 | `--device <id>` | `0` | CUDA device ordinal (within `CUDA_VISIBLE_DEVICES`) |
-| `--vram-arena-mib <MiB>` | `24256` | Static GPU memory arena size (`24256` for 24 GB, `30720` for 32 GB) |
+| `--vram-arena-mib <MiB>` | `24256` | Static GPU memory arena size (`24256` for 24 GB, `30720` for 32 GB; `20480` still gives ~200k tokens of KV and frees ~3.8 GiB on shared-memory laptops) |
 | `--dfly2 <path.hfd>` | *(off)* | Optional speculative drafter checkpoint (`.hfd`) |
 | `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` is enabled |
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
@@ -102,6 +102,9 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--no-prefix-ring` | *(enabled)* | Disable the 24 GiB host-DRAM prefix cache ring |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
+| `--think-budget <tok>` | `0` (auto) | Max `<think>` tokens per request; once spent, thinking is closed so the rest of `max_tokens` goes to the answer / tool call. `0` = half of the request's `max_tokens`, negative = off |
+
+Multi-turn sessions (agent loops) reuse the live KV cache in place: the server keeps two ~62 MiB host recurrent-state checkpoints (end of the system/tools prefix, end of the last prompt), so each turn prefills only the new suffix, with no `--no-prefix-ring` memory cost. The system/tools prefix is always prefilled at exact 1x, even with `--photon`. Small unrelated requests (title generation, prediction; <= 8k tokens, different system prompt) run as guests: the KV they could overwrite is spilled to host RAM (<= ~90 MiB) and put back afterwards, so they do not evict the session. Not available with `--photon-mode-b`.
 
 ## API Endpoints
 

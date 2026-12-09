@@ -2,7 +2,9 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <algorithm>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,11 @@ namespace hf {
 struct ForwardDebugHooks {
     // Optional callback invoked at key checkpoints with (name, d_ptr_f32_or_f16, num_floats, is_f16)
     std::function<void(const char*, const void*, size_t, bool)> on_snap;
+};
+
+// Thrown from long prefill when the client of the current request has gone away.
+struct RequestCancelled : std::runtime_error {
+    RequestCancelled() : std::runtime_error("request cancelled: client disconnected") {}
 };
 
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
@@ -49,15 +56,33 @@ public:
         const QsaPhotonCoarseHooks* qsa_probe_hooks = nullptr
     );
 
-    // Prefill a full prompt with automatic 24 GiB Prefix Imprint Ring lookup, restore,
-    // Post-L2 PHOTON routing (when remaining tokens >= photon_threshold), and 2,048-token boundary capture.
-    // Resets state first. Returns restored token count.
+    // Prefill a full prompt, reusing the cheapest valid state, in order:
+    //   1. In-place session resume: the live KV is rolled back (`kv_.seq_len = P`, 0 bytes) to the end of the
+    //      previous prompt (or to the pinned prefix) and its saved recurrent checkpoint (~62 MiB host RAM each)
+    //      is restored, so only the new suffix is prefilled.
+    //   2. 24 GiB Prefix Imprint Ring lookup/restore (when enabled).
+    // `pinned_prefix` tokens (system + tools) are always prefilled at exact 1x and checkpointed, so PHOTON
+    // compression never blurs tool schemas. Post-L2 PHOTON routing applies to the remaining suffix when
+    // >= photon_threshold. Returns the number of prompt tokens reused (not prefilled).
     int prefill_with_prefix_cache(
         const int64_t* tokens,
         int M,
         bool compute_logits = true,
-        bool save_imprints = true
+        bool save_imprints = true,
+        int pinned_prefix = 0
     );
+
+    // Guest mode: lets a small unrelated request (title generation, prediction, ...) run without evicting the
+    // session that prefill_with_prefix_cache() keeps resumable. Only the KV the guest can overwrite
+    // ([0, min(footprint, session length)), <= ~90 MiB) is spilled to host RAM; the checkpoints are set aside
+    // and everything is put back by end_guest(). Returns false (nothing changed) when the request is not a guest:
+    // no live session, the prompt shares the session's system/tools prefix (same agent: it becomes the session),
+    // or it is too large (`footprint` = prompt + max new tokens). Prefer GuestScope below.
+    bool begin_guest(const int64_t* tokens, int M, int footprint);
+    void end_guest();
+
+    // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
+    void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
 
     // Post-L2 PHOTON Prefill (Invariant 4):
     //   - N < photon_threshold (or adapter unloaded): falls back to exact 1x `forward_tokens`.
@@ -133,7 +158,47 @@ public:
         double* out_verify_ms = nullptr
     );
 
+    SpeculativeAcceptResult decode_step_speculative_external(
+        int64_t pending_token,
+        const int64_t* draft_tokens,
+        int draft_k,
+        const SamplingParams& params,
+        uint64_t step_counter
+    );
+
     bool has_dfly2() const { return dfly2_.loaded; }
+    bool has_mtp() const { return weights_.mtp.loaded; }
+    bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
+    bool has_ngram_lookup_match(int64_t pending_token) const {
+        int64_t tmp[4];
+        return lookup_ngram_draft(pending_token, 4, tmp) >= 2;
+    }
+    int  spec_max_draft_k() const {
+        if (dfly2_.loaded) return cfg_.dfly2_draft_k;
+        if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 3);
+        return 0;
+    }
+    int  mtp_remaining_slots() const {
+        return weights_.mtp.loaded ? std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len) : 0;
+    }
+    SpeculativeAcceptResult decode_step_speculative(
+        int64_t pending_token,
+        int draft_k,
+        const SamplingParams& params,
+        uint64_t step_counter
+    ) {
+        int64_t lookup_draft[4] = {};
+        const int max_lk = std::min({4, std::max(draft_k, 2),
+                                     std::max(0, total_context_capacity() - kv_.seq_len - 1)});
+        const int lk = (max_lk >= 2) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
+        if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
+            return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
+        }
+        if (dfly2_.loaded) {
+            return decode_step_speculative_dfly2(pending_token, draft_k, params, step_counter);
+        }
+        return decode_step_speculative_mtp(pending_token, draft_k, params, step_counter);
+    }
     int  dfly2_draft_k() const { return cfg_.dfly2_draft_k; }
     size_t vram_dfly2_mib() const { return dfly2_.total_vram_bytes >> 20; }
     bool has_photon() const { return photon_.loaded; }
@@ -288,11 +353,73 @@ private:
     int                  lazy_comp_end_        = 0; // 4-aligned end of PHOTON-compressed region
     int                  lazy_decode_steps_    = 0; // decode steps since prefill
     int                  lazy_triggers_used_   = 0; // bounded on-demand refresh bursts used so far
+    int                  lazy_max_triggers_    = 4; // max bounded lazy-refresh bursts per request
+    int                  lazy_max_tiles_burst_ = 6; // max 64-tok tiles refreshed per burst
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
+    // LazyPHOTON memory of the live session: a turn resumed in place after a PHOTON prompt
+    // reuses the compressed KV as it is, so the range, the exact tiles and the front anchor
+    // survive the request (see remember_session_refinement / resume_session).
+    int sess_comp_start_ = 0;
+    int sess_comp_end_   = 0;
+    std::vector<int>     sess_tiles_;
+    std::vector<uint8_t> sess_anchor_f16_;
+    static constexpr size_t kAnchorBytes =
+        static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(half);
+    void remember_session_refinement(bool resumed);
+    void arm_lazy_photon(const int64_t* tokens, int total_M, int comp_start, int comp_end,
+                         const std::vector<int>& tiles, bool replay_spans);
+
+    // Hybrid Prompt-Lookup / N-gram suffix ring (recent prompt + generated tokens)
+    std::vector<int64_t> recent_tokens_;
+    void append_recent_tokens(const int64_t* toks, int n);
+
+    // In-place session resume: host copy of the recurrent state (GDN + conv + PLE conv + QSA idx tail) at `len`.
+    // QSA KV is append-only, so rolling back to `len` needs only `kv_.seq_len = len`.
+    struct RecurrentCheckpoint {
+        std::vector<uint8_t> buf;
+        int64_t ple_last_ids[2] = {0, 0};
+        int len = 0; // 0 = invalid
+    };
+    RecurrentCheckpoint ckpt_sys_;            // end of the pinned system/tools prefix
+    RecurrentCheckpoint ckpt_last_;           // end of the last prefilled prompt (= start of the assistant turn)
+    std::vector<int64_t> session_prompt_;     // prompt whose KV occupies kv_[0, size); empty = nothing reusable
+    void save_checkpoint(RecurrentCheckpoint& c, int len);
+    void restore_checkpoint(const RecurrentCheckpoint& c);
+    int  resume_session(const int64_t* tokens, int M);
+    int  session_resume_len(const int64_t* tokens, int M) const;
+    struct SessionStash {
+        RecurrentCheckpoint sys, last;
+        std::vector<int64_t> prompt;
+        std::vector<uint8_t> kv; // packed KV chunks [0, kv_chunks * BLOCK_TOKENS)
+        int kv_chunks = 0;
+        int sess_comp_start = 0;  // the session's LazyPHOTON memory, set aside with it
+        int sess_comp_end   = 0;
+        std::vector<int>     sess_tiles;
+        std::vector<uint8_t> sess_anchor;
+    };
+    SessionStash stash_;
+    bool guest_ = false;
+    std::function<bool()> cancel_;
+    void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
+    int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
     bool initialized_ = false;
+};
+
+// Scope of a guest request; see HyperFoldEngine::begin_guest().
+class GuestScope {
+public:
+    GuestScope(HyperFoldEngine& e, const int64_t* tokens, int M, int footprint)
+        : e_(e), on_(e.begin_guest(tokens, M, footprint)) {}
+    ~GuestScope() { if (on_) e_.end_guest(); }
+    GuestScope(const GuestScope&) = delete;
+    GuestScope& operator=(const GuestScope&) = delete;
+
+private:
+    HyperFoldEngine& e_;
+    bool on_;
 };
 
 } // namespace hf

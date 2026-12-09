@@ -35,20 +35,21 @@ int main(int argc, char** argv) {
         else if (a == "--tier2-kv") ecfg.alloc_tier2_cold_kv = true;
         else if (a == "--mtp") ecfg.load_mtp = true;
         else if (a == "--dfly2") { ecfg.load_dfly2 = true; ecfg.dfly2_path = next(); }
-        else if (a == "--draft-k") ecfg.dfly2_draft_k = std::stoi(next());
+        else if (a == "--draft-k") { ecfg.dfly2_draft_k = std::stoi(next()); ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--photon") { ecfg.load_photon = true; ecfg.photon_path = next(); }
         else if (a == "--photon-front-exact") ecfg.photon_front_exact = std::stoi(next());
         else if (a == "--photon-mode-b") ecfg.photon_mode_b = true;
         else if (a == "--vram-kv-cap") ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
+        else if (a == "--think-budget") scfg.think_budget = std::stoi(next());
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: hyperfold-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                         "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                         "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                         "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                         "[--photon-front-exact 512] [--photon-mode-b] "
-                        "[--vram-kv-cap <tok>] [--max-context <tok>]\n");
+                        "[--vram-kv-cap <tok>] [--max-context <tok>] [--think-budget <tok>]\n");
             return 0;
         }
         else std::fprintf(stderr, "warning: unknown flag ignored: %s\n", a.c_str());

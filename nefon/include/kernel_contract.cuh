@@ -339,5 +339,17 @@ void launch_mtp_single_step(
     cublasHandle_t cublas,
     cudaStream_t stream
 );
+void launch_mtp_prefill_chunk(
+    const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
+    const int64_t* tokens_next,  // [M] host token IDs for positions mtp_pos+1..mtp_pos+M
+    int M,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    const HostHugePageDma& host_dma,
+    QsaPagedKvCache& mtp_kv,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
 
 } // namespace hf
