@@ -810,6 +810,14 @@ const float* HyperFoldEngine::forward_tokens(
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_m1_packet_, h_pkt, sizeof(M1InputPacket), cudaMemcpyHostToDevice, stream_compute_));
         HF_CUDA_CHECK(cudaEventRecord(ev_m1_dma_[pkt_idx], stream_compute_));
+        // Keep MTP QSA KV synchronized when M=1 graphed fallback runs
+        if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len == kv_.seq_len - 1 &&
+            mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+            launch_mtp_prefill_chunk(
+                d_prev_streams_, tokens, 1, mtp_kv_.seq_len,
+                weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+            mtp_kv_.seq_len += 1;
+        }
         HF_CUDA_CHECK(cudaGraphLaunch(graph_m1_exec_[slot][is_sparse], stream_compute_));
 
         kv_.seq_len += 1;
@@ -955,7 +963,30 @@ const float* HyperFoldEngine::forward_tokens(
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
                 hooks->on_snap("hyper_connection_mixer", d_mixed_, static_cast<size_t>(chunk) * ModelConfig::HIDDEN_SIZE, true);
             }
+        } else if (pend_y != nullptr) {
+            launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
+        }
 
+        // Prefill MTP QSA KV cache BEFORE overwriting d_prev_streams_ with R[past_len + chunk - 1]
+        if (weights_.mtp.loaded) {
+            // Feed (R[past_len-1], tokens[offset]) if continuing from a prior chunk/step
+            if (past_len > 0 && mtp_kv_.seq_len == past_len - 1 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+                launch_mtp_prefill_chunk(
+                    d_prev_streams_, tokens + offset, 1, mtp_kv_.seq_len,
+                    weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                mtp_kv_.seq_len += 1;
+            }
+            // Feed (d_streams_[0..chunk-2], tokens[offset+1..offset+chunk-1]) for this chunk
+            if (chunk > 1 && mtp_kv_.seq_len == past_len && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+                const int feed_n = std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+                launch_mtp_prefill_chunk(
+                    d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
+                    weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                mtp_kv_.seq_len += feed_n;
+            }
+        }
+
+        if (is_last_chunk && compute_logits) {
             // Project ONLY the last token through 6-bpw lm_head (2048 -> 248,320)
             // Save pre-collapse 4-stream stack & post-mixer hidden for drafters (MTP / DFly2)!
             const float* last_streams = d_streams_ + static_cast<size_t>(chunk - 1) * ModelConfig::HC_FLAT_DIM;
@@ -968,8 +999,11 @@ const float* HyperFoldEngine::forward_tokens(
                                           cudaMemcpyDeviceToDevice, stream_compute_));
             launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
             last_logits_ptr = d_logits_;
-        } else if (pend_y != nullptr) {
-            launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
+        } else if (weights_.mtp.loaded) {
+            const float* last_streams = d_streams_ + static_cast<size_t>(chunk - 1) * ModelConfig::HC_FLAT_DIM;
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_prev_streams_, last_streams,
+                                          ModelConfig::HC_FLAT_DIM * sizeof(float),
+                                          cudaMemcpyDeviceToDevice, stream_compute_));
         }
 
         // Advance committed state & PLE 2-token history
@@ -2269,7 +2303,15 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
-    mtp_kv_.seq_len = mtp_base_pos + res.num_emitted;
+    // Refresh MTP KV slots [mtp_base_pos + 1 .. mtp_base_pos + num_emitted - 1] with exact
+    // target backbone streams (slot mtp_base_pos already used exact d_prev_streams_ on k=0).
+    if (res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
+        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
+        launch_mtp_prefill_chunk(
+            d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
+            weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+    }
+    mtp_kv_.seq_len = std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
     return res;
 }
 
