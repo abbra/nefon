@@ -103,7 +103,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
 
-Multi-turn sessions (agent loops) reuse the live KV cache in place: the server keeps two ~62 MiB host recurrent-state checkpoints (end of the system/tools prefix, end of the last prompt), so each turn prefills only the new suffix, with no `--no-prefix-ring` memory cost. The system/tools prefix is always prefilled at exact 1x, even with `--photon`. Not available with `--photon-mode-b`.
+Multi-turn sessions (agent loops) reuse the live KV cache in place: the server keeps two ~62 MiB host recurrent-state checkpoints (end of the system/tools prefix, end of the last prompt), so each turn prefills only the new suffix, with no `--no-prefix-ring` memory cost. The system/tools prefix is always prefilled at exact 1x, even with `--photon`. Small unrelated requests (title generation, prediction; <= 8k tokens, different system prompt) run as guests: the KV they could overwrite is spilled to host RAM (<= ~90 MiB) and put back afterwards, so they do not evict the session. Not available with `--photon-mode-b`.
 
 ## API Endpoints
 

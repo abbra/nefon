@@ -709,6 +709,8 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                                 static_cast<int>(prompt_ids.size()) + max_tokens + 16);
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
@@ -881,6 +883,8 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
+                                     static_cast<int>(pids.size()) + max_tokens + 16);
                     const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     auto t_prefill = std::chrono::steady_clock::now();
@@ -1177,6 +1181,8 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                                 static_cast<int>(prompt_ids.size()) + max_tokens + 16);
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
@@ -1349,6 +1355,8 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
+                                     static_cast<int>(pids.size()) + max_tokens + 16);
                     const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     auto t_prefill = std::chrono::steady_clock::now();
