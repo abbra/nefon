@@ -326,9 +326,9 @@ struct AdaptiveSpecController {
     float ema_step_ms = 9.0f;
     float ema_emitted = 2.0f;
     float m1_ms_per_tok = 5.82f;
-    float k2_base_ms = 9.00f;
-    float k3_base_ms = 9.60f;
-    float k5_base_ms = 11.40f;
+    float k_ms[6] = {5.82f, 8.00f, 9.00f, 9.60f, 10.50f, 11.40f};
+    bool  m1_seeded = false;
+    bool  spec_seeded[6] = {};
     int   steps_in_mode = 0;
     int   m1_cooldown = 0;
     int   m1_backoff = 20;
@@ -336,21 +336,31 @@ struct AdaptiveSpecController {
     int   total_m1_steps = 0;
     int   total_accepted = 0;
 
+    static float expected_spec_to_m1_ratio(int k) {
+        if (k <= 2) return 1.40f;
+        if (k == 3) return 1.60f;
+        return 1.90f;
+    }
+
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0) {
         enabled  = has_dfly2;
         max_k    = std::max(1, std::min(cfg_k, 5));
         use_spec = has_dfly2;
         const bool sparse = (prompt_len >= 2048);
         m1_ms_per_tok = sparse ? 6.36f : 5.82f;
-        k2_base_ms    = sparse ? 10.55f : 9.00f;
-        k3_base_ms    = sparse ? 11.65f : 9.60f;
-        k5_base_ms    = sparse ? 14.35f : 11.40f;
-        // Start at empirically optimal K for RTX 3090:
-        //   - Prose / high-temp (T >= 0.45): K=2 (instant 180-267 tok/s on VN & EN Prose, scales up to 3/5!)
-        //   - Coding / JSON / greedy (T < 0.45): K=3 (instant 201-274 tok/s, scales up to K=5 on high accept!)
+        k_ms[1] = sparse ? 9.50f  : 8.20f;
+        k_ms[2] = sparse ? 10.55f : 9.00f;
+        k_ms[3] = sparse ? 11.65f : 9.60f;
+        k_ms[4] = sparse ? 13.00f : 10.50f;
+        k_ms[5] = sparse ? 14.35f : 11.40f;
+        m1_seeded = false;
+        for (int i = 0; i < 6; ++i) spec_seeded[i] = false;
+        // Start at empirically optimal K:
+        //   - Prose / high-temp (T >= 0.45): K=2
+        //   - Coding / JSON / greedy (T < 0.45): K=min(max_k, 3)
         cur_k       = (temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3);
         ema_acc     = (cur_k >= 3) ? 1.4f : 0.9f;
-        ema_step_ms = (cur_k >= 3) ? k3_base_ms : k2_base_ms;
+        ema_step_ms = k_ms[cur_k];
         ema_emitted = 1.0f + ema_acc;
         steps_in_mode = 0;
         m1_cooldown = 0;
@@ -363,10 +373,25 @@ struct AdaptiveSpecController {
     void observe_spec(int accepted, int emitted, double step_ms) {
         ++total_spec_steps;
         total_accepted += accepted;
-        // Track E[step_ms] and E[emitted] SEPARATELY (avoids Jensen's inequality bias E[ms/n] >> E[ms]/E[n]!)
-        // Ignore one-time CUDA Graph capture spikes (> 25 ms) so they never falsely trigger M=1 fallback.
-        if (step_ms < 25.0) {
-            ema_step_ms = 0.78f * ema_step_ms + 0.22f * static_cast<float>(step_ms);
+        const float sms = static_cast<float>(step_ms);
+        // Hardware-agnostic outlier filter: ignore one-time graph capture or LazyPHOTON refresh spikes
+        // (> 250 ms before seeding, or > 2.5x running EMA once seeded) so both 6 ms discrete GPUs
+        // and 45-90 ms integrated APUs track real step latency accurately.
+        if (!spec_seeded[cur_k]) {
+            if (sms > 0.5f && sms < 250.0f) {
+                spec_seeded[cur_k] = true;
+                k_ms[cur_k] = sms;
+                ema_step_ms = sms;
+                if (!m1_seeded) {
+                    m1_ms_per_tok = sms / expected_spec_to_m1_ratio(cur_k);
+                    for (int k = 1; k <= 5; ++k) {
+                        if (!spec_seeded[k]) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
+                    }
+                }
+            }
+        } else if (sms < ema_step_ms * 2.5f) {
+            ema_step_ms = 0.78f * ema_step_ms + 0.22f * sms;
+            k_ms[cur_k] = ema_step_ms;
         }
         ema_acc     = 0.78f * ema_acc     + 0.22f * static_cast<float>(accepted);
         ema_emitted = 0.78f * ema_emitted + 0.22f * static_cast<float>(emitted);
@@ -377,23 +402,23 @@ struct AdaptiveSpecController {
 
         if (cur_k >= 5 && ema_acc < 1.45f) {
             cur_k = std::min(max_k, 3);
-            ema_step_ms = k3_base_ms;
+            ema_step_ms = k_ms[cur_k];
             steps_in_mode = 0;
         } else if (cur_k == 3) {
             if (max_k >= 5 && ema_acc > 1.65f) {
                 cur_k = max_k;
-                ema_step_ms = k5_base_ms;
+                ema_step_ms = k_ms[cur_k];
                 steps_in_mode = 0;
                 m1_backoff = 20;
             } else if (ema_acc < 0.90f) {
                 cur_k = 2;
-                ema_step_ms = k2_base_ms;
+                ema_step_ms = k_ms[cur_k];
                 steps_in_mode = 0;
             }
         } else if (cur_k <= 2) {
             if (max_k >= 3 && ema_acc > 1.15f) {
                 cur_k = 3;
-                ema_step_ms = k3_base_ms;
+                ema_step_ms = k_ms[cur_k];
                 steps_in_mode = 0;
                 m1_backoff = 20;
             } else if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
@@ -409,14 +434,20 @@ struct AdaptiveSpecController {
 
     void observe_m1(double step_ms) {
         ++total_m1_steps;
-        if (step_ms < 25.0) {
-            m1_ms_per_tok = 0.80f * m1_ms_per_tok + 0.20f * static_cast<float>(step_ms);
+        const float sms = static_cast<float>(step_ms);
+        if (!m1_seeded) {
+            if (sms > 0.5f && sms < 250.0f) {
+                m1_seeded = true;
+                m1_ms_per_tok = sms;
+            }
+        } else if (sms < m1_ms_per_tok * 2.5f) {
+            m1_ms_per_tok = 0.80f * m1_ms_per_tok + 0.20f * sms;
         }
         if (enabled && m1_cooldown > 0 && --m1_cooldown == 0) {
             use_spec = true;
             cur_k = std::min(max_k, 2);
             ema_acc = 0.85f;
-            ema_step_ms = k2_base_ms;
+            ema_step_ms = k_ms[cur_k];
             ema_emitted = 1.85f;
             steps_in_mode = 0;
         }
