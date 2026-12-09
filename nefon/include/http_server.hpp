@@ -17,6 +17,7 @@ struct ServerConfig {
     int default_max_tokens = 4096;
     int cap_max_tokens = 32768;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
+    int think_budget = 0;         // max <think> tokens per request: >0 fixed, 0 = max_tokens/2, <0 off
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).

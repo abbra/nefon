@@ -317,6 +317,55 @@ struct BusyGuard {
     ~BusyGuard() { flag.store(false); }
 };
 
+// Server-side thinking budget: once a request has spent `limit` tokens inside <think> without closing it, a
+// closing phrase is forced so the rest of max_tokens goes to the answer / tool call. Without it a long
+// reasoning pass hits max_tokens mid-thought and the client sees finish_reason=length with no tool call.
+struct ThinkBudget {
+    bool in_think = false;
+    int limit = 0; // 0 = disabled
+    int used = 0;
+    int64_t close_id = 0;
+    std::vector<int64_t> forced;
+
+    // cfg_budget: >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
+    static ThinkBudget make(bool start_in_think, int cfg_budget, int max_tokens, const Qwen4Tokenizer& tok) {
+        ThinkBudget b;
+        int limit = cfg_budget > 0 ? cfg_budget : max_tokens / 2;
+        limit = std::min(limit, max_tokens - 256); // always leave room for the answer
+        if (cfg_budget < 0 || limit <= 0 || !start_in_think) return b;
+        b.in_think = true;
+        b.limit = limit;
+        b.close_id = tok.think_close_id();
+        b.forced = tok.tokenize_segment(
+            "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n</think>\n\n", true);
+        return b;
+    }
+    void observe(int64_t t) {
+        if (!in_think) return;
+        if (t == close_id) in_think = false; else ++used;
+    }
+    bool due() const { return in_think && used >= limit; }
+
+    // `pending` is the last emitted, not yet fed token. Feeds it plus the closing phrase in one pass, emits the
+    // phrase, then samples and emits the first token of the answer. Returns false when generation must stop.
+    template <class Emit>
+    bool force_close(HyperFoldEngine& eng, int64_t& pending, const SamplingParams& sp, uint64_t& step_ctr,
+                     int max_ctx, Emit&& emit) {
+        in_think = false;
+        std::vector<int64_t> seq;
+        seq.reserve(forced.size() + 1);
+        seq.push_back(pending);
+        seq.insert(seq.end(), forced.begin(), forced.end());
+        if (eng.seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true; // no headroom; the loop's length check ends the request
+        eng.forward_tokens(seq.data(), static_cast<int>(seq.size()), true);
+        for (int64_t t : forced) {
+            if (!emit(t)) return false;
+        }
+        pending = eng.sample_token_gpu(sp, step_ctr++);
+        return emit(pending);
+    }
+};
+
 struct AdaptiveSpecController {
     bool  enabled = false;
     bool  use_spec = false;
@@ -714,6 +763,7 @@ void OpenAiHttpServer::run() {
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content, acc_raw;
@@ -728,6 +778,7 @@ void OpenAiHttpServer::run() {
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     ++out_tokens;
+                    think.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
                         return false;
@@ -782,6 +833,7 @@ void OpenAiHttpServer::run() {
                         cont = emit_token(pending);
                         spec.observe_m1(step_ms);
                     }
+                    if (cont && think.due()) cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token);
                 }
 
                 std::string rem = utf8.flush();
@@ -889,6 +941,7 @@ void OpenAiHttpServer::run() {
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     auto t_prefill = std::chrono::steady_clock::now();
 
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
                     ThinkSplit splitter(start_in_think);
                     ToolCallStreamParser tc_parser(tdefs, call_prefix);
                     Utf8StreamDecoder utf8;
@@ -931,6 +984,7 @@ void OpenAiHttpServer::run() {
                             return false;
                         }
                         ++out_tokens;
+                        think.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) {
                             finish_reason = "stop";
                             return false;
@@ -995,6 +1049,10 @@ void OpenAiHttpServer::run() {
                             cont = emit_sse_tok(pending);
                             flush_sse();
                             spec.observe_m1(step_ms);
+                        }
+                        if (cont && think.due()) {
+                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            flush_sse();
                         }
                     }
 
@@ -1186,6 +1244,7 @@ void OpenAiHttpServer::run() {
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content;
@@ -1200,6 +1259,7 @@ void OpenAiHttpServer::run() {
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     ++out_tokens;
+                    think.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
                         return false;
@@ -1246,6 +1306,7 @@ void OpenAiHttpServer::run() {
                         cont = emit_token(pending);
                         spec.observe_m1(step_ms);
                     }
+                    if (cont && think.due()) cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token);
                 }
 
                 std::string rem = utf8.flush();
@@ -1462,6 +1523,7 @@ void OpenAiHttpServer::run() {
                         queue_ev("content_block_stop", {{"type", "content_block_stop"}, {"index", tidx}});
                     };
 
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
                     ThinkSplit splitter(start_in_think);
                     ToolCallStreamParser tc_parser(tdefs, call_prefix);
                     Utf8StreamDecoder utf8;
@@ -1478,6 +1540,7 @@ void OpenAiHttpServer::run() {
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
+                        think.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
@@ -1528,6 +1591,10 @@ void OpenAiHttpServer::run() {
                             cont = emit_sse_tok(pending);
                             flush_ev();
                             spec.observe_m1(step_ms);
+                        }
+                        if (cont && think.due()) {
+                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            flush_ev();
                         }
                     }
 

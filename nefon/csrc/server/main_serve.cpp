@@ -40,12 +40,13 @@ int main(int argc, char** argv) {
         else if (a == "--vram-kv-cap") ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
+        else if (a == "--think-budget") scfg.think_budget = std::stoi(next());
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: hyperfold-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                         "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                         "[--no-prefix-ring] [--tier2-kv] [--mtp] "
                         "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] [--photon-mode-b] "
-                        "[--vram-kv-cap <tok>] [--max-context <tok>]\n");
+                        "[--vram-kv-cap <tok>] [--max-context <tok>] [--think-budget <tok>]\n");
             return 0;
         }
     }
