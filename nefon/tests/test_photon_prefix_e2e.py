@@ -484,7 +484,10 @@ def test_t2_long_agent(url, sizer, expect_capture, target):
         msgs.append({"role": "assistant", "content": "", "tool_calls": [tc]})
         msgs.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{i}"), "content": result})
 
-    final_q = ("\n\nNo more tools. Answer in exactly this format, one line each, and nothing else:\n"
+    # Four tool turns in a row make a tool call the likely next move; say plainly that this
+    # turn is not one, or the reply is a tool call and the recall question goes unanswered.
+    final_q = ("\n\nNo more tools. Do not call any tool in this reply and do not write code. "
+               "Answer from the archive above in exactly this format, one line each, and nothing else:\n"
                "ALPHA=<passkey>\nBETA=<passkey>\nGAMMA=<passkey>\nF=<fahrenheit value>")
     msgs.append({"role": "user", "content": final_q})
     final = chat(url, msgs, max_tokens=160)
@@ -492,6 +495,10 @@ def test_t2_long_agent(url, sizer, expect_capture, target):
     found = [n for n in needles if n in final["content"]]
     frow.update({"turn": len(turns) + 1, "needles_found": len(found), "has_fahrenheit": "70.52" in final["content"],
                  "content": final["content"][:200]})
+    if final["tool_calls"]:
+        called = [tc.get("function", {}).get("name") for tc in final["tool_calls"]]
+        frow["tool_called"] = called
+        failures.append(f"final turn called a tool ({', '.join(str(c) for c in called)}) instead of answering")
     if len(found) != len(needles):
         failures.append(f"final answer names {len(found)} of {len(needles)} passkeys")
     if not frow["has_fahrenheit"]:
