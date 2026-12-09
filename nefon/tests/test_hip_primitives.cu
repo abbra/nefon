@@ -1,0 +1,230 @@
+#include <cstdio>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include <stdexcept>
+
+#include "arena_allocator.cuh"
+#include "exl3_sm86/mcg_codebook.cuh"
+
+using namespace hf;
+
+// 1. Test EXL3 mul1 decode (unsigned __dp4a + __byte_perm + __hfma2)
+__global__ void test_mul1_kernel(const uint32_t* in_w, float* out_f, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n / 2) {
+        half2 h = decode_mul1_2(in_w[2 * i], in_w[2 * i + 1]);
+        float2 f = __half22float2(h);
+        out_f[2 * i]     = f.x;
+        out_f[2 * i + 1] = f.y;
+    }
+}
+
+// 2. Test WHT-128 warp butterfly
+__global__ void test_wht128_kernel(const float* in, float* out) {
+    int lane = threadIdx.x & 31;
+    float v0 = in[lane * 4 + 0];
+    float v1 = in[lane * 4 + 1];
+    float v2 = in[lane * 4 + 2];
+    float v3 = in[lane * 4 + 3];
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+    out[lane * 4 + 0] = v0;
+    out[lane * 4 + 1] = v1;
+    out[lane * 4 + 2] = v2;
+    out[lane * 4 + 3] = v3;
+}
+
+// 3. Test mma_m16n8k16_f32_f16 (A[16,16] row-major, B[8,16] row-major -> C[16,8] row-major)
+__global__ void test_mma_f16_f32_kernel(const half* A, const half* B, float* C) {
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    auto pack2 = [](half x, half y) -> uint32_t {
+        half2 h = __halves2half2(x, y);
+        return *reinterpret_cast<const uint32_t*>(&h);
+    };
+    uint32_t a0 = pack2(A[g * 16 + t * 2],       A[g * 16 + t * 2 + 1]);
+    uint32_t a1 = pack2(A[(g + 8) * 16 + t * 2], A[(g + 8) * 16 + t * 2 + 1]);
+    uint32_t a2 = pack2(A[g * 16 + t * 2 + 8],   A[g * 16 + t * 2 + 9]);
+    uint32_t a3 = pack2(A[(g + 8) * 16 + t * 2 + 8], A[(g + 8) * 16 + t * 2 + 9]);
+    uint32_t b0 = pack2(B[g * 16 + t * 2],       B[g * 16 + t * 2 + 1]);
+    uint32_t b1 = pack2(B[g * 16 + t * 2 + 8],   B[g * 16 + t * 2 + 9]);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+
+    C[g * 8 + t * 2]           = d0;
+    C[g * 8 + t * 2 + 1]       = d1;
+    C[(g + 8) * 8 + t * 2]     = d2;
+    C[(g + 8) * 8 + t * 2 + 1] = d3;
+}
+
+// 4. Test mma_m16n8k8_f32_tf32 (A[16,8] row-major, B[8,8] row-major -> C[16,8] row-major)
+__global__ void test_mma_tf32_kernel(const float* A, const float* B, float* C) {
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    uint32_t a0 = f32_to_tf32_rna(A[g * 8 + t]);
+    uint32_t a1 = f32_to_tf32_rna(A[(g + 8) * 8 + t]);
+    uint32_t a2 = f32_to_tf32_rna(A[g * 8 + t + 4]);
+    uint32_t a3 = f32_to_tf32_rna(A[(g + 8) * 8 + t + 4]);
+    uint32_t b0 = f32_to_tf32_rna(B[g * 8 + t]);
+    uint32_t b1 = f32_to_tf32_rna(B[g * 8 + t + 4]);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mma_m16n8k8_f32_tf32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+
+    C[g * 8 + t * 2]           = d0;
+    C[g * 8 + t * 2 + 1]       = d1;
+    C[(g + 8) * 8 + t * 2]     = d2;
+    C[(g + 8) * 8 + t * 2 + 1] = d3;
+}
+
+static float cpu_mul1_ref(uint32_t w) {
+    uint32_t x = (w & 0xFFFFu) * EXL3_MUL1_CONST;
+    uint32_t sum = EXL3_MUL1_ACC
+        + ((x >> 0) & 0xFFu)
+        + ((x >> 8) & 0xFFu)
+        + ((x >> 16) & 0xFFu)
+        + ((x >> 24) & 0xFFu);
+    uint16_t h16 = static_cast<uint16_t>(sum);
+    // Exact fp16 decode of sum, 0x1eee, 0xc931
+    auto h2f = [](uint16_t bits) -> float {
+        half h = *reinterpret_cast<const half*>(&bits);
+        return __half2float(h);
+    };
+    return h2f(h16) * h2f(0x1eeeu) + h2f(0xc931u);
+}
+
+int main() {
+    HF_CUDA_CHECK(cudaSetDevice(0));
+    cudaDeviceProp prop{};
+    HF_CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    std::printf("Running HIP primitive parity tests on %s (%s, %d CUs)\n",
+                prop.name, prop.gcnArchName, prop.multiProcessorCount);
+
+    // --- 1. EXL3 mul1 ---
+    {
+        constexpr int N = 1024;
+        std::vector<uint32_t> h_in(N);
+        for (int i = 0; i < N; ++i) h_in[i] = static_cast<uint32_t>((i * 2654435761u) & 0xFFFFu);
+        uint32_t* d_in = nullptr;
+        float* d_out = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_in, N * sizeof(uint32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out, N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_in, h_in.data(), N * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        test_mul1_kernel<<<(N / 2 + 63) / 64, 64>>>(d_in, d_out, N);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_out(N);
+        HF_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            float ref = cpu_mul1_ref(h_in[i]);
+            max_err = std::max(max_err, std::fabs(h_out[i] - ref));
+        }
+        cudaFree(d_in); cudaFree(d_out);
+        std::printf("[PASS=%d] EXL3 mul1 decode (unsigned dp4a + byte_perm): max_err = %.6g\n",
+                    max_err < 1e-2f, max_err);
+        if (max_err >= 1e-2f) return 1;
+    }
+
+    // --- 2. WHT-128 ---
+    {
+        std::vector<float> h_in(128), h_out(128), h_ref(128);
+        for (int i = 0; i < 128; ++i) h_in[i] = std::sin(0.13f * i) - 0.5f * std::cos(0.07f * i);
+        h_ref = h_in;
+        for (int len = 1; len < 128; len <<= 1) {
+            for (int i = 0; i < 128; i += 2 * len) {
+                for (int j = 0; j < len; ++j) {
+                    float a = h_ref[i + j], b = h_ref[i + j + len];
+                    h_ref[i + j] = a + b;
+                    h_ref[i + j + len] = a - b;
+                }
+            }
+        }
+        for (float& v : h_ref) v *= WHT128_RSCALE;
+
+        float *d_in = nullptr, *d_out = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_in, 128 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out, 128 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_in, h_in.data(), 128 * sizeof(float), cudaMemcpyHostToDevice));
+        test_wht128_kernel<<<1, 32>>>(d_in, d_out);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        HF_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, 128 * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (int i = 0; i < 128; ++i) max_err = std::max(max_err, std::fabs(h_out[i] - h_ref[i]));
+        cudaFree(d_in); cudaFree(d_out);
+        std::printf("[PASS=%d] WHT-128 warp butterfly: max_err = %.6g\n", max_err < 1e-5f, max_err);
+        if (max_err >= 1e-5f) return 2;
+    }
+
+    // --- 3. mma_m16n8k16_f32_f16 ---
+    {
+        std::vector<half> hA(16 * 16), hB(8 * 16);
+        for (int i = 0; i < 16 * 16; ++i) hA[i] = __float2half(0.05f * ((i % 13) - 6));
+        for (int i = 0; i < 8 * 16; ++i)  hB[i] = __float2half(0.07f * ((i % 11) - 5));
+        half *dA = nullptr, *dB = nullptr;
+        float *dC = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dA, hA.size() * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dB, hB.size() * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dC, 16 * 8 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dA, hA.data(), hA.size() * sizeof(half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(half), cudaMemcpyHostToDevice));
+        test_mma_f16_f32_kernel<<<1, 32>>>(dA, dB, dC);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hC(16 * 8);
+        HF_CUDA_CHECK(cudaMemcpy(hC.data(), dC, 16 * 8 * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < 16; ++k) ref += double(__half2float(hA[m * 16 + k])) * double(__half2float(hB[n * 16 + k]));
+                max_err = std::max(max_err, static_cast<float>(std::fabs(hC[m * 8 + n] - ref)));
+            }
+        }
+        cudaFree(dA); cudaFree(dB); cudaFree(dC);
+        std::printf("[PASS=%d] mma_m16n8k16_f32_f16 Wave32 layout: max_err = %.6g\n", max_err < 1e-5f, max_err);
+        if (max_err >= 1e-5f) return 3;
+    }
+
+    // --- 4. mma_m16n8k8_f32_tf32 ---
+    {
+        std::vector<float> hA(16 * 8), hB(8 * 8);
+        for (int i = 0; i < 16 * 8; ++i) hA[i] = 0.11f * ((i % 17) - 8);
+        for (int i = 0; i < 8 * 8; ++i)  hB[i] = 0.09f * ((i % 13) - 6);
+        float *dA = nullptr, *dB = nullptr, *dC = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dA, hA.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dB, hB.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dC, 16 * 8 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dA, hA.data(), hA.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(float), cudaMemcpyHostToDevice));
+        test_mma_tf32_kernel<<<1, 32>>>(dA, dB, dC);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hC(16 * 8);
+        HF_CUDA_CHECK(cudaMemcpy(hC.data(), dC, 16 * 8 * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < 8; ++k) ref += double(hA[m * 8 + k]) * double(hB[n * 8 + k]);
+                max_err = std::max(max_err, static_cast<float>(std::fabs(hC[m * 8 + n] - ref)));
+            }
+        }
+        cudaFree(dA); cudaFree(dB); cudaFree(dC);
+        std::printf("[PASS=%d] mma_m16n8k8_f32_tf32 Wave32 layout: max_err = %.6g\n", max_err < 1e-5f, max_err);
+        if (max_err >= 1e-5f) return 4;
+    }
+
+    // --- 5. StaticGpuArena smoke test (64 MiB) ---
+    {
+        StaticGpuArena arena;
+        arena.init(0, 64ULL << 20);
+        void* p = arena.alloc(1ULL << 20, "smoke_test");
+        if (!p) return 5;
+        arena.release();
+        std::printf("[PASS=1] StaticGpuArena 64 MiB alloc/release\n");
+    }
+
+    std::printf("ALL HIP PRIMITIVE PARITY TESTS PASSED!\n");
+    return 0;
+}
