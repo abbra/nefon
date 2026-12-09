@@ -13,13 +13,17 @@ What it checks
   T2  long-context tool agent (~130K tokens, 6 turns). Every tool call must parse and
       match its JSON schema. On a server that captures PHOTON prefills, turns 2..n must
       restore >= 97% of the prompt and prefill >= 3x faster than the cold turn.
-  T3  front reuse across conversations: a second conversation that shares only the system
-      prompt + <tools> block restores those front tokens on its own first turn.
+  T3  what a first turn can restore. (a) The same PHOTON prompt sent again restores the
+      leaf the first request captured: this is what says the server captures PHOTON
+      prefills. (b) A second conversation that shares only the system prompt + <tools>
+      block restores those front tokens on its own first turn, as far as the server's
+      front anchor (--photon-front-exact, --front-tokens here; 512 by default, which is
+      below one ring boundary, so nothing is reused by design).
   T4  paired needle battery (~33K tokens): the same needles asked on a cold turn and
       again on a cache-hit turn. The warm turn must restore turn 1 up to its last ring
       boundary, and its recall must not drop. Also checks determinism.
   T5  mid-length probe (8.5K .. 13K tokens): needle recall per length. Measurement only.
-      This is the range where a default front anchor of 8,192 no longer fits.
+      This is the range where an opt-in front anchor of 8,192 no longer fits.
   T6  decode speed: cold turn vs cache-hit turn on a long generation, with the DFly2
       acceptance rate, to show whether a warm-turn speedup is skipped work or not.
 
@@ -410,15 +414,24 @@ def test_t1_health(url):
     return "PASS", rec
 
 
-def test_t3_front_reuse(url, sizer):
-    """Two conversations that share only the system prompt + <tools> block."""
+def test_t3_front_reuse(url, sizer, front_anchor):
+    """(a) the same PHOTON prompt again, (b) a conversation that shares only the front."""
     front_tokens = count_tokens(url, SYSTEM_AGENT, "")
     doc_a, _ = sizer.build(12000, [], [])
     doc_b, _ = sizer.build(12000, [], [])
     q = "\n\nReply with the single word OK and nothing else."
-    chat(url, [{"role": "system", "content": SYSTEM_AGENT}, {"role": "user", "content": doc_a + q}], max_tokens=8)
+    msgs_a = [{"role": "system", "content": SYSTEM_AGENT}, {"role": "user", "content": doc_a + q}]
+    chat(url, msgs_a, max_tokens=8)
+    # (a) same prompt again: only a server that captures PHOTON prefills restores anything
+    again = chat(url, msgs_a, max_tokens=8)
+    # (b) another conversation: only the system prompt + <tools> block is shared
     second = chat(url, [{"role": "system", "content": SYSTEM_AGENT}, {"role": "user", "content": doc_b + q}], max_tokens=8)
-    rec = {"front_tokens": front_tokens, "first_turn_of_second_conversation": turn_row(second)}
+    # Boundaries of 2,048 tokens inside the part the server keeps exact.
+    reusable = min(front_tokens, max(front_anchor, 0))
+    rec = {"front_tokens": front_tokens, "front_anchor_tokens": front_anchor,
+           "expected_front_reuse": (reusable // 2048) * 2048,
+           "same_prompt_again": turn_row(again),
+           "first_turn_of_second_conversation": turn_row(second)}
     return "MEASURE", rec
 
 
@@ -611,8 +624,10 @@ def pretty(tid, r):
               f"out={t['completion_tokens']:>4} {t.get('valid', '')}")
 
     if tid == "T3":
-        print(f"    shared front ~{r['front_tokens']} tokens; first turn of the second conversation:")
-        row("turn 1", r["first_turn_of_second_conversation"])
+        print(f"    front anchor {r['front_anchor_tokens']} tokens; shared front ~{r['front_tokens']} tokens, "
+              f"of which {r['expected_front_reuse']} can be reused")
+        row("same", r["same_prompt_again"])
+        row("2nd conv", r["first_turn_of_second_conversation"])
     elif tid == "T2":
         for t in r["turns"]:
             row(f"turn {t['turn']}", {**t, "valid": "ok" if t["valid"] else "INVALID " + "; ".join(t["problems"])})
@@ -651,6 +666,8 @@ def main():
     ap.add_argument("--mid-samples", type=int, default=5, help="T5 conversations per length")
     ap.add_argument("--long-target", type=int, default=130000, help="T2 prompt length in tokens")
     ap.add_argument("--needle-target", type=int, default=33000, help="T4 prompt length in tokens")
+    ap.add_argument("--front-tokens", type=int, default=512,
+                    help="what the server was started with for --photon-front-exact (default 512)")
     ap.add_argument("--skip", default="", help="tests to skip, e.g. 2,6")
     args = ap.parse_args()
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
@@ -684,19 +701,24 @@ def main():
 
     if "3" not in skip:
         try:
-            r = record("T3", *test_t3_front_reuse(args.url, sizer))
+            r = record("T3", *test_t3_front_reuse(args.url, sizer, args.front_tokens))
+            leaf_hit = r["same_prompt_again"]["cached"]
             hit = r["first_turn_of_second_conversation"]["cached"]
             if expect is None:
-                expect = hit > 0
+                expect = leaf_hit > 0
                 results["tests"]["T3"]["status"] = "PASS"
-                print("[PASS] T3 (capture support detected)")
+                print(f"[PASS] T3 (capture support {'detected' if expect else 'not found'}: "
+                      f"the same PHOTON prompt again restored {leaf_hit} tokens)")
             else:
                 r["failures"] = []
-                shared = (r["front_tokens"] // 2048) * 2048
+                shared = r["expected_front_reuse"]
+                if expect and leaf_hit <= 0:
+                    r["failures"].append("server was expected to capture PHOTON prefills, yet the same prompt "
+                                         "again restored nothing")
                 if expect and shared >= 2048 and hit != shared:
                     r["failures"].append(f"second conversation restored {hit} front tokens, expected {shared} "
                                          f"(the 2,048 boundaries inside the shared {r['front_tokens']}-token front)")
-                if (not expect) and hit != 0:
+                if (not expect) and (hit != 0 or leaf_hit != 0):
                     r["failures"].append(f"server was expected not to capture PHOTON prefills, yet restored {hit} tokens")
                 results["tests"]["T3"]["status"] = "PASS" if not r["failures"] else "FAIL"
                 print(f"[{results['tests']['T3']['status']}] T3 (asserted)")
