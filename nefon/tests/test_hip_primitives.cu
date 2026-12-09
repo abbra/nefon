@@ -81,7 +81,7 @@ __global__ void test_mma_tf32_kernel(const float* A, const float* B, float* C) {
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-// 5. Test native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA (A[16,16] @ B[16,16]^T -> C[16,16])
+// 5. Test native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA + mma_a_to_wmma_hv / mma_b8_to_wmma_hv
 __global__ void test_hip_wmma_16x16x16_kernel(const half* A, const half* B, float* C) {
     const int lane = threadIdx.x & 31;
     const int l16 = lane & 15;
@@ -94,6 +94,35 @@ __global__ void test_hip_wmma_16x16x16_kernel(const half* A, const half* B, floa
     for (int i = 0; i < 8; ++i) {
         const int r = wmma_acc_row(i, hi);
         C[r * 16 + l16] = acc[i];
+    }
+}
+
+__global__ void test_hip_wmma_repack_kernel(const half* A, const half* B8, float* C) {
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    auto pack2 = [](half x, half y) -> uint32_t {
+        half2 h = __halves2half2(x, y);
+        return *reinterpret_cast<const uint32_t*>(&h);
+    };
+    uint32_t a0 = pack2(A[g * 16 + t * 2],       A[g * 16 + t * 2 + 1]);
+    uint32_t a1 = pack2(A[(g + 8) * 16 + t * 2], A[(g + 8) * 16 + t * 2 + 1]);
+    uint32_t a2 = pack2(A[g * 16 + t * 2 + 8],   A[g * 16 + t * 2 + 9]);
+    uint32_t a3 = pack2(A[(g + 8) * 16 + t * 2 + 8], A[(g + 8) * 16 + t * 2 + 9]);
+    uint32_t b0 = pack2(B8[g * 16 + t * 2],      B8[g * 16 + t * 2 + 1]);
+    uint32_t b1 = pack2(B8[g * 16 + t * 2 + 8],  B8[g * 16 + t * 2 + 9]);
+
+    const wmma_hv_t fa = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+    const wmma_hv_t fb = mma_b8_to_wmma_hv(b0, b1, lane);
+    wmma_fv8_t acc = wmma_fv8_t{0,0,0,0,0,0,0,0};
+    acc = wmma_f16_f32_16x16x16(fa, fb, acc);
+    if (l16 < 8) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            C[wmma_acc_row(i, hi) * 8 + l16] = acc[i];
+        }
     }
 }
 #endif
@@ -263,6 +292,28 @@ int main() {
         (void)cudaFree(dA); (void)cudaFree(dB); (void)cudaFree(dC);
         std::printf("[PASS=%d] native gfx11/12 WMMA 16x16x16 f16->f32: max_err = %.6g\n", max_err < 1e-5f, max_err);
         if (max_err >= 1e-5f) return 5;
+
+        // Also test mma_a_to_wmma_hv + mma_b8_to_wmma_hv register repacking -> WMMA
+        HF_CUDA_CHECK(cudaMalloc(&dA, 16 * 16 * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dB, 8 * 16 * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dC, 16 * 8 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dA, hA.data(), 16 * 16 * sizeof(half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dB, hB.data(), 8 * 16 * sizeof(half), cudaMemcpyHostToDevice));
+        test_hip_wmma_repack_kernel<<<1, 32>>>(dA, dB, dC);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hC8(16 * 8);
+        HF_CUDA_CHECK(cudaMemcpy(hC8.data(), dC, 16 * 8 * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err_r = 0.0f;
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < 16; ++k) ref += double(__half2float(hA[m * 16 + k])) * double(__half2float(hB[n * 16 + k]));
+                max_err_r = std::max(max_err_r, static_cast<float>(std::fabs(hC8[m * 8 + n] - ref)));
+            }
+        }
+        (void)cudaFree(dA); (void)cudaFree(dB); (void)cudaFree(dC);
+        std::printf("[PASS=%d] mma_a/b8_to_wmma_hv repack -> WMMA: max_err = %.6g\n", max_err_r < 1e-5f, max_err_r);
+        if (max_err_r >= 1e-5f) return 6;
     }
 #endif
 

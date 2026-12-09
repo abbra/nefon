@@ -334,7 +334,10 @@ __device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int /*hi*/) {
 
 __device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    // Prevent LLVM -O3 from sinking v_wmma into divergent lane-predicated blocks (e.g. if (l16 < 8)).
+    wmma_fv8_t res = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    asm volatile("" : "+v"(res));
+    return res;
 #else
     (void)a; (void)b; return c;
 #endif
@@ -354,7 +357,9 @@ __device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int hi) {
 
 __device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    wmma_fv8_t res = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    asm volatile("" : "+v"(res));
+    return res;
 #else
     (void)a; (void)b; return c;
 #endif
@@ -363,6 +368,81 @@ __device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv
 __device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 8 * hi + i; }
 #else
 #define NEFON_HIP_HAS_WMMA 0
+#endif
+
+#if NEFON_HIP_HAS_WMMA
+// Convert Ampere m16n8k16 Operand-A registers (a0,a1,a2,a3 holding W[16][16] across the warp)
+// into native RDNA3/3.5/4 Wave32 16x16x16 WMMA operand layout (zero shared memory).
+// Note: use an opaque mask barrier so LLVM -O3 cannot sink __shfl (ds_bpermute) into a
+// divergent branch where source lanes would be masked off in EXEC.
+__device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane
+) {
+    const int l16 = lane & 15;
+    const int g_src = l16 & 7;
+    const int base = g_src << 2;
+    uint32_t m = (l16 >= 8) ? 0xFFFFFFFFu : 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(m));
+#endif
+    auto sel = [m](uint32_t lo, uint32_t hi_v) -> uint32_t {
+        return (lo & ~m) | (hi_v & m);
+    };
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    const int hi = lane >> 4;
+    const uint32_t s0_lo = hi ? a2 : a0;
+    const uint32_t s0_hi = hi ? a3 : a1;
+    uint32_t r0 = __shfl(s0_lo, base | 0, 32), r1 = __shfl(s0_lo, base | 1, 32);
+    uint32_t r2 = __shfl(s0_lo, base | 2, 32), r3 = __shfl(s0_lo, base | 3, 32);
+    uint32_t h0 = __shfl(s0_hi, base | 0, 32), h1 = __shfl(s0_hi, base | 1, 32);
+    uint32_t h2 = __shfl(s0_hi, base | 2, 32), h3 = __shfl(s0_hi, base | 3, 32);
+    uint4 u = make_uint4(sel(r0, h0), sel(r1, h1), sel(r2, h2), sel(r3, h3));
+    return __builtin_bit_cast(wmma_hv_t, u);
+#else
+    uint32_t r0 = __shfl(a0, base | 0, 32), r1 = __shfl(a0, base | 1, 32);
+    uint32_t r2 = __shfl(a0, base | 2, 32), r3 = __shfl(a0, base | 3, 32);
+    uint32_t h0 = __shfl(a1, base | 0, 32), h1 = __shfl(a1, base | 1, 32);
+    uint32_t h2 = __shfl(a1, base | 2, 32), h3 = __shfl(a1, base | 3, 32);
+    uint32_t r4 = __shfl(a2, base | 0, 32), r5 = __shfl(a2, base | 1, 32);
+    uint32_t r6 = __shfl(a2, base | 2, 32), r7 = __shfl(a2, base | 3, 32);
+    uint32_t h4 = __shfl(a3, base | 0, 32), h5 = __shfl(a3, base | 1, 32);
+    uint32_t h6 = __shfl(a3, base | 2, 32), h7 = __shfl(a3, base | 3, 32);
+    wmma_u32x8_t v = {
+        sel(r0, h0), sel(r1, h1), sel(r2, h2), sel(r3, h3),
+        sel(r4, h4), sel(r5, h5), sel(r6, h6), sel(r7, h7)
+    };
+    return __builtin_bit_cast(wmma_hv_t, v);
+#endif
+}
+
+// Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
+// into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
+__device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {
+    const int l16 = lane & 15;
+    const int base = (l16 & 7) << 2;
+    uint32_t m = (l16 < 8) ? 0xFFFFFFFFu : 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(m));
+#endif
+#if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    const int hi = lane >> 4;
+    const uint32_t s = hi ? b1 : b0;
+    uint32_t r0 = __shfl(s, base | 0, 32), r1 = __shfl(s, base | 1, 32);
+    uint32_t r2 = __shfl(s, base | 2, 32), r3 = __shfl(s, base | 3, 32);
+    uint4 u = make_uint4(r0 & m, r1 & m, r2 & m, r3 & m);
+    return __builtin_bit_cast(wmma_hv_t, u);
+#else
+    uint32_t r0 = __shfl(b0, base | 0, 32), r1 = __shfl(b0, base | 1, 32);
+    uint32_t r2 = __shfl(b0, base | 2, 32), r3 = __shfl(b0, base | 3, 32);
+    uint32_t r4 = __shfl(b1, base | 0, 32), r5 = __shfl(b1, base | 1, 32);
+    uint32_t r6 = __shfl(b1, base | 2, 32), r7 = __shfl(b1, base | 3, 32);
+    wmma_u32x8_t v = {
+        r0 & m, r1 & m, r2 & m, r3 & m,
+        r4 & m, r5 & m, r6 & m, r7 & m
+    };
+    return __builtin_bit_cast(wmma_hv_t, v);
+#endif
+}
 #endif
 
 // Wave32 HIP implementations matching exact PTX mma.sync.aligned.m16n8k* fragment layouts.
