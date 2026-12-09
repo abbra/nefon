@@ -169,7 +169,7 @@ public:
     bool has_dfly2() const { return dfly2_.loaded; }
     // In-place session resume and guest requests are active for this server.
     bool session_resume_enabled() const {
-        return initialized_ && !cfg_.photon_mode_b && !cfg_.no_session_resume && !tier2_kv_.enabled;
+        return initialized_ && !cfg_.photon_mode_b && cfg_.session_resume && !tier2_kv_.enabled;
     }
     bool has_mtp() const { return weights_.mtp.loaded; }
     bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }

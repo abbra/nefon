@@ -47,14 +47,14 @@ int main(int argc, char** argv) {
         else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
         else if (a == "--think-budget") scfg.think_budget = std::stoi(next());
-        else if (a == "--no-session-resume") ecfg.no_session_resume = true;
+        else if (a == "--session-resume") ecfg.session_resume = true;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: hyperfold-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                         "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                         "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                         "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                         "[--photon-front-exact 512] [--photon-mode-b] "
-                        "[--vram-kv-cap <tok>] [--max-context <tok>] [--think-budget <tok>] [--no-session-resume]\n");
+                        "[--vram-kv-cap <tok>] [--max-context <tok>] [--think-budget <tok>] [--session-resume]\n");
             return 0;
         }
         else std::fprintf(stderr, "warning: unknown flag ignored: %s\n", a.c_str());

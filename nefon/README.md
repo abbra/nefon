@@ -122,7 +122,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--tier2-kv` | *(off)* | Enable 20 GiB host-DRAM overflow KV cache beyond VRAM capacity |
 | `--no-prefix-ring` | *(enabled)* | Disable the host-DRAM prefix cache ring |
 | `--prefix-ring-gib <GiB>` | `24` | Size of the prefix cache ring. PHOTON prefills write their 2,048-token boundaries into it; a later turn restores them instead of re-prefilling. Each 16 GiB holds about 485 boundaries and 88 recurrent states |
-| `--no-session-resume` | *(enabled)* | Disable in-place session resume and guest requests |
+| `--session-resume` | *(off)* | In-place session resume and guest requests (see below; off by default) |
 | `--version` | | Print the version and exit |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
@@ -140,13 +140,13 @@ The model side is one checkpoint (EXL3 4.0bpw, ~30 GB of weights and n-gram tabl
 
 ## Multi-turn reuse
 
-A follow-up turn does not re-prefill what the server already holds. Three mechanisms, taken in the order that restores the most tokens:
+A follow-up turn does not re-prefill what the server already holds. Two mechanisms are on by default, a third is opt-in:
 
 - **Pinned system/tools prefix.** The leading `<|im_start|>system` blocks (reasoning effort, tool schemas, system prompt) are always prefilled at exact 1x and checkpointed (~62 MiB of host RAM), so PHOTON never compresses a tool schema.
-- **In-place session resume.** The QSA KV cache is append-only, so rolling back to a checkpoint is `kv_.seq_len = P` plus its recurrent state, and a turn that extends a previous prompt prefills only the new suffix. This is used for prompts that were prefilled exactly (under the PHOTON threshold) and for the pinned prefix. The end of a PHOTON-compressed prompt is deliberately not a resume point: its middle is only partly exact, and a short follow-up gives LazyPHOTON too few queries to find what the new question needs (at 134K tokens the agent test's last turn lost every passkey that way).
-- **Prefix ring.** When no checkpoint reaches far enough (another conversation ran in between, or the server restarted), a PHOTON prompt's last ring boundary is restored from host memory and the spans the cold prefill made exact are rebuilt before the answer starts: 134K-token agent prompt 9.7 s cold, 1.3 s on the next turn; 33K-token needle test 24/24 recalled cold and 24/24 after a restore.
+- **In-place session resume** (`--session-resume`, off by default). The QSA KV cache is append-only, so rolling back to a checkpoint is `kv_.seq_len = P` plus its recurrent state, and a turn that extends a previous prompt prefills only the new suffix. With it on, this covers prompts prefilled exactly (under the PHOTON threshold) and the pinned prefix; the end of a PHOTON-compressed prompt is not a resume point. It is off by default because the 134K-token agent test's last turn kept failing with it on (the model called a tool and named 0 of 3 passkeys, 3 / 3 with it off), and the cause is not pinned down yet.
+- **Prefix ring.** A PHOTON prompt's last ring boundary is restored from host memory, the spans the cold prefill made exact are rebuilt, and the last 256 tokens are measured against the compressed range so the tiles the new question looks for are made exact before the answer starts: 134K-token agent prompt 9.7 s cold, 2.5 s on the next turn; 33K-token needle test 24/24 recalled cold and 24/24 after a restore.
 
-While such a session is live, a small unrelated request (title generation, prediction; different system prompt, under 8k tokens) runs as a guest: the KV it could overwrite (<= ~90 MiB) is set aside and put back, so it does not evict the session. A client that disconnects stops its prefill or generation; nothing is generated for a dead connection. None of this applies with `--photon-mode-b`; in-place resume and guest requests are also off with `--tier2-kv` (untested there).
+With session resume on, a small unrelated request (title generation, prediction; different system prompt, under 8k tokens) runs as a guest while a session is live: the KV it could overwrite (<= ~90 MiB) is set aside and put back. A client that disconnects stops its prefill or generation; nothing is generated for a dead connection. None of this applies with `--photon-mode-b`; session resume and guest requests stay off with `--tier2-kv` even with `--session-resume` (untested there).
 
 ## API Endpoints
 

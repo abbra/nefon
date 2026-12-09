@@ -1480,7 +1480,7 @@ void HyperFoldEngine::remember_session_refinement(bool resumed) {
 bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
     constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
     constexpr int B = PrefixRingCache::BLOCK_TOKENS;
-    if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || cfg_.no_session_resume || session_prompt_.empty() ||
+    if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
         ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
     if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
 
@@ -1559,7 +1559,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // A guest request must leave the stashed session untouched, so it neither resumes nor checkpoints.
     // With Tier-2 spillover the prefix a resume rolls back to may sit outside VRAM, and a guest
     // packs KV pages out of VRAM: neither path has been exercised there, so both stay off.
-    const bool resumable = !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && !cfg_.no_session_resume;
+    const bool resumable = !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
 
     // Two things can stand in for a re-prefill: a recurrent checkpoint of the live
     // session (no DMA) and a ring leaf (host -> GPU). Take the one that reaches deeper.

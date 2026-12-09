@@ -99,7 +99,9 @@ struct EngineRuntimeConfig {
     std::string dfly2_path;              // Path to quantized .hfd file
     int dfly2_draft_k = 5;               // Speculative draft length (1..5)
     bool dfly2_draft_k_explicit = false; // True when set explicitly via --draft-k
-    bool no_session_resume = false;      // Disable in-place session resume and guest requests (--no-session-resume)
+    // In-place session resume and guest requests. Off by default: on a long PHOTON
+    // conversation the agent test's last turn lost its passkeys with it on (--session-resume).
+    bool session_resume = false;
     bool load_photon = false;            // Milestone 4 Post-L2 PHOTON adapter (~80 MiB <= 248 MiB)
     std::string photon_path;             // Path to .hfp adapter file
     bool photon_mode_b = false;          // false = Mode A Skip-KV (high recall); true = Mode B RecGen (8x KV)
