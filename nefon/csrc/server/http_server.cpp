@@ -337,9 +337,9 @@ struct AdaptiveSpecController {
     int   total_accepted = 0;
 
     static float expected_spec_to_m1_ratio(int k) {
-        if (k <= 2) return 1.40f;
-        if (k == 3) return 1.60f;
-        return 1.90f;
+        if (k <= 2) return 1.80f;
+        if (k == 3) return 2.00f;
+        return 2.30f;
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0) {
