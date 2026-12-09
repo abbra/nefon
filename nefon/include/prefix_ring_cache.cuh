@@ -95,6 +95,17 @@ public:
         cudaStream_t stream_compute
     );
 
+    // Capture ONLY the 22.5 MiB QSA KV chunk at `[prefix_len - 2048 .. prefix_len - 1]`
+    // (no state_slot consumed; used for intermediate PHOTON chunks before a full boundary leaf).
+    void capture_kv_only_boundary(
+        const Hash128& parent_hash,
+        const Hash128& boundary_hash,
+        int prefix_len,
+        const QsaPagedKvCache& kv,
+        void* gpu_scratch,
+        cudaStream_t stream_compute
+    );
+
 private:
     struct ImprintEntry {
         Hash128 hash{};

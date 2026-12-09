@@ -438,4 +438,50 @@ void PrefixRingCache::capture_boundary(
     entries_[boundary_hash] = e;
 }
 
+void PrefixRingCache::capture_kv_only_boundary(
+    const Hash128& parent_hash,
+    const Hash128& boundary_hash,
+    int prefix_len,
+    const QsaPagedKvCache& kv,
+    void* gpu_scratch,
+    cudaStream_t stream_compute
+) {
+    if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
+    if (prefix_len > kv.max_tokens) return;
+
+    auto existing = entries_.find(boundary_hash);
+    if (existing != entries_.end()) {
+        const auto& e = existing->second;
+        if (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen) {
+            return; // KV chunk already live (preserve any existing state_slot too!)
+        }
+    }
+
+    const int kv_slot = next_kv_slot_;
+    next_kv_slot_ = (next_kv_slot_ + 1) % num_kv_slots_;
+    const uint64_t kv_gen = ++gen_counter_;
+    kv_slot_gen_[kv_slot] = kv_gen;
+
+    ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
+    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+
+    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
+
+    ImprintEntry e{};
+    e.hash = boundary_hash;
+    e.parent_hash = parent_hash;
+    e.prefix_len = prefix_len;
+    e.state_slot = -1;
+    e.state_gen = 0;
+    e.kv_slot = kv_slot;
+    e.kv_gen = kv_gen;
+    entries_[boundary_hash] = e;
+}
+
 } // namespace hf

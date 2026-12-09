@@ -35,7 +35,7 @@ public:
     static void free_hugepage(HugePageRegion& r);
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
-              bool alloc_prefix_ring, bool alloc_tier2_cold_kv);
+              bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24);
     void release();
 
     // Populate metadata copied from ngram_embedding.safetensors

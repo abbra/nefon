@@ -66,7 +66,7 @@ HostHugePageDma::~HostHugePageDma() {
 }
 
 void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_hugepages,
-                           bool alloc_prefix_ring, bool alloc_tier2_cold_kv) {
+                           bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib) {
     release();
     device_id_ = device_id;
     max_tokens_ = max_batch_tokens;
@@ -85,9 +85,9 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     const size_t embed_bytes = static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16);
     embed_region_ = alloc_hugepage(embed_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
 
-    // 3. Optional 24 GiB Prefix Imprint Ring Cache
-    if (alloc_prefix_ring) {
-        prefix_ring_region_ = alloc_hugepage(24ULL << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    // 3. Optional Prefix Imprint Ring Cache (default 24 GiB, configurable via --prefix-ring-gib)
+    if (alloc_prefix_ring && prefix_ring_gib > 0) {
+        prefix_ring_region_ = alloc_hugepage(prefix_ring_gib << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
     }
 
     // 4. Optional 20 GiB Tier-2 Overflow Cold QSA KV Pool

@@ -414,7 +414,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 2. Host 2 MB HugePages DMA Subsystem (10.07 GiB Engram + 0.95 GiB Embed + optional Prefix Ring/Tier2)
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,
-                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv);
+                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib);
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes());
     }
@@ -1327,19 +1327,33 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     }
 
     // ------------------------------------------------------------------
-    // STAGE 0 (PHOTON v3): Protected Exact Front Anchor (Attention Sinks + System/Schema Header!)
+    // STAGE 0 (PHOTON v3): Protected Exact Front Anchor (Attention Sinks + System/Tools Schema!)
     //   Runs [0 .. sink_target) at 100% Exact 1x across all 40 layers (skipped for free if PrefixRing
-    //   already restored >= sink_target tokens!). Captures 2,048-token PrefixRing boundary when cold!
+    //   already restored >= sink_target tokens!). Captures 2,048-token PrefixRing boundaries when cold!
     // ------------------------------------------------------------------
     int eff_start = start_offset;
     if (!cfg_.photon_mode_b) {
-        // Right-sized 512-token (128-block = 25% of QSA Top-512 budget) Exact Front Anchor:
-        // protects BOS + Attention Sinks + System/Tool Header without crowding out middle context!
-        const int sink_target = 512;
+        const int sink_target = std::max(512, (cfg_.photon_front_exact / 16) * 16);
         if (eff_start < sink_target && (total_M - sink_target) >= 2048) {
-            const int sink_run = sink_target - eff_start;
-            forward_tokens(full_tokens + eff_start, sink_run, /*compute_logits=*/false, nullptr);
-            eff_start = sink_target;
+            Hash128 h_front{};
+            if (prefix_ring_.enabled()) {
+                for (int b = 0; b + PrefixRingCache::BLOCK_TOKENS <= eff_start; b += PrefixRingCache::BLOCK_TOKENS) {
+                    h_front = blake3_128_chain(h_front, full_tokens + b, PrefixRingCache::BLOCK_TOKENS);
+                }
+            }
+            while (eff_start < sink_target) {
+                int next_b = ((eff_start / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
+                int step_end = (prefix_ring_.enabled() && next_b <= sink_target) ? next_b : sink_target;
+                forward_tokens(full_tokens + eff_start, step_end - eff_start, /*compute_logits=*/false, nullptr);
+                eff_start = step_end;
+                if (prefix_ring_.enabled() && eff_start == next_b && eff_start < total_M) {
+                    Hash128 parent_h = h_front;
+                    h_front = blake3_128_chain(parent_h, full_tokens + (eff_start - PrefixRingCache::BLOCK_TOKENS),
+                                               PrefixRingCache::BLOCK_TOKENS);
+                    prefix_ring_.capture_boundary(
+                        parent_h, h_front, eff_start, state_, kv_, d_work_scratch_, stream_compute_);
+                }
+            }
         }
     }
 
@@ -1351,9 +1365,13 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     // Invariant 4 (PHOTON v3): L0 -> L1.ple -> L1 -> L2 run at EXACT 1x resolution.
     // Partition N_pre as a multiple of 48 (6 x C=8 chunks = 12 QSA blocks -> gap-free 48-tok refresh tiles!)
-    // leaving trailing N_tail >= 1,024 tokens at EXACT 1x resolution across all 40 layers!
+    // leaving trailing N_tail >= 2,304 tokens when PrefixRing is enabled so a 2,048-boundary falls inside exact tail.
     const int align_unit = (!cfg_.photon_mode_b && eff_start >= 16) ? 48 : 8;
-    const int N_pre  = align_unit * ((M - 1024) / align_unit);
+    const int min_tail   = (prefix_ring_.enabled() && !cfg_.photon_mode_b) ? 2304 : 1024;
+    if (M <= min_tail) {
+        return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
+    }
+    const int N_pre  = align_unit * ((M - min_tail) / align_unit);
     const int N_tail = M - N_pre;
     if (N_pre <= 0) {
         return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
@@ -1552,7 +1570,30 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const int N_probe    = 256;
     const int N_tail_pre = N_tail - N_probe;
     if (N_tail_pre > 0) {
-        forward_tokens(suffix_tokens + N_pre, N_tail_pre, /*compute_logits=*/false, nullptr);
+        const int tail_start = eff_start + N_pre;
+        const int tail_end   = tail_start + N_tail_pre;
+        const int last_b     = (tail_end / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
+        if (prefix_ring_.enabled() && last_b >= tail_start && last_b < total_M && last_b <= kv_.max_tokens) {
+            if (last_b > tail_start) {
+                forward_tokens(full_tokens + tail_start, last_b - tail_start, /*compute_logits=*/false, nullptr);
+            }
+            Hash128 ch{};
+            for (int b = PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
+                Hash128 ph = ch;
+                ch = blake3_128_chain(ph, full_tokens + (b - PrefixRingCache::BLOCK_TOKENS),
+                                      PrefixRingCache::BLOCK_TOKENS);
+                if (b < last_b) {
+                    prefix_ring_.capture_kv_only_boundary(ph, ch, b, kv_, d_work_scratch_, stream_compute_);
+                } else {
+                    prefix_ring_.capture_boundary(ph, ch, b, state_, kv_, d_work_scratch_, stream_compute_);
+                }
+            }
+            if (tail_end > last_b) {
+                forward_tokens(full_tokens + last_b, tail_end - last_b, /*compute_logits=*/false, nullptr);
+            }
+        } else {
+            forward_tokens(suffix_tokens + N_pre, N_tail_pre, /*compute_logits=*/false, nullptr);
+        }
     }
 
     // Snapshot recurrent state + QSA idx_raw at pos = total_M - N_probe into working/saved slots (ZERO extra VRAM!)
