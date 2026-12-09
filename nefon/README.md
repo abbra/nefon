@@ -1,6 +1,6 @@
 # Nefon (`nefon-serve`)
 
-Standalone C++20 / CUDA inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (zero Python at runtime).
+Standalone C++20 inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
 
 Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
 
@@ -25,8 +25,8 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
 
 ## Requirements
 
-- Linux x86_64 with NVIDIA GPU (`>= 24 GiB` VRAM, e.g. RTX 3090 `sm_86`, RTX 4090 `sm_89`, RTX 5090 `sm_120`)
-- CUDA Toolkit (`>= 12.4`, tested with CUDA 13.4)
+- Linux x86_64 with NVIDIA GPU (`>= 24 GiB` VRAM, e.g. RTX 3090 `sm_86`, RTX 4090 `sm_89`, RTX 5090 `sm_120`), or an AMD GPU with ROCm (HIP build below)
+- CUDA Toolkit (`>= 12.4`, tested with CUDA 13.4); for AMD: ROCm with `hipcc`, `hipblas` (`-DNEFON_USE_HIP=ON`)
 - CMake `>= 3.24` and a C++20 compiler (`g++` or `clang++`)
 - `libpcre2-dev` and `pkg-config` (`sudo apt install libpcre2-dev pkg-config`)
 - Host RAM: `>= 32 GiB` minimum (`>= 64 GiB` recommended if enabling `--tier2-kv` and prefix ring cache; optional 2 MB Linux HugePages improve host-to-GPU DMA throughput)
@@ -45,7 +45,27 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j$(nproc)
 ```
 
-This produces `./build/nefon-serve`.
+This produces `./build/nefon-serve`. Run `./build/nefon-serve --version` to confirm the build.
+
+### AMD (HIP)
+
+```bash
+# Radeon 780M / Ryzen AI Max class APU (gfx1150); set the architecture of your GPU
+cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1150
+cmake --build build-hip -j$(nproc)
+```
+
+The HIP backend brings its own kernels for the codebook, GEMM, attention and recurrence paths
+(`include/hip_compat/`, `NEFON_USE_HIP`); the CUDA sources are unchanged by it. On a laptop APU
+with shared memory, `--vram-arena-mib 20480` leaves room for the system.
+
+### Tests
+
+```bash
+ctest --test-dir build                      # unit tests, no model needed
+cmake -B build -DNEFON_TEST_MODEL_DIR=/path/to/model   # also registers the model-backed test
+python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902   # against a running server
+```
 
 ## Quick Start
 
@@ -96,15 +116,36 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--dfly2 <path.hfd>` | *(off)* | Optional speculative drafter checkpoint (`.hfd`) |
 | `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` is enabled |
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
+| `--photon-front-exact <tok>` | `512` | Tokens at the start of a PHOTON prompt kept exact. Raise it (`2048`..`10240`) when cold turns must read a large `<tools>` block exactly; it costs cold prefill time on every new prompt. From `2048` on, conversations that share a front restore it |
 | `--photon-mode-b` | *(off)* | Enable compressed KV compaction mode when `--photon` is loaded |
 | `--mtp` | *(off)* | Enable built-in checkpoint MTP layer for speculative decoding |
 | `--tier2-kv` | *(off)* | Enable 20 GiB host-DRAM overflow KV cache beyond VRAM capacity |
-| `--no-prefix-ring` | *(enabled)* | Disable the 24 GiB host-DRAM prefix cache ring |
+| `--no-prefix-ring` | *(enabled)* | Disable the host-DRAM prefix cache ring |
+| `--prefix-ring-gib <GiB>` | `24` | Size of the prefix cache ring. PHOTON prefills write their 2,048-token boundaries into it; a later turn restores them instead of re-prefilling. Each 16 GiB holds about 485 boundaries and 88 recurrent states |
+| `--version` | | Print the version and exit |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
-| `--think-budget <tok>` | `0` (auto) | Max `<think>` tokens per request; once spent, thinking is closed so the rest of `max_tokens` goes to the answer / tool call. `0` = half of the request's `max_tokens`, negative = off |
+| `--think-budget <tok>` | `-1` (off) | Cap on `<think>` tokens per request. Once spent, thinking is closed so the rest of `max_tokens` goes to the answer / tool call. `0` = half of the request's `max_tokens`, negative = off. Off by default: forcing `</think>` changes what the model writes |
 
-Multi-turn sessions (agent loops) reuse the live KV cache in place: the server keeps two ~62 MiB host recurrent-state checkpoints (end of the system/tools prefix, end of the last prompt), so each turn prefills only the new suffix, with no `--no-prefix-ring` memory cost. The system/tools prefix is always prefilled at exact 1x, even with `--photon`. Small unrelated requests (title generation, prediction; <= 8k tokens, different system prompt) run as guests: the KV they could overwrite is spilled to host RAM (<= ~90 MiB) and put back afterwards, so they do not evict the session. Not available with `--photon-mode-b`.
+## What runs where
+
+| Machine | Build | Model that fits | Measured |
+| :--- | :--- | :--- | :--- |
+| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill 16K tokens in 2.0 s exact-free (PHOTON), decode 125-240 tok/s with DFly2 |
+| NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | not measured here |
+| AMD APU, shared memory (gfx1150, 62 GiB) | HIP, `--vram-arena-mib 20480` | same weights at a lower arena (~200K tokens of KV) | reported by the HIP port's author on a laptop; slower than a discrete card |
+
+The model side is one checkpoint (EXL3 4.0bpw, ~30 GB of weights and n-gram tables) plus two optional adapters; the machine side only decides the backend, how much KV fits and how fast it runs.
+
+## Multi-turn reuse
+
+A follow-up turn does not re-prefill what the server already holds. Three mechanisms, taken in the order that restores the most tokens:
+
+- **Pinned system/tools prefix.** The leading `<|im_start|>system` blocks (reasoning effort, tool schemas, system prompt) are always prefilled at exact 1x and checkpointed (~62 MiB of host RAM), so PHOTON never compresses a tool schema.
+- **In-place session resume.** The QSA KV cache is append-only, so rolling back to a checkpoint is `kv_.seq_len = P` plus its recurrent state. A turn that extends the previous prompt prefills only the new suffix: ~33K-token conversation, 3.4 s cold, about 0.3 s resumed. The compressed middle of a PHOTON prompt keeps its LazyPHOTON bookkeeping across the resume.
+- **Prefix ring.** When no checkpoint reaches far enough (another conversation ran in between, or the server restarted), a PHOTON prompt's last ring boundary is restored from host memory and the spans the cold prefill made exact are rebuilt before the answer starts: 134K-token agent prompt 9.7 s cold, 1.3 s on the next turn; 33K-token needle test 24/24 recalled cold and 24/24 after a restore.
+
+A small unrelated request (title generation, prediction; different system prompt, under 8k tokens) runs as a guest: the KV it could overwrite (<= ~90 MiB) is set aside and put back, so it does not evict the session. A client that disconnects stops its prefill or generation; nothing is generated for a dead connection. None of this applies with `--photon-mode-b`.
 
 ## API Endpoints
 
