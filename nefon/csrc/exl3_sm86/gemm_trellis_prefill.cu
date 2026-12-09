@@ -9,12 +9,18 @@
 namespace hf {
 
 __device__ __forceinline__ void cp_async_cg_16_z(void* smem_ptr, const void* gmem_ptr, bool pred) {
+#if defined(__HIP_PLATFORM_AMD__)
+    *reinterpret_cast<uint4*>(smem_ptr) = pred
+        ? *reinterpret_cast<const uint4*>(gmem_ptr)
+        : make_uint4(0u, 0u, 0u, 0u);
+#else
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     int src_size = pred ? 16 : 0;
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
         :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_size) : "memory"
     );
+#endif
 }
 
 // ============================================================================

@@ -13,11 +13,19 @@ static constexpr uint32_t EXL3_MUL1_KINV2  = 0x1eee1eeeu; // fp16 0.00677 = 1/14
 static constexpr uint32_t EXL3_MUL1_KBIAS2 = 0xc931c931u; // fp16 -10.39
 static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) = 1/sqrt(128)
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define HF_FSHF_IMM(dst, lo, hi, imm) \
+    do { (dst) = __builtin_amdgcn_alignbit((hi), (lo), (imm)); } while (0)
+
+#define HF_BFE16_IMM(dst, src, imm) \
+    do { (dst) = __builtin_amdgcn_ubfe((src), (imm), 16u); } while (0)
+#else
 #define HF_FSHF_IMM(dst, lo, hi, imm) \
     asm("shf.r.wrap.b32 %0, %1, %2, " #imm ";" : "=r"(dst) : "r"(lo), "r"(hi))
 
 #define HF_BFE16_IMM(dst, src, imm) \
     asm("bfe.u32 %0, %1, " #imm ", 16;" : "=r"(dst) : "r"(src))
+#endif
 
 // Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
 __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
@@ -287,6 +295,112 @@ __device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2,
     v3 = h3 * WHT128_RSCALE;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Wave32 HIP implementations matching exact PTX mma.sync.aligned.m16n8k* fragment layouts.
+// Phase 1 bring-up: zero shared memory, exact FP32/FP16 accumulation across all RDNA wave32 GPUs.
+__device__ __forceinline__ uint32_t f32_to_tf32_rna(float x) {
+    return __float_as_uint(x);
+}
+
+__device__ __forceinline__ void mma_m16n8k8_f32_tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int g = lane >> 2; // 0..7
+    const int t = lane & 3;  // 0..3
+    const float fa0 = __uint_as_float(a0);
+    const float fa1 = __uint_as_float(a1);
+    const float fa2 = __uint_as_float(a2);
+    const float fa3 = __uint_as_float(a3);
+    const float fb0 = __uint_as_float(b0);
+    const float fb1 = __uint_as_float(b1);
+
+    #pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+        const int src_a  = (g << 2) | kg;
+        const int src_b0 = (t << 3) | kg;
+        const int src_b1 = src_b0 | 4;
+
+        const float ra0 = __shfl(fa0, src_a, 32);
+        const float ra1 = __shfl(fa1, src_a, 32);
+        const float ra2 = __shfl(fa2, src_a, 32);
+        const float ra3 = __shfl(fa3, src_a, 32);
+
+        const float rb0_0 = __shfl(fb0, src_b0, 32);
+        const float rb1_0 = __shfl(fb1, src_b0, 32);
+        const float rb0_1 = __shfl(fb0, src_b1, 32);
+        const float rb1_1 = __shfl(fb1, src_b1, 32);
+
+        d0 = fmaf(ra0, rb0_0, fmaf(ra2, rb1_0, d0));
+        d1 = fmaf(ra0, rb0_1, fmaf(ra2, rb1_1, d1));
+        d2 = fmaf(ra1, rb0_0, fmaf(ra3, rb1_0, d2));
+        d3 = fmaf(ra1, rb0_1, fmaf(ra3, rb1_1, d3));
+    }
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    auto dot2_f16 = [](uint32_t u, uint32_t v) -> float {
+        const float2 fu = __half22float2(*reinterpret_cast<const half2*>(&u));
+        const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&v));
+        return fmaf(fu.x, fv.x, fu.y * fv.y);
+    };
+
+    #pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+        const int src_a  = (g << 2) | kg;
+        const int src_b0 = (t << 3) | kg;
+        const int src_b1 = src_b0 | 4;
+
+        const uint32_t ra0 = __shfl(a0, src_a, 32);
+        const uint32_t ra1 = __shfl(a1, src_a, 32);
+        const uint32_t ra2 = __shfl(a2, src_a, 32);
+        const uint32_t ra3 = __shfl(a3, src_a, 32);
+
+        const uint32_t rb0_0 = __shfl(b0, src_b0, 32);
+        const uint32_t rb1_0 = __shfl(b1, src_b0, 32);
+        const uint32_t rb0_1 = __shfl(b0, src_b1, 32);
+        const uint32_t rb1_1 = __shfl(b1, src_b1, 32);
+
+        d0 += dot2_f16(ra0, rb0_0) + dot2_f16(ra2, rb1_0);
+        d1 += dot2_f16(ra0, rb0_1) + dot2_f16(ra2, rb1_1);
+        d2 += dot2_f16(ra1, rb0_0) + dot2_f16(ra3, rb1_0);
+        d3 += dot2_f16(ra1, rb0_1) + dot2_f16(ra3, rb1_1);
+    }
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f16_f16(
+    uint32_t& d01, uint32_t& d23,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&d01));
+    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&d23));
+    mma_m16n8k16_f32_f16(f01.x, f01.y, f23.x, f23.y, a0, a1, a2, a3, b0, b1);
+    half2 h01 = __float22half2_rn(f01);
+    half2 h23 = __float22half2_rn(f23);
+    d01 = *reinterpret_cast<const uint32_t*>(&h01);
+    d23 = *reinterpret_cast<const uint32_t*>(&h23);
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(glob_ptr);
+}
+
+__device__ __forceinline__ void cp_async_commit() {}
+
+template <int N_WAIT>
+__device__ __forceinline__ void cp_async_wait() {}
+#else
 // Inline PTX mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 (sm_80/sm_86 71-TFLOPS TF32!)
 __device__ __forceinline__ uint32_t f32_to_tf32_rna(float x) {
     uint32_t r;
@@ -361,5 +475,6 @@ template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
+#endif
 
 } // namespace hf
