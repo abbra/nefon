@@ -88,8 +88,9 @@ inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, 
             g.max_prefill_chunk = 2048;
             g.visit_flush_stride = 24;
         } else if (arch_is_exact(gcn_arch, "gfx1150")) {
-            // Strix Point 880M/890M (12-16 CUs): cap prefill chunk to avoid MES timeout
-            g.max_prefill_chunk = 512;
+            // Strix Point 880M/890M (12-16 CUs): 1024-tok chunks double MoE expert reuse
+            // (~32 tok/expert, saturating both 16-tok WMMA tiles) while staying well under MES timeout.
+            g.max_prefill_chunk = 1024;
             g.visit_flush_stride = 12;
         } else if (arch_is_exact(gcn_arch, "gfx1103") || cus <= 12) {
             g.max_prefill_chunk = 512;
