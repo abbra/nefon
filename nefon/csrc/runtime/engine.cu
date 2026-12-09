@@ -1471,8 +1471,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     } else {
         reset_state();
     }
-    const bool resumed = restored > 0;
-
+    // Only the in-place route is a resume. A ring restore also reuses tokens, but it is a
+    // fresh request: it has to rebuild what the leaf's KV lacks and may capture new leaves.
+    const bool resumed = restored > 0 && !use_ring;
     // KV is about to diverge from the previous prompt; both are re-armed once this prefill completes.
     session_prompt_.clear();
     ckpt_last_.len = 0;

@@ -67,6 +67,7 @@ WORDS = ["COBALT", "EMBER", "ORION", "HELIOS", "FROST", "ZEPHYR", "QUARTZ", "NOV
 
 HIT_RATIO_MIN = 0.97      # T2 / T4: share of the prompt a cache-hit turn must restore
 WARM_PREFILL_MAX = 0.35   # T2: warm prefill time as a fraction of the cold turn
+ROUTE_PREFILL_MAX = 0.60  # T7: same, for a ring restore, which also replays the cold span refresh (~1 s fixed)
 RECALL_DROP_MAX = 0       # T4: needles (of 3 * samples) a warm turn may lose versus the cold turn
 
 
@@ -665,9 +666,9 @@ def test_t7_routes(url, sizer, samples, target):
             if r[which]["cached"] < r["ring_boundary"]:
                 failures.append(f"sample {r['sample']}: {which} follow-up restored {r[which]['cached']} tokens, "
                                 f"expected >= {r['ring_boundary']} (the ring leaf of turn 1)")
-            if r[which]["prompt_ms"] > WARM_PREFILL_MAX * r["cold"]["prompt_ms"]:
+            if r[which]["prompt_ms"] > ROUTE_PREFILL_MAX * r["cold"]["prompt_ms"]:
                 failures.append(f"sample {r['sample']}: {which} follow-up prefill {r[which]['prompt_ms']:.0f} ms vs cold "
-                                f"{r['cold']['prompt_ms']:.0f} ms, expected <= {WARM_PREFILL_MAX:.0%} of cold")
+                                f"{r['cold']['prompt_ms']:.0f} ms, expected <= {ROUTE_PREFILL_MAX:.0%} of cold")
     if direct_n < cold_n - RECALL_DROP_MAX:
         failures.append(f"follow-up straight after turn 1 lost needles: {direct_n}/{n} vs cold {cold_n}/{n}")
     if again_n < cold_n - RECALL_DROP_MAX:
@@ -681,33 +682,39 @@ def test_t7_routes(url, sizer, samples, target):
 
 def test_t8_guest(url, sizer, target):
     """A small unrelated request must not cost the session its state."""
+    again = "\n\nState the three passkeys again, in the same format and nothing else."
     doc, needles = sizer.build(target, [0.15, 0.50, 0.85], ["ALPHA", "BETA", "GAMMA"])
     base = [{"role": "system", "content": SYSTEM_RECALL}, {"role": "user", "content": doc + NEEDLE_Q3}]
     cold = chat(url, base, max_tokens=160)
-    follow = base + [
-        {"role": "assistant", "content": cold["content"]},
-        {"role": "user", "content": "\n\nState the three passkeys again, in the same format and nothing else."},
-    ]
-    before = chat(url, follow, max_tokens=160)
+    turn2 = base + [{"role": "assistant", "content": cold["content"]}, {"role": "user", "content": again}]
+    second = chat(url, turn2, max_tokens=160)
+    # A new turn of the same session, asked after the guest request. It shares the whole of
+    # turn 2, so a server that still holds the session resumes at the end of turn 2's prompt.
+    turn3 = turn2 + [{"role": "assistant", "content": second["content"]}, {"role": "user", "content": again}]
     guest = chat(url, [{"role": "system", "content": "You suggest one-word titles. Answer with the title only."},
                        {"role": "user", "content": "A story about a lighthouse keeper and a radio broadcast from the future."}], max_tokens=8)
-    after = chat(url, follow, max_tokens=160)
+    third = chat(url, turn3, max_tokens=160)
+    # The same turn without a guest in front of it: the answer has to be the same.
+    chat(url, base, max_tokens=8)
+    second_b = chat(url, turn2, max_tokens=160)
+    third_control = chat(url, turn3, max_tokens=160)
+
     failures = []
-    if before["timings"].get("prefix_cached_tokens", 0) <= 0 or after["timings"].get("prefix_cached_tokens", 0) <= 0:
-        failures.append("the follow-up restored nothing: the server does not keep the session")
-    if after["timings"].get("prefix_cached_tokens", 0) != before["timings"].get("prefix_cached_tokens", 0):
-        failures.append(f"the guest request cost the session its state: the follow-up restored "
-                        f"{after['timings'].get('prefix_cached_tokens', 0)} tokens after it, "
-                        f"{before['timings'].get('prefix_cached_tokens', 0)} before")
-    if after["content"] != before["content"]:
-        failures.append("the follow-up answered differently after the guest request")
-    if sum(needle_hits(needles, after)) < sum(needle_hits(needles, cold)) - RECALL_DROP_MAX:
-        failures.append("the follow-up after the guest request lost needles")
+    resume_at = second["usage"]["prompt_tokens"]
+    if third["timings"].get("prefix_cached_tokens", 0) != resume_at:
+        failures.append(f"the turn after the guest request restored {third['timings'].get('prefix_cached_tokens', 0)} tokens, "
+                        f"expected {resume_at} (the end of turn 2: the session did not survive the guest)")
+    if third["timings"].get("prefix_cached_tokens", 0) != third_control["timings"].get("prefix_cached_tokens", 0):
+        failures.append("the turn restored a different count with a guest request in front of it than without")
+    if third["content"] != third_control["content"]:
+        failures.append("the turn answered differently with a guest request in front of it")
+    if sum(needle_hits(needles, third)) < sum(needle_hits(needles, cold)) - RECALL_DROP_MAX:
+        failures.append("the turn after the guest request lost needles")
     if not guest["content"].strip():
         failures.append("the guest request produced no text")
-    rec = {"target_tokens": target, "guest_prompt_tokens": guest["usage"]["prompt_tokens"],
-           "before": turn_row(before), "after": turn_row(after), "cold": turn_row(cold),
-           "answer": after["content"][:100], "failures": failures}
+    rec = {"target_tokens": target, "guest_prompt_tokens": guest["usage"]["prompt_tokens"], "resume_at": resume_at,
+           "turn2": turn_row(second), "after_guest": turn_row(third), "control": turn_row(third_control),
+           "cold": turn_row(cold), "answer": third["content"][:100], "failures": failures}
     return ("PASS" if not failures else "FAIL"), rec
 
 
@@ -807,10 +814,10 @@ def pretty(tid, r):
                   f"({x['direct']['prompt_ms']:.0f} ms), after another conversation {x['again']['cached']} "
                   f"({x['again']['prompt_ms']:.0f} ms); cold {x['cold']['prompt_ms']:.0f} ms")
     elif tid == "T8":
-        row("cold", r["cold"])
-        row("before", r["before"])
-        row("after", r["after"])
-        print(f"    guest prompt {r['guest_prompt_tokens']} tokens; answer {r['answer']!r}")
+        row("turn 2", r["turn2"])
+        row("after", r["after_guest"])
+        row("control", r["control"])
+        print(f"    guest prompt {r['guest_prompt_tokens']} tokens; turn 3 resumes at {r['resume_at']}; answer {r['answer']!r}")
     elif tid == "T9":
         print(f"    idle {r['generation_idle_after_s']} s after the generation's client went away, "
               f"{r['prefill_idle_after_s']} s after the prefill's client went away")
