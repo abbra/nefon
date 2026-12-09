@@ -1459,7 +1459,11 @@ void qsa_gqa8_dense_fa2_8q_kernel(
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     constexpr int TILE_T = 16;
     constexpr int K_STRIDE = 264; // 528 B (16B aligned + bank-conflict-free)
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    constexpr int T_STRIDE = 24;  // 48 B  (16B aligned for native WMMA ld_wmma_hv)
+#else
     constexpr int T_STRIDE = 18;  // 36 B  (9 u32s = ODD -> ZERO MMA bank conflicts!)
+#endif
 
     const int m_base = blockIdx.x * 8;
     const int kvh    = blockIdx.y; // 0..1
@@ -1511,11 +1515,21 @@ void qsa_gqa8_dense_fa2_8q_kernel(
         s_sum[warp][lane] = 0.0f;
     }
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    wmma_fv8_t o_wacc[16];
+    #pragma unroll
+    for (int di = 0; di < 16; ++di) {
+        o_wacc[di] = wmma_fv8_t{0,0,0,0,0,0,0,0};
+    }
+#else
     float o_acc[16][4];
     #pragma unroll
     for (int di = 0; di < 16; ++di) {
         o_acc[di][0] = 0.0f; o_acc[di][1] = 0.0f; o_acc[di][2] = 0.0f; o_acc[di][3] = 0.0f;
     }
+#endif
 
     const int q0_idx = tg * 2;
     const int q1_idx = q0_idx + 1;
@@ -1546,6 +1560,21 @@ void qsa_gqa8_dense_fa2_8q_kernel(
 
         // 2. Each warp computes S[16, 8] = K[16, 256] @ Q_m[8, 256]^T + warp-local causal softmax!
         if (valid_m && base <= abs_pos_m) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            wmma_fv8_t s_wacc = wmma_fv8_t{0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (int ks = 0; ks < 16; ++ks) {
+                const wmma_hv_t kf = ld_wmma_hv(&s_kv.K[l16][ks * 16], hi);
+                const wmma_hv_t qf = mma_b8_to_wmma_hv(q_reg[ks][0], q_reg[ks][1], lane);
+                s_wacc = wmma_f16_f32_16x16x16(kf, qf, s_wacc);
+            }
+            if (l16 < 8) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s_S[warp][wmma_acc_row(i, hi)][l16] = s_wacc[i];
+                }
+            }
+#else
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             #pragma unroll
             for (int ks = 0; ks < 16; ++ks) {
@@ -1559,6 +1588,7 @@ void qsa_gqa8_dense_fa2_8q_kernel(
             }
             s_S[warp][g][q0_idx]     = s0; s_S[warp][g][q1_idx]     = s1;
             s_S[warp][g + 8][q0_idx] = s2; s_S[warp][g + 8][q1_idx] = s3;
+#endif
             __syncwarp();
 
             const bool tok_ok = (ti_l < n_valid) && (base + ti_l <= abs_pos_m);
@@ -1621,6 +1651,17 @@ void qsa_gqa8_dense_fa2_8q_kernel(
 
         // 4. Each warp computes O_m^T[256, 8] += V^T[256, 16] @ P_m[16, 8] (16 MMAs/warp, ZERO bank conflicts!)
         if (valid_m && base <= abs_pos_m) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            const float c_q = (l16 < 8) ? s_corr[warp][l16] : 0.0f;
+            const wmma_hv_t pf = (l16 < 8) ? ld_wmma_hv(&s_P_T[warp][l16][0], hi) : wmma_hv_t{};
+            #pragma unroll
+            for (int di = 0; di < 16; ++di) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) o_wacc[di][i] *= c_q;
+                const wmma_hv_t vf = ld_wmma_hv(&s_kv.VT[di * 16 + l16][0], hi);
+                o_wacc[di] = wmma_f16_f32_16x16x16(vf, pf, o_wacc[di]);
+            }
+#else
             const float c0 = s_corr[warp][q0_idx];
             const float c1 = s_corr[warp][q1_idx];
             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_P_T[warp][g][tg * 2]);
@@ -1638,20 +1679,35 @@ void qsa_gqa8_dense_fa2_8q_kernel(
                 mma_m16n8k16_f32_f16(o_acc[di][0], o_acc[di][1], o_acc[di][2], o_acc[di][3],
                                      a0, a1, a2, a3, b0, b1);
             }
+#endif
         }
         __syncthreads();
     }
 
     // Epilogue: normalize, apply sigmoid(gate), write attn_out_f16
     if (valid_m) {
-        const float inv0 = 1.0f / fmaxf(s_sum[warp][q0_idx], 1e-12f);
-        const float inv1 = 1.0f / fmaxf(s_sum[warp][q1_idx], 1e-12f);
-        const size_t base0 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q0_idx)) * D;
-        const size_t base1 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q1_idx)) * D;
         auto sg = [](float v, float inv, half gh) -> half {
             float gf = __half2float(gh);
             return __float2half((v * inv) * (1.0f / (1.0f + __expf(-gf))));
         };
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        if (l16 < 8) {
+            const float inv = 1.0f / fmaxf(s_sum[warp][l16], 1e-12f);
+            const size_t base = (static_cast<size_t>(m) * 16 + (kvh * 8 + l16)) * D;
+            #pragma unroll
+            for (int di = 0; di < 16; ++di) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int dr = di * 16 + wmma_acc_row(i, hi);
+                    attn_out_f16[base + dr] = sg(o_wacc[di][i], inv, __ldg(gate_buf + base + dr));
+                }
+            }
+        }
+#else
+        const float inv0 = 1.0f / fmaxf(s_sum[warp][q0_idx], 1e-12f);
+        const float inv1 = 1.0f / fmaxf(s_sum[warp][q1_idx], 1e-12f);
+        const size_t base0 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q0_idx)) * D;
+        const size_t base1 = (static_cast<size_t>(m) * 16 + (kvh * 8 + q1_idx)) * D;
         #pragma unroll
         for (int di = 0; di < 16; ++di) {
             const int dr0 = di * 16 + g;
@@ -1661,6 +1717,7 @@ void qsa_gqa8_dense_fa2_8q_kernel(
             attn_out_f16[base0 + dr1] = sg(o_acc[di][2], inv0, __ldg(gate_buf + base0 + dr1));
             attn_out_f16[base1 + dr1] = sg(o_acc[di][3], inv1, __ldg(gate_buf + base1 + dr1));
         }
+#endif
     }
 }
 
