@@ -133,14 +133,14 @@ void exl3_transposed_mma_fast_kernel(
             if (valid_w) {
                 float* dst_ks = y_f32 + (static_cast<size_t>(ks) * M + wcol) * N + n_tile * 16;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, lane_id)] = wacc[j];
+                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, whi)] = wacc[j];
             }
             return;
         } else {
             __shared__ float s_out_w[8][128];
             if (valid_w) {
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) s_out_w[wcol][warp_id * 16 + wmma_acc_row(j, lane_id)] = wacc[j];
+                for (int j = 0; j < 8; ++j) s_out_w[wcol][warp_id * 16 + wmma_acc_row(j, whi)] = wacc[j];
             }
             __syncthreads();
             if (warp_id < M) {
@@ -643,7 +643,7 @@ void exl3_multi_splitk_6bit_kernel(
                 float* dst_ks = partials + (static_cast<size_t>(ks) * M + wcol) * args.total_N
                                 + args.n_off[p] + n_tile * 16;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, lane_id)] = wacc[j];
+                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, whi)] = wacc[j];
             }
             return;
         }
@@ -2832,7 +2832,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
         if (valid_w) {
             float* dst = partials_routed + ((up_off_hip + w_slot) * K_GRID + ks) * N + n_tile * 16;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, lane)] = wacc[j];
+            for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, whi)] = wacc[j];
         }
         return;
     }
@@ -3019,7 +3019,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
         if (valid_w) {
             float* dst = down_partials + (static_cast<size_t>(w_slot) * K_GRID + ks) * N + n_tile * 16;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, lane)] = wacc[j];
+            for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, whi)] = wacc[j];
         }
         return;
     }
