@@ -302,6 +302,30 @@ void gr_down_inject_mma_kernel(
     const int k_base = ks * K_CTA + warp * K_WARP;
 
     const bool is_inj = (rt == 16);
+    __shared__ float s_w[4][M_FIXED][16];
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    {
+        const int l16 = lane & 15;
+        const int hi  = lane >> 4;
+        const bool vr = !is_inj || (l16 < 4);
+        const half* w_ptr = is_inj ? (vr ? (inject_w + static_cast<size_t>(l16) * K) : down_w)
+                                   : (down_w + static_cast<size_t>(rt * 16 + l16) * K);
+        const bool vb = (l16 < M_FIXED);
+        const half* x_wptr = vb ? (normed_f16 + static_cast<size_t>(l16) * K) : normed_f16;
+        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const wmma_hv_t zero_hv = {};
+        #pragma unroll
+        for (int k = 0; k < K_WARP; k += 16) {
+            const wmma_hv_t a_hv = vr ? ld_wmma_hv(w_ptr + k_base + k, hi) : zero_hv;
+            const wmma_hv_t b_hv = vb ? ld_wmma_hv(x_wptr + k_base + k, hi) : zero_hv;
+            wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+        }
+        if (vb) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) s_w[warp][l16][wmma_acc_row(j, hi)] = wacc[j];
+        }
+    }
+#else
     const int row0 = is_inj ? gid : (rt * 16 + gid);
     const int row1 = row0 + 8;
     const bool vr0 = !is_inj || (row0 < 4);
@@ -325,11 +349,11 @@ void gr_down_inject_mma_kernel(
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
     }
 
-    __shared__ float s_w[4][M_FIXED][16];
     const int m0 = tid_g * 2;
     const int m1 = m0 + 1;
     if (m0 < M_FIXED) { s_w[warp][m0][gid] = d0; s_w[warp][m0][gid + 8] = d2; }
     if (m1 < M_FIXED) { s_w[warp][m1][gid] = d1; s_w[warp][m1][gid + 8] = d3; }
+#endif
     __syncthreads();
 
     for (int idx = threadIdx.x; idx < M_FIXED * 16; idx += 128) {
@@ -388,6 +412,28 @@ void gr_up_mma_128cta_fused_kernel(
     const int tid_g  = lane & 3;
     const int k_base = kh * 128;
 
+    __shared__ float s_g[4][2][M_FIXED][16];
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    {
+        const int l16 = lane & 15;
+        const int hi  = lane >> 4;
+        const half* w_ptr = up_w + (static_cast<size_t>(h) * D + d_base + l16) * R;
+        const bool vb = (l16 < M_FIXED);
+        const half* t_wptr = vb ? (t_f16 + static_cast<size_t>(l16) * R) : t_f16;
+        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const wmma_hv_t zero_hv = {};
+        #pragma unroll
+        for (int k = 0; k < 128; k += 16) {
+            const wmma_hv_t a_hv = ld_wmma_hv(w_ptr + k_base + k, hi);
+            const wmma_hv_t b_hv = vb ? ld_wmma_hv(t_wptr + k_base + k, hi) : zero_hv;
+            wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+        }
+        if (vb) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) s_g[h][kh][l16][wmma_acc_row(j, hi)] = wacc[j];
+        }
+    }
+#else
     const half* w0_ptr = up_w + (static_cast<size_t>(h) * D + d_base + gid) * R;
     const half* w1_ptr = up_w + (static_cast<size_t>(h) * D + d_base + gid + 8) * R;
     const bool valid_b = (gid < M_FIXED);
@@ -406,11 +452,11 @@ void gr_up_mma_128cta_fused_kernel(
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
     }
 
-    __shared__ float s_g[4][2][M_FIXED][16];
     const int m0 = tid_g * 2;
     const int m1 = m0 + 1;
     if (m0 < M_FIXED) { s_g[h][kh][m0][gid] = d0; s_g[h][kh][m0][gid + 8] = d2; }
     if (m1 < M_FIXED) { s_g[h][kh][m1][gid] = d1; s_g[h][kh][m1][gid + 8] = d3; }
+#endif
     __syncthreads();
 
     if (tid < M_FIXED * 16) {
