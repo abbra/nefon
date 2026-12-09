@@ -133,6 +133,14 @@ public:
         double* out_verify_ms = nullptr
     );
 
+    SpeculativeAcceptResult decode_step_speculative_external(
+        int64_t pending_token,
+        const int64_t* draft_tokens,
+        int draft_k,
+        const SamplingParams& params,
+        uint64_t step_counter
+    );
+
     bool has_dfly2() const { return dfly2_.loaded; }
     bool has_mtp() const { return weights_.mtp.loaded; }
     bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
@@ -150,6 +158,13 @@ public:
         const SamplingParams& params,
         uint64_t step_counter
     ) {
+        int64_t lookup_draft[4] = {};
+        const int max_lk = std::min({4, std::max(draft_k, 2),
+                                     std::max(0, total_context_capacity() - kv_.seq_len - 1)});
+        const int lk = (max_lk >= 2) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
+        if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
+            return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
+        }
         if (dfly2_.loaded) {
             return decode_step_speculative_dfly2(pending_token, draft_k, params, step_counter);
         }
@@ -306,6 +321,11 @@ private:
     int                  lazy_max_tiles_burst_ = 6; // max 64-tok tiles refreshed per burst
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
+
+    // Hybrid Prompt-Lookup / N-gram suffix ring (recent prompt + generated tokens)
+    std::vector<int64_t> recent_tokens_;
+    void append_recent_tokens(const int64_t* toks, int n);
+    int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
     bool initialized_ = false;
 };

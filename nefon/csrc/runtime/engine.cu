@@ -775,11 +775,63 @@ void HyperFoldEngine::disarm_lazy_photon() {
 void HyperFoldEngine::reset_state() {
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
+    recent_tokens_.clear();
     state_.reset(stream_compute_);
     kv_.reset();
     mtp_kv_.reset();
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     ple_dma_in_flight_ = false;
+}
+
+void HyperFoldEngine::append_recent_tokens(const int64_t* toks, int n) {
+    if (toks == nullptr || n <= 0) return;
+    constexpr size_t MAX_KEEP = 65536;
+    if (static_cast<size_t>(n) >= MAX_KEEP) {
+        recent_tokens_.assign(toks + (n - static_cast<int>(MAX_KEEP)), toks + n);
+        return;
+    }
+    recent_tokens_.insert(recent_tokens_.end(), toks, toks + n);
+    if (recent_tokens_.size() > MAX_KEEP + 16384) {
+        recent_tokens_.erase(recent_tokens_.begin(),
+                             recent_tokens_.begin() + static_cast<ptrdiff_t>(recent_tokens_.size() - MAX_KEEP));
+    }
+}
+
+int HyperFoldEngine::lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const {
+    const int L = static_cast<int>(recent_tokens_.size());
+    if (L < 5 || max_k < 2 || out_draft == nullptr) return 0;
+    const int64_t p1 = recent_tokens_[L - 1];
+    const int64_t p2 = recent_tokens_[L - 2];
+    const int64_t p3 = recent_tokens_[L - 3];
+    const int scan_lo = std::max(3, L - 32768);
+    // Pass 1: 4-gram suffix match [p3, p2, p1, pending_token] (highest precision, up to max_k tokens)
+    for (int i = L - 3; i >= scan_lo; --i) {
+        if (recent_tokens_[i] == pending_token &&
+            recent_tokens_[i - 1] == p1 &&
+            recent_tokens_[i - 2] == p2 &&
+            recent_tokens_[i - 3] == p3) {
+            const int avail = std::min(max_k, L - (i + 1));
+            if (avail >= 2) {
+                for (int j = 0; j < avail; ++j) out_draft[j] = recent_tokens_[i + 1 + j];
+                return avail;
+            }
+        }
+    }
+    // Pass 2: 3-gram suffix match [p2, p1, pending_token] (cap to 2 draft tokens)
+    const int k3 = std::min(max_k, 2);
+    const int scan_lo3 = std::max(2, L - 16384);
+    for (int i = L - 3; i >= scan_lo3; --i) {
+        if (recent_tokens_[i] == pending_token &&
+            recent_tokens_[i - 1] == p1 &&
+            recent_tokens_[i - 2] == p2) {
+            const int avail = std::min(k3, L - (i + 1));
+            if (avail >= 2) {
+                for (int j = 0; j < avail; ++j) out_draft[j] = recent_tokens_[i + 1 + j];
+                return avail;
+            }
+        }
+    }
+    return 0;
 }
 
 const float* HyperFoldEngine::forward_tokens(
@@ -832,6 +884,7 @@ const float* HyperFoldEngine::forward_tokens(
         kv_.seq_len += 1;
         state_.ple_last_ids[0] = hist3[1];
         state_.ple_last_ids[1] = hist3[2];
+        append_recent_tokens(tokens, 1);
         last_fwd_computed_argmax_ = true;
         if (lazy_active_) maybe_lazy_refresh_decode();
         return d_logits_;
@@ -1019,6 +1072,7 @@ const float* HyperFoldEngine::forward_tokens(
         kv_.seq_len += chunk;
         state_.ple_last_ids[0] = hist[chunk];
         state_.ple_last_ids[1] = hist[chunk + 1];
+        append_recent_tokens(tokens + offset, chunk);
         offset += chunk;
     }
 
@@ -1115,7 +1169,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         if (hit_len > 0) {
             restored = prefix_ring_.restore_prefix(
                 hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_);
-            if (restored > 0) cur_hash = hit_hash;
+            if (restored > 0) {
+                cur_hash = hit_hash;
+                append_recent_tokens(tokens, restored);
+            }
         }
     }
 
@@ -1866,6 +1923,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     state_.ple_last_ids[0] = saved_ple_ids[0];
     state_.ple_last_ids[1] = saved_ple_ids[1];
     kv_.seq_len = saved_kv_len;
+    if (saved_kv_len > start_offset) {
+        append_recent_tokens(full_tokens + start_offset, saved_kv_len - start_offset);
+    }
 
     const float* out_logits = forward_tokens(full_tokens + saved_kv_len, N_probe, compute_logits, nullptr);
 
@@ -2239,6 +2299,7 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
                                   cudaMemcpyDeviceToDevice, stream_compute_));
 
     kv_.seq_len += num_accepted;
+    append_recent_tokens(verify_tokens, num_accepted);
     if (num_accepted == 1) {
         state_.ple_last_ids[0] = state_.ple_last_ids[1];
         state_.ple_last_ids[1] = verify_tokens[0];
@@ -2420,6 +2481,69 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
         HF_CUDA_CHECK(cudaEventDestroy(td0));
         HF_CUDA_CHECK(cudaEventDestroy(td1));
         HF_CUDA_CHECK(cudaEventDestroy(tv1));
+    }
+    return res;
+}
+
+SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
+    int64_t pending_token,
+    const int64_t* draft_tokens,
+    int draft_k,
+    const SamplingParams& params,
+    uint64_t step_counter
+) {
+    const int avail_toks = total_context_capacity() - kv_.seq_len;
+    if (avail_toks <= 1) {
+        throw std::runtime_error("QSA KV cache capacity reached during external speculative decode");
+    }
+    draft_k = std::max(1, std::min({draft_k, DualSlotRecurrentState::MAX_VERIFY_TOK - 1, avail_toks - 1}));
+    const int M = draft_k + 1;
+
+    int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
+    verify_tokens[0] = pending_token;
+    for (int i = 0; i < draft_k; ++i) verify_tokens[i + 1] = draft_tokens[i];
+
+    const int mtp_base_pos = weights_.mtp.loaded ? mtp_kv_.seq_len : 0;
+    if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len == kv_.seq_len - 1 &&
+        mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+        launch_mtp_prefill_chunk(
+            d_prev_streams_, &pending_token, 1, mtp_kv_.seq_len,
+            weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+        mtp_kv_.seq_len += 1;
+    }
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_spec_draft_, draft_tokens, static_cast<size_t>(draft_k) * sizeof(int64_t),
+        cudaMemcpyHostToDevice, stream_compute_));
+
+    forward_verify_speculative(verify_tokens, M);
+
+    // Exact lossless Leviathan verification with one-hot point-mass draft distribution q(x)=1{x=draft}
+    launch_speculative_verify_248k(
+        d_logits_, d_spec_draft_,
+        /*draft_probs_full=*/nullptr, /*draft_probs_sub=*/nullptr, nullptr, 0,
+        draft_k, params, step_counter, d_work_scratch_,
+        d_spec_acc_, d_spec_emitted_, stream_compute_);
+
+    SpeculativeAcceptResult res{};
+    HF_CUDA_CHECK(cudaMemcpyAsync(&res.num_accepted_drafts, d_spec_acc_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(res.emitted_tokens, d_spec_emitted_, static_cast<size_t>(M) * sizeof(int64_t),
+                                  cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    res.num_emitted = res.num_accepted_drafts + 1;
+
+    commit_speculative(verify_tokens, res.num_emitted, M);
+
+    if (weights_.mtp.loaded && res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
+        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
+        launch_mtp_prefill_chunk(
+            d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
+            weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+        mtp_kv_.seq_len = std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
+    }
+
+    if (lazy_active_) {
+        maybe_lazy_refresh_decode();
     }
     return res;
 }
