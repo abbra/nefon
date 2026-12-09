@@ -145,7 +145,7 @@ A follow-up turn does not re-prefill what the server already holds. Three mechan
 - **In-place session resume.** The QSA KV cache is append-only, so rolling back to a checkpoint is `kv_.seq_len = P` plus its recurrent state. A turn that extends the previous prompt prefills only the new suffix: ~33K-token conversation, 3.4 s cold, about 0.3 s resumed. The compressed middle of a PHOTON prompt keeps its LazyPHOTON bookkeeping across the resume.
 - **Prefix ring.** When no checkpoint reaches far enough (another conversation ran in between, or the server restarted), a PHOTON prompt's last ring boundary is restored from host memory and the spans the cold prefill made exact are rebuilt before the answer starts: 134K-token agent prompt 9.7 s cold, 1.3 s on the next turn; 33K-token needle test 24/24 recalled cold and 24/24 after a restore.
 
-A small unrelated request (title generation, prediction; different system prompt, under 8k tokens) runs as a guest: the KV it could overwrite (<= ~90 MiB) is set aside and put back, so it does not evict the session. A client that disconnects stops its prefill or generation; nothing is generated for a dead connection. None of this applies with `--photon-mode-b`.
+A small unrelated request (title generation, prediction; different system prompt, under 8k tokens) runs as a guest: the KV it could overwrite (<= ~90 MiB) is set aside and put back, so it does not evict the session. A client that disconnects stops its prefill or generation; nothing is generated for a dead connection. None of this applies with `--photon-mode-b`; in-place resume and guest requests are also off with `--tier2-kv` (untested there).
 
 ## API Endpoints
 
