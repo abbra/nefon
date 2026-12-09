@@ -804,27 +804,13 @@ int HyperFoldEngine::lookup_ngram_draft(int64_t pending_token, int max_k, int64_
     const int64_t p2 = recent_tokens_[L - 2];
     const int64_t p3 = recent_tokens_[L - 3];
     const int scan_lo = std::max(3, L - 32768);
-    // Pass 1: 4-gram suffix match [p3, p2, p1, pending_token] (highest precision, up to max_k tokens)
+    // High-precision 4-gram suffix match [p3, p2, p1, pending_token] (avoids noisy 3-gram false positives)
     for (int i = L - 3; i >= scan_lo; --i) {
         if (recent_tokens_[i] == pending_token &&
             recent_tokens_[i - 1] == p1 &&
             recent_tokens_[i - 2] == p2 &&
             recent_tokens_[i - 3] == p3) {
             const int avail = std::min(max_k, L - (i + 1));
-            if (avail >= 2) {
-                for (int j = 0; j < avail; ++j) out_draft[j] = recent_tokens_[i + 1 + j];
-                return avail;
-            }
-        }
-    }
-    // Pass 2: 3-gram suffix match [p2, p1, pending_token] (cap to 2 draft tokens)
-    const int k3 = std::min(max_k, 2);
-    const int scan_lo3 = std::max(2, L - 16384);
-    for (int i = L - 3; i >= scan_lo3; --i) {
-        if (recent_tokens_[i] == pending_token &&
-            recent_tokens_[i - 1] == p1 &&
-            recent_tokens_[i - 2] == p2) {
-            const int avail = std::min(k3, L - (i + 1));
             if (avail >= 2) {
                 for (int j = 0; j < avail; ++j) out_draft[j] = recent_tokens_[i + 1 + j];
                 return avail;

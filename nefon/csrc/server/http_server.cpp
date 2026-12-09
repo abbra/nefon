@@ -762,7 +762,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = engine_.has_dfly2()
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                    const bool can_spec = spec.use_spec && (spec_room >= 1);
+                    const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -971,7 +971,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = engine_.has_dfly2()
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                        const bool can_spec = spec.use_spec && (spec_room >= 1);
+                        const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -1222,7 +1222,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = engine_.has_dfly2()
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                    const bool can_spec = spec.use_spec && (spec_room >= 1);
+                    const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -1500,7 +1500,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = engine_.has_dfly2()
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                        const bool can_spec = spec.use_spec && (spec_room >= 1);
+                        const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);

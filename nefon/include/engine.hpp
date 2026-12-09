@@ -144,6 +144,10 @@ public:
     bool has_dfly2() const { return dfly2_.loaded; }
     bool has_mtp() const { return weights_.mtp.loaded; }
     bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
+    bool has_ngram_lookup_match(int64_t pending_token) const {
+        int64_t tmp[4];
+        return lookup_ngram_draft(pending_token, 4, tmp) >= 2;
+    }
     int  spec_max_draft_k() const {
         if (dfly2_.loaded) return cfg_.dfly2_draft_k;
         if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 3);
