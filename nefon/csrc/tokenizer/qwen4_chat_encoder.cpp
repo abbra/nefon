@@ -1,6 +1,7 @@
 #include "chat_encoder.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 namespace hf {
@@ -262,11 +263,40 @@ static nlohmann::json find_tool_properties(const nlohmann::json& tools, const st
     return nlohmann::json::object();
 }
 
+// Unquote a JSON string literal; anything else comes back unchanged.
+static std::string unquote_json_string(const std::string& s) {
+    if (s.size() < 2 || s.front() != '"' || s.back() != '"') return s;
+    try {
+        const nlohmann::json v = nlohmann::json::parse(s);
+        if (v.is_string()) return v.get<std::string>();
+    } catch (...) {
+    }
+    return s;
+}
+
+// A boolean-typed property written as a Python or prose literal. Long after the tool
+// schema left the model's attention it writes `True` / `False` for a boolean, which is
+// not JSON: without this the call went out as the string "True" and failed the schema.
+static bool boolean_from_text(const std::string& raw, bool& out) {
+    std::string t = strip_ws(unquote_json_string(raw));
+    std::transform(t.begin(), t.end(), t.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (t == "true" || t == "yes" || t == "1") { out = true; return true; }
+    if (t == "false" || t == "no" || t == "0") { out = false; return true; }
+    return false;
+}
+
 static nlohmann::json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
     const std::string kind = infer_schema_type(prop_schema);
     if (kind == "string") return raw;
+    if (kind == "boolean") {
+        bool b = false;
+        if (boolean_from_text(raw, b)) return nlohmann::json(b);
+    }
     try {
-        nlohmann::json val = nlohmann::json::parse(raw);
+        // A number typed as a quoted string ("50") is the same drift; read past the quotes.
+        const std::string text = (kind == "integer" || kind == "number") ? unquote_json_string(raw) : raw;
+        nlohmann::json val = nlohmann::json::parse(text);
         if (kind == "integer") {
             if (val.is_number_integer()) return val;
             if (val.is_number_float()) {

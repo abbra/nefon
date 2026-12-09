@@ -82,6 +82,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_prefix_hash_chain PRIVATE nefon_core)
     add_test(NAME prefix_hash_chain COMMAND test_prefix_hash_chain)
 
+    # Tool-call parameter decoding (CPU).
+    add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
+    target_link_libraries(test_tool_call_params PRIVATE nefon_core)
+    add_test(NAME tool_call_params COMMAND test_tool_call_params)
+
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
