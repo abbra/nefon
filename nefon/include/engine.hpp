@@ -49,14 +49,20 @@ public:
         const QsaPhotonCoarseHooks* qsa_probe_hooks = nullptr
     );
 
-    // Prefill a full prompt with automatic 24 GiB Prefix Imprint Ring lookup, restore,
-    // Post-L2 PHOTON routing (when remaining tokens >= photon_threshold), and 2,048-token boundary capture.
-    // Resets state first. Returns restored token count.
+    // Prefill a full prompt, reusing the cheapest valid state, in order:
+    //   1. In-place session resume: the live KV is rolled back (`kv_.seq_len = P`, 0 bytes) to the end of the
+    //      previous prompt (or to the pinned prefix) and its saved recurrent checkpoint (~62 MiB host RAM each)
+    //      is restored, so only the new suffix is prefilled.
+    //   2. 24 GiB Prefix Imprint Ring lookup/restore (when enabled).
+    // `pinned_prefix` tokens (system + tools) are always prefilled at exact 1x and checkpointed, so PHOTON
+    // compression never blurs tool schemas. Post-L2 PHOTON routing applies to the remaining suffix when
+    // >= photon_threshold. Returns the number of prompt tokens reused (not prefilled).
     int prefill_with_prefix_cache(
         const int64_t* tokens,
         int M,
         bool compute_logits = true,
-        bool save_imprints = true
+        bool save_imprints = true,
+        int pinned_prefix = 0
     );
 
     // Post-L2 PHOTON Prefill (Invariant 4):
@@ -329,6 +335,20 @@ private:
     // Hybrid Prompt-Lookup / N-gram suffix ring (recent prompt + generated tokens)
     std::vector<int64_t> recent_tokens_;
     void append_recent_tokens(const int64_t* toks, int n);
+
+    // In-place session resume: host copy of the recurrent state (GDN + conv + PLE conv + QSA idx tail) at `len`.
+    // QSA KV is append-only, so rolling back to `len` needs only `kv_.seq_len = len`.
+    struct RecurrentCheckpoint {
+        std::vector<uint8_t> buf;
+        int64_t ple_last_ids[2] = {0, 0};
+        int len = 0; // 0 = invalid
+    };
+    RecurrentCheckpoint ckpt_sys_;            // end of the pinned system/tools prefix
+    RecurrentCheckpoint ckpt_last_;           // end of the last prefilled prompt (= start of the assistant turn)
+    std::vector<int64_t> session_prompt_;     // prompt whose KV occupies kv_[0, size); empty = nothing reusable
+    void save_checkpoint(RecurrentCheckpoint& c, int len);
+    void restore_checkpoint(const RecurrentCheckpoint& c);
+    int  resume_session(const int64_t* tokens, int M);
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
     bool initialized_ = false;

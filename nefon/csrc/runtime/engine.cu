@@ -776,6 +776,8 @@ void HyperFoldEngine::reset_state() {
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
     recent_tokens_.clear();
+    session_prompt_.clear();
+    ckpt_sys_.len = ckpt_last_.len = 0;
     state_.reset(stream_compute_);
     kv_.reset();
     mtp_kv_.reset();
@@ -1138,55 +1140,138 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
     state_.ple_last_ids[1] = hist[M + 1];
 }
 
+void HyperFoldEngine::save_checkpoint(RecurrentCheckpoint& c, int len) {
+    using R = PrefixRingCache;
+    c.buf.resize(R::STATE_TOTAL_BYTES);
+    uint8_t* p = c.buf.data();
+    const int s = state_.committed;
+    HF_CUDA_CHECK(cudaMemcpyAsync(p, state_.gdn_state[s], R::STATE_GDN_BYTES, cudaMemcpyDeviceToHost, stream_compute_));
+    p += R::STATE_GDN_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(p, state_.gdn_conv[s], R::STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute_));
+    p += R::STATE_GDN_CONV_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(p, state_.ple_conv[s], R::STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute_));
+    p += R::STATE_PLE_CONV_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(p, kv_.idx_raw, R::STATE_IDX_RAW_BYTES, cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    c.ple_last_ids[0] = state_.ple_last_ids[0];
+    c.ple_last_ids[1] = state_.ple_last_ids[1];
+    c.len = len;
+}
+
+void HyperFoldEngine::restore_checkpoint(const RecurrentCheckpoint& c) {
+    using R = PrefixRingCache;
+    const uint8_t* p = c.buf.data();
+    const int s = state_.committed;
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[s], p, R::STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream_compute_));
+    p += R::STATE_GDN_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[s], p, R::STATE_GDN_CONV_BYTES, cudaMemcpyHostToDevice, stream_compute_));
+    p += R::STATE_GDN_CONV_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[s], p, R::STATE_PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream_compute_));
+    p += R::STATE_PLE_CONV_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(kv_.idx_raw, p, R::STATE_IDX_RAW_BYTES, cudaMemcpyHostToDevice, stream_compute_));
+    state_.ple_last_ids[0] = c.ple_last_ids[0];
+    state_.ple_last_ids[1] = c.ple_last_ids[1];
+}
+
+// Rolls the live KV back to the deepest checkpoint inside the prefix shared with the previous prompt.
+// Returns the resumed token count (0 = no usable checkpoint; caller must reset_state()).
+int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
+    // Keep >= 1 token un-resumed so the final forward computes logits.
+    const int n = std::min<int>(M - 1, static_cast<int>(session_prompt_.size()));
+    const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
+                                     session_prompt_.begin());
+    if (ckpt_sys_.len > lcp) ckpt_sys_.len = 0; // its prefix changed
+    const RecurrentCheckpoint* c = (ckpt_last_.len > 0 && ckpt_last_.len <= lcp) ? &ckpt_last_
+                                 : (ckpt_sys_.len > 0)                           ? &ckpt_sys_ : nullptr;
+    if (c == nullptr) return 0;
+
+    disarm_lazy_photon();
+    has_photon_gdn_anchor_ = false;
+    restore_checkpoint(*c);
+    kv_.seq_len = c->len;
+    mtp_kv_.seq_len = std::min(mtp_kv_.seq_len, c->len);
+    recent_tokens_.clear();
+    append_recent_tokens(tokens, c->len);
+    return c->len;
+}
+
 int HyperFoldEngine::prefill_with_prefix_cache(
     const int64_t* tokens,
     int M,
     bool compute_logits,
-    bool save_imprints
+    bool save_imprints,
+    int pinned_prefix
 ) {
     if (!initialized_ || M <= 0) return 0;
-    reset_state();
 
-    int restored = 0;
+    // Mode B compaction breaks the token<->KV position mapping, so nothing is resumable there.
+    const bool resumable = !cfg_.photon_mode_b;
+    int restored = resumable ? resume_session(tokens, M) : 0;
+    const bool resumed = restored > 0;
     Hash128 cur_hash{};
-    if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
-        Hash128 hit_hash{};
-        int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
-        if (hit_len > 0) {
-            restored = prefix_ring_.restore_prefix(
-                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_);
-            if (restored > 0) {
-                cur_hash = hit_hash;
-                append_recent_tokens(tokens, restored);
+    if (!resumed) {
+        reset_state();
+        if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
+            Hash128 hit_hash{};
+            int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
+            if (hit_len > 0) {
+                restored = prefix_ring_.restore_prefix(
+                    hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_);
+                if (restored > 0) {
+                    cur_hash = hit_hash;
+                    append_recent_tokens(tokens, restored);
+                }
             }
         }
     }
+    // KV is about to diverge from the previous prompt; both are re-armed once this prefill completes.
+    session_prompt_.clear();
+    ckpt_last_.len = 0;
 
-    // If remaining uncached suffix meets Post-L2 PHOTON threshold and adapter is loaded,
-    // use Post-L2 PHOTON (C=8 prefix + 1,024 exact tail) for 4-5x faster cold long-context prefill!
-    if (photon_.loaded && (M - restored) >= cfg_.photon_threshold) {
-        prefill_photon_post_l2_range(tokens, M, restored, compute_logits);
-        return restored;
-    }
+    // The ring hash chain starts at block 0, so it cannot continue from an arbitrary in-place resume point.
+    const bool ring_capture = save_imprints && prefix_ring_.enabled() && !resumed;
+
+    // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
+    auto exact_range = [&](int from, int to, bool logits) {
+        int pos = from;
+        while (pos < to) {
+            const int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
+            const int end_pos = std::min(to, (ring_capture && next_boundary < M) ? next_boundary : to);
+            forward_tokens(tokens + pos, end_pos - pos, logits && end_pos == M, nullptr);
+            if (ring_capture && end_pos == next_boundary && end_pos < M) {
+                Hash128 parent_h = cur_hash;
+                cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
+                                            PrefixRingCache::BLOCK_TOKENS);
+                prefix_ring_.capture_boundary(
+                    parent_h, cur_hash, end_pos, state_, kv_, d_work_scratch_, stream_compute_);
+            }
+            pos = end_pos;
+        }
+    };
 
     int pos = restored;
-    while (pos < M) {
-        // Align chunk end to 2,048-token prefix ring boundary when saving imprints!
-        int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
-        int end_pos = (save_imprints && prefix_ring_.enabled() && next_boundary < M)
-            ? next_boundary : M;
-        const bool is_final = (end_pos == M);
+    // System/tools prefix: always exact 1x (PHOTON never blurs tool schemas) and checkpointed for later turns.
+    if (resumable && pinned_prefix > pos && pinned_prefix < M) {
+        exact_range(pos, pinned_prefix, false);
+        save_checkpoint(ckpt_sys_, pinned_prefix);
+        pos = pinned_prefix;
+    }
 
-        forward_tokens(tokens + pos, end_pos - pos, is_final && compute_logits, nullptr);
-
-        if (save_imprints && prefix_ring_.enabled() && end_pos == next_boundary && end_pos < M) {
-            Hash128 parent_h = cur_hash;
-            cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
-                                        PrefixRingCache::BLOCK_TOKENS);
-            prefix_ring_.capture_boundary(
-                parent_h, cur_hash, end_pos, state_, kv_, d_work_scratch_, stream_compute_);
+    if (photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
+        // PHOTON tiling assumes a 4-token-aligned start; resume/pin points are arbitrary.
+        const int aligned = (pos + 7) & ~7;
+        if (aligned > pos) {
+            exact_range(pos, aligned, false);
+            pos = aligned;
         }
-        pos = end_pos;
+        prefill_photon_post_l2_range(tokens, M, pos, compute_logits);
+    } else {
+        exact_range(pos, M, compute_logits);
+    }
+
+    if (resumable) {
+        save_checkpoint(ckpt_last_, M);
+        session_prompt_.assign(tokens, tokens + M);
     }
     return restored;
 }
