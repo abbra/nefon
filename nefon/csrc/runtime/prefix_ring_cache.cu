@@ -384,6 +384,20 @@ void PrefixRingCache::attach_tiles(const Hash128& leaf_hash, const std::vector<i
     for (int i = 0; i < e.n_tiles; ++i) e.tiles[i] = sorted_tiles[static_cast<size_t>(i)];
 }
 
+bool PrefixRingCache::leaf_info(const Hash128& leaf_hash, LeafInfo& out) const {
+    if (!enabled_) return false;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return false;
+    const ImprintEntry& e = it->second;
+    LeafInfo info;
+    info.comp_start = e.comp_start;
+    info.comp_end   = e.comp_end;
+    info.n_tiles    = std::min(e.n_tiles, MAX_LEAF_TILES);
+    for (int i = 0; i < info.n_tiles; ++i) info.tiles[i] = e.tiles[i];
+    out = info;
+    return true;
+}
+
 bool PrefixRingCache::copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const {
     if (!enabled_ || dst_gpu == nullptr) return false;
     auto it = entries_.find(leaf_hash);

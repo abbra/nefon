@@ -643,6 +643,13 @@ void test_leaf_info(int device) {
         unknown.hi = 0x7ULL;
         ring.attach_tiles(unknown, tids); // unknown leaf: no-op
 
+        // The engine reads the same info before it restores (it decides on the anchor first).
+        PrefixRingCache::LeafInfo peek;
+        bool peek_ok = ring.leaf_info(hit, peek) && peek.comp_start == 1536 && peek.n_tiles == 4;
+        for (int i = 0; peek_ok && i < peek.n_tiles; ++i) peek_ok = (peek.tiles[i] == tids[static_cast<size_t>(i)]);
+        check(peek_ok, "leaf_info reports range and tiles without restoring");
+        check(!ring.leaf_info(unknown, peek), "leaf_info: unknown leaf returns false");
+
         PrefixRingCache::LeafInfo info;
         const int got = ring.restore_prefix(hit, g.st, g.kv, g.scratch, g.dma, g.compute, &info);
         check(got == 4 * BLOCK, "leaf restored");

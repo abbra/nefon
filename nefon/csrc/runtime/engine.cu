@@ -799,27 +799,49 @@ void HyperFoldEngine::arm_lazy_photon_from_leaf(const int64_t* tokens, int total
     HF_CUDA_CHECK(cudaMemcpyAsync(
         kv_.d_lazy_max_blk, &max_b, sizeof(int32_t), cudaMemcpyHostToDevice, stream_compute_));
 
-    // A span refresh seeds every 64-token chunk from the stationary GDN anchor (the
-    // state right after the exact front). Stage 0 stored that state as the full imprint
-    // of boundary comp_start whenever the front anchor is block-aligned: reuse it.
-    has_photon_gdn_anchor_ = false;
-    if (d_photon_gdn_anchor_f16_ != nullptr && comp_start > 0 &&
-        (comp_start % PrefixRingCache::BLOCK_TOKENS) == 0) {
-        const Hash128 front_hash =
-            PrefixRingCache::chain_hash(tokens, comp_start / PrefixRingCache::BLOCK_TOKENS);
-        if (prefix_ring_.copy_gdn_state(front_hash, state_.gdn_state[state_.working], stream_compute_)) {
-            const size_t anchor_elems = static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) *
-                                        DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
-            trace_f32_to_f16_kernel<<<static_cast<unsigned int>((anchor_elems + 255) / 256), 256, 0, stream_compute_>>>(
-                state_.gdn_state[state_.working], d_photon_gdn_anchor_f16_, anchor_elems);
-            has_photon_gdn_anchor_ = true;
-        }
-    }
-
     if (!replay_starts.empty()) {
         refresh_compressed_spans_exact(
             lazy_prompt_tokens_.data(), replay_starts.data(), replay_is_head.data(),
             static_cast<int>(replay_starts.size()), 16);
+    }
+}
+
+// Resolve the GDN anchor a span refresh seeds every 64-token chunk from: the recurrent
+// state right after the exact front, at token comp_start. Must run before the leaf is
+// restored, on the fresh state this request started with.
+void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_start) {
+    has_photon_gdn_anchor_ = false;
+    if (d_photon_gdn_anchor_f16_ == nullptr || comp_start <= 0) return;
+    const size_t anchor_elems = static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) *
+                                DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+    auto convert = [&](const float* src) {
+        trace_f32_to_f16_kernel<<<static_cast<unsigned int>((anchor_elems + 255) / 256), 256, 0, stream_compute_>>>(
+            src, d_photon_gdn_anchor_f16_, anchor_elems);
+    };
+    bool resolved = false;
+    // Stage 0 stored that state as the full imprint of boundary comp_start whenever the
+    // front anchor is block-aligned: reuse it while the imprint is live.
+    if ((comp_start % PrefixRingCache::BLOCK_TOKENS) == 0 &&
+        prefix_ring_.copy_gdn_state(
+            PrefixRingCache::chain_hash(tokens, comp_start / PrefixRingCache::BLOCK_TOKENS),
+            state_.gdn_state[state_.working], stream_compute_)) {
+        convert(state_.gdn_state[state_.working]);
+        resolved = true;
+    } else if (comp_start <= kMaxFrontRebuild) {
+        // Otherwise run the exact front again. Its KV is what the cold prefill wrote for
+        // those positions, and the restore that follows overwrites the recurrent state.
+        // A larger front is not worth re-running: the refresh then seeds from zero.
+        forward_tokens(tokens, comp_start, /*compute_logits=*/false, nullptr);
+        convert(state_.gdn_state[state_.committed]);
+        resolved = true;
+    }
+    if (resolved) {
+        // restore_prefix() blasts the leaf's state in on the DMA stream and only orders
+        // the compute stream behind it; it relies on reset_state() having left that
+        // stream quiet. Whatever this function enqueued reads and writes the same
+        // buffers and work scratch, so it has to be finished first.
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        has_photon_gdn_anchor_ = true;
     }
 }
 
@@ -1131,6 +1153,12 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         Hash128 hit_hash{};
         int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
         if (hit_len > 0) {
+            // The leaf's compressed middle needs the front anchor for its span refreshes,
+            // and resolving it has to precede the restore (see resolve_photon_anchor).
+            if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
+                leaf.comp_end > leaf.comp_start) {
+                resolve_photon_anchor(tokens, leaf.comp_start);
+            }
             restored = prefix_ring_.restore_prefix(
                 hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
             if (restored > 0) cur_hash = hit_hash;

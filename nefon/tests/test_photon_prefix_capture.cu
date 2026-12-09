@@ -16,6 +16,7 @@
 //
 // usage: test_photon_prefix_capture [model_dir] [photon.hfp] [dfly2.hfd]
 //            [--ring-gib N] [--lens 16384,32768,65536] [--convs 3] [--exact-below 40000]
+//            [--front N]   (builds with --photon-front-exact only; N = exact front anchor)
 // Needs one free 24 GB GPU. Exit code: 0 = passed, 1 = failed.
 
 #include <cuda_runtime.h>
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
     int exact_below = 40000;
     int decode_n = 160; // enough for three codes even when the model adds a preamble
     int convs = 3;
+    [[maybe_unused]] int front = 0; // 0 = this build's default; builds with the flag only
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         std::string_view a = argv[i];
@@ -379,6 +381,7 @@ int main(int argc, char** argv) {
         else if (a == "--exact-below") exact_below = std::atoi(std::string(value()).c_str());
         else if (a == "--decode-n") decode_n = std::atoi(std::string(value()).c_str());
         else if (a == "--convs") convs = std::atoi(std::string(value()).c_str());
+        else if (a == "--front") front = std::atoi(std::string(value()).c_str());
         else if (a == "--lens") {
             lens.clear();
             std::string list(value());
@@ -408,6 +411,9 @@ int main(int argc, char** argv) {
     cfg.alloc_prefix_ring = true;
 #ifdef NEFON_HAS_PREFIX_RING_GIB
     cfg.prefix_ring_gib = static_cast<size_t>(ring_gib); // small ring: only this test talks to it
+#endif
+#ifdef NEFON_HAS_PHOTON_FRONT
+    if (front > 0) cfg.photon_front_exact = front;
 #endif
     HyperFoldEngine engine;
     engine.init(model_dir, cfg);
@@ -548,9 +554,10 @@ int main(int argc, char** argv) {
     if (capture_supported && total_needles > 0) {
         // Baseline on the PR #1 head (RTX 3090, 3 lengths x 3 conversations x 3 needles,
         // 160 decode tokens, cold run repeated and identical): cold 27 / 27, warm 9 / 27
-        // (16K: 2/3 each, 32K: 1/3 each, 64K: 0/3 each). The check fails there by design.
-        // It passes once a restore keeps what the cold path exacts (Stage 3b spans and
-        // LazyPHOTON), which the warm path currently drops.
+        // (16K: 2/3 each, 32K: 1/3 each, 64K: 0/3 each). The check failed there by design.
+        // It passes once a restore replays the leaf's Stage 3b tiles and re-arms
+        // LazyPHOTON: warm 27 / 27 at front anchors 512, 2048 and 8192, and the warm
+        // greedy decode then equals the cold one token for token.
         const int allowed_drop = total_needles / 10; // noise budget: run-to-run differences measured above
         char buf[192];
         std::snprintf(buf, sizeof(buf), "warm-turn needle recall within %d needles of the cold turn (%d vs %d of %d)",

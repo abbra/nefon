@@ -108,6 +108,10 @@ public:
         LeafInfo* out_info = nullptr
     ) const;
 
+    // Read a leaf's compressed range and tile list without restoring. False for an
+    // unknown leaf; `out` is untouched then.
+    bool leaf_info(const Hash128& leaf_hash, LeafInfo& out) const;
+
     // Copy the 30-layer FP32 GDN state (60 MiB) of the imprint at `leaf_hash` to
     // `dst_gpu`. Returns false when the entry is gone or its imprint was evicted.
     bool copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const;
