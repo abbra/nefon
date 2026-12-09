@@ -413,6 +413,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                          cfg_.max_prefill_chunk, guard.max_prefill_chunk);
             cfg_.max_prefill_chunk = guard.max_prefill_chunk;
         }
+        lazy_max_triggers_    = guard.lazy_photon_max_triggers;
+        lazy_max_tiles_burst_ = guard.lazy_photon_max_tiles_per_burst;
     }
 #endif
 
@@ -1278,9 +1280,9 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
     if (!lazy_active_ || kv_.d_unexact_blk_hits == nullptr || kv_.d_exact_blk_mask == nullptr) return;
     ++lazy_decode_steps_;
 
-    // Check right after early CoT onset (step 2), then every 10 decode steps (up to 4 bounded bursts!)
-    constexpr int MAX_LAZY_TRIGGERS   = 4;
-    constexpr int MAX_TILES_PER_BURST = 6;   // 6 x 64 = 384 tokens -> single ultra-fast micro-batch!
+    // Check right after early CoT onset (step 2), then every 10 decode steps (bounded bursts!)
+    const int MAX_LAZY_TRIGGERS   = lazy_max_triggers_;
+    const int MAX_TILES_PER_BURST = lazy_max_tiles_burst_;
     constexpr uint32_t HIT_THRESHOLD  = 18u; // meaningful multi-layer/step attention onto un-refreshed tile
     if (lazy_triggers_used_ >= MAX_LAZY_TRIGGERS) {
         disarm_lazy_photon();

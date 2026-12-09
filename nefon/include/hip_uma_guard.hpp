@@ -73,6 +73,8 @@ inline void advise_no_thp_linux(void* ptr, size_t bytes) noexcept {
 struct DispatchGuard {
     int max_prefill_chunk = 2048;
     int visit_flush_stride = 48;
+    int lazy_photon_max_triggers = 4;
+    int lazy_photon_max_tiles_per_burst = 6;
 };
 
 inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, bool integrated) noexcept {
@@ -83,21 +85,35 @@ inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, 
     if (gen == AmdGen::Rdna2) {
         g.max_prefill_chunk = 1024;
         g.visit_flush_stride = 16;
+        if (integrated) {
+            g.lazy_photon_max_triggers = 2;
+            g.lazy_photon_max_tiles_per_burst = 2;
+        }
     } else if (integrated || is_known_amd_igpu_arch(gcn_arch)) {
         if (arch_is_exact(gcn_arch, "gfx1151")) {
             g.max_prefill_chunk = 2048;
             g.visit_flush_stride = 24;
+            g.lazy_photon_max_triggers = 3;
+            g.lazy_photon_max_tiles_per_burst = 4;
         } else if (arch_is_exact(gcn_arch, "gfx1150")) {
             // Strix Point 880M/890M (12-16 CUs): 1024-tok chunks double MoE expert reuse
             // (~32 tok/expert, saturating both 16-tok WMMA tiles) while staying well under MES timeout.
+            // Cap synchronous decode-time LazyPHOTON bursts (2 x 2 tiles = 256 tok instead of 4 x 6 = 1536 tok)
+            // to avoid multi-second decode stalls while keeping CoT-onset needle recall intact.
             g.max_prefill_chunk = 1024;
             g.visit_flush_stride = 12;
+            g.lazy_photon_max_triggers = 2;
+            g.lazy_photon_max_tiles_per_burst = 2;
         } else if (arch_is_exact(gcn_arch, "gfx1103") || cus <= 12) {
             g.max_prefill_chunk = 512;
             g.visit_flush_stride = 8;
+            g.lazy_photon_max_triggers = 2;
+            g.lazy_photon_max_tiles_per_burst = 2;
         } else {
             g.max_prefill_chunk = 512;
             g.visit_flush_stride = 12;
+            g.lazy_photon_max_triggers = 2;
+            g.lazy_photon_max_tiles_per_burst = 2;
         }
     } else {
         g.max_prefill_chunk = (cus <= 36) ? 2048 : 4096;

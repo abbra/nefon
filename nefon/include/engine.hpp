@@ -302,6 +302,8 @@ private:
     int                  lazy_comp_end_        = 0; // 4-aligned end of PHOTON-compressed region
     int                  lazy_decode_steps_    = 0; // decode steps since prefill
     int                  lazy_triggers_used_   = 0; // bounded on-demand refresh bursts used so far
+    int                  lazy_max_triggers_    = 4; // max bounded lazy-refresh bursts per request
+    int                  lazy_max_tiles_burst_ = 6; // max 64-tok tiles refreshed per burst
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
 
