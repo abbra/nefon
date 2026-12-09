@@ -637,6 +637,10 @@ struct Request {
   const SSL *ssl = nullptr;
 #endif
 
+  // Local patch (same name as in later cpp-httplib releases): true once the client has closed its end, so long
+  // non-streaming handlers can stop generating for a client that is gone.
+  std::function<bool()> is_connection_closed = []() { return true; };
+
   bool has_header(const std::string &key) const;
   std::string get_header_value(const std::string &key, const char *def = "",
                                size_t id = 0) const;
@@ -7102,6 +7106,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   req.local_port = local_port;
   req.set_header("LOCAL_ADDR", req.local_addr);
   req.set_header("LOCAL_PORT", std::to_string(req.local_port));
+  req.is_connection_closed = [&strm]() { return !detail::is_socket_alive(strm.socket()); };
 
   if (req.has_header("Range")) {
     const auto &range_header_value = req.get_header_value("Range");
