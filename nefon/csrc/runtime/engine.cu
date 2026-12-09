@@ -1195,6 +1195,67 @@ int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
     return c->len;
 }
 
+bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
+    constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
+    constexpr int B = PrefixRingCache::BLOCK_TOKENS;
+    if (!initialized_ || guest_ || cfg_.photon_mode_b || session_prompt_.empty() ||
+        ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
+    if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
+
+    const int n = std::min<int>(M, static_cast<int>(session_prompt_.size()));
+    const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
+                                     session_prompt_.begin());
+    if (lcp >= ckpt_sys_.len) return false; // same agent: this request becomes the session
+
+    const int protect = std::min(footprint, static_cast<int>(session_prompt_.size()));
+    const int chunks = (protect + B - 1) / B;
+    if (chunks * B > kv_.max_tokens) return false;
+
+    auto* stage = static_cast<uint8_t*>(d_work_scratch_);
+    stash_.kv.resize(static_cast<size_t>(chunks) * PrefixRingCache::KV_CHUNK_BYTES);
+    for (int c = 0; c < chunks; ++c) {
+        kv_chunk_pack(kv_, c * B, stage, stream_compute_);
+        HF_CUDA_CHECK(cudaMemcpyAsync(stash_.kv.data() + static_cast<size_t>(c) * PrefixRingCache::KV_CHUNK_BYTES,
+                                      stage, PrefixRingCache::KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute_));
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    stash_.kv_chunks = chunks;
+    stash_.sys = std::exchange(ckpt_sys_, RecurrentCheckpoint{});
+    stash_.last = std::exchange(ckpt_last_, RecurrentCheckpoint{});
+    stash_.prompt = std::exchange(session_prompt_, std::vector<int64_t>{});
+    guest_ = true;
+    std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session): %d-token session kept\n",
+                 M, lcp, static_cast<int>(stash_.prompt.size()));
+    return true;
+}
+
+void HyperFoldEngine::end_guest() {
+    if (!guest_) return;
+    guest_ = false;
+    constexpr int B = PrefixRingCache::BLOCK_TOKENS;
+    try {
+        auto* stage = static_cast<uint8_t*>(d_work_scratch_);
+        for (int c = 0; c < stash_.kv_chunks; ++c) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(stage, stash_.kv.data() + static_cast<size_t>(c) * PrefixRingCache::KV_CHUNK_BYTES,
+                                          PrefixRingCache::KV_CHUNK_BYTES, cudaMemcpyHostToDevice, stream_compute_));
+            kv_chunk_unpack(kv_, c * B, stage, stream_compute_);
+        }
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        ckpt_sys_ = std::move(stash_.sys);
+        ckpt_last_ = std::move(stash_.last);
+        session_prompt_ = std::move(stash_.prompt);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[Session] failed to restore session after guest request, dropping it: %s\n", e.what());
+        reset_state();
+    }
+    stash_ = SessionStash{};
+    // The guest rewrote everything not covered by the session: re-arm from the checkpoints on the next resume.
+    disarm_lazy_photon();
+    has_photon_gdn_anchor_ = false;
+    mtp_kv_.reset();
+    recent_tokens_.clear();
+}
+
 int HyperFoldEngine::prefill_with_prefix_cache(
     const int64_t* tokens,
     int M,
@@ -1205,7 +1266,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     if (!initialized_ || M <= 0) return 0;
 
     // Mode B compaction breaks the token<->KV position mapping, so nothing is resumable there.
-    const bool resumable = !cfg_.photon_mode_b;
+    // A guest request must leave the stashed session untouched, so it neither resumes nor checkpoints.
+    const bool resumable = !cfg_.photon_mode_b && !guest_;
     int restored = resumable ? resume_session(tokens, M) : 0;
     const bool resumed = restored > 0;
     Hash128 cur_hash{};

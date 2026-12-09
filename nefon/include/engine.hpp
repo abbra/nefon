@@ -65,6 +65,15 @@ public:
         int pinned_prefix = 0
     );
 
+    // Guest mode: lets a small unrelated request (title generation, prediction, ...) run without evicting the
+    // session that prefill_with_prefix_cache() keeps resumable. Only the KV the guest can overwrite
+    // ([0, min(footprint, session length)), <= ~90 MiB) is spilled to host RAM; the checkpoints are set aside
+    // and everything is put back by end_guest(). Returns false (nothing changed) when the request is not a guest:
+    // no live session, the prompt shares the session's system/tools prefix (same agent: it becomes the session),
+    // or it is too large (`footprint` = prompt + max new tokens). Prefer GuestScope below.
+    bool begin_guest(const int64_t* tokens, int M, int footprint);
+    void end_guest();
+
     // Post-L2 PHOTON Prefill (Invariant 4):
     //   - N < photon_threshold (or adapter unloaded): falls back to exact 1x `forward_tokens`.
     //   - N >= photon_threshold: executes L0 -> L1.ple -> L1 -> L2 at EXACT 1x resolution,
@@ -349,9 +358,31 @@ private:
     void save_checkpoint(RecurrentCheckpoint& c, int len);
     void restore_checkpoint(const RecurrentCheckpoint& c);
     int  resume_session(const int64_t* tokens, int M);
+    struct SessionStash {
+        RecurrentCheckpoint sys, last;
+        std::vector<int64_t> prompt;
+        std::vector<uint8_t> kv; // packed KV chunks [0, kv_chunks * BLOCK_TOKENS)
+        int kv_chunks = 0;
+    };
+    SessionStash stash_;
+    bool guest_ = false;
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
     bool initialized_ = false;
+};
+
+// Scope of a guest request; see HyperFoldEngine::begin_guest().
+class GuestScope {
+public:
+    GuestScope(HyperFoldEngine& e, const int64_t* tokens, int M, int footprint)
+        : e_(e), on_(e.begin_guest(tokens, M, footprint)) {}
+    ~GuestScope() { if (on_) e_.end_guest(); }
+    GuestScope(const GuestScope&) = delete;
+    GuestScope& operator=(const GuestScope&) = delete;
+
+private:
+    HyperFoldEngine& e_;
+    bool on_;
 };
 
 } // namespace hf
