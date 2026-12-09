@@ -415,6 +415,13 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
         lazy_max_triggers_    = guard.lazy_photon_max_triggers;
         lazy_max_tiles_burst_ = guard.lazy_photon_max_tiles_per_burst;
+        if (!cfg_.dfly2_draft_k_explicit && cfg_.dfly2_draft_k != guard.default_dfly2_draft_k) {
+            std::fprintf(stderr,
+                         "[Engine] HIP dispatch guard (%s, %d CUs): defaulting dfly2_draft_k %d -> %d (override with --draft-k)\n",
+                         prop.gcnArchName, prop.multiProcessorCount,
+                         cfg_.dfly2_draft_k, guard.default_dfly2_draft_k);
+            cfg_.dfly2_draft_k = guard.default_dfly2_draft_k;
+        }
     }
 #endif
 

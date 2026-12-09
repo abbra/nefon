@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
         else if (a == "--tier2-kv") ecfg.alloc_tier2_cold_kv = true;
         else if (a == "--mtp") ecfg.load_mtp = true;
         else if (a == "--dfly2") { ecfg.load_dfly2 = true; ecfg.dfly2_path = next(); }
-        else if (a == "--draft-k") ecfg.dfly2_draft_k = std::stoi(next());
+        else if (a == "--draft-k") { ecfg.dfly2_draft_k = std::stoi(next()); ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--photon") { ecfg.load_photon = true; ecfg.photon_path = next(); }
         else if (a == "--photon-mode-b") ecfg.photon_mode_b = true;
         else if (a == "--vram-kv-cap") ecfg.vram_kv_cap_override = std::stoi(next());
