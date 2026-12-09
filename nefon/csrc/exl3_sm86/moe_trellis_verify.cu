@@ -97,80 +97,82 @@ void exl3_transposed_mma_fast_kernel(
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
-    if (!M_EQ_1 && M > 1) {
-        const int wcol = lane_id & 15;
-        const int whi  = lane_id >> 4;
-        const bool valid_w = (wcol < M);
-        const half* x_wptr = valid_w ? (x_rot + static_cast<size_t>(wcol) * K + (k_start << 4)) : nullptr;
-        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const wmma_hv_t zero_hv = {};
+    if constexpr (!M_EQ_1) {
+        if (M > 1) {
+            const int wcol = lane_id & 15;
+            const int whi  = lane_id >> 4;
+            const bool valid_w = (wcol < M);
+            const half* x_wptr = valid_w ? (x_rot + static_cast<size_t>(wcol) * K + (k_start << 4)) : nullptr;
+            wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const wmma_hv_t zero_hv = {};
 
-        if constexpr (K_BITS == 6) {
-            for (int kt = k_start; kt < k_end; ++kt) {
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
-                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
-                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
-                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
-                tile_ptr += kt_stride_u32;
-                x_wptr   += 16;
-            }
-        } else {
-            const uint32_t* tp_lane = tile_ptr + lane_id;
-            for (int kt = k_start; kt < k_end; ++kt) {
-                uint32_t p_lo = __ldg(tp_lane);
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
-                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
-                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
-                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
-                tp_lane += kt_stride_u32;
-                x_wptr  += 16;
-            }
-        }
-
-        if constexpr (SPLIT_K_PARTIAL) {
-            if (valid_w) {
-                float* dst_ks = y_f32 + (static_cast<size_t>(ks) * M + wcol) * N + n_tile * 16;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, whi)] = wacc[j];
-            }
-            return;
-        } else {
-            __shared__ float s_out_w[8][128];
-            if (valid_w) {
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) s_out_w[wcol][warp_id * 16 + wmma_acc_row(j, whi)] = wacc[j];
-            }
-            __syncthreads();
-            if (warp_id < M) {
-                const int m = warp_id;
-                const int col4 = lane_id << 2;
-                const int out_col = blockIdx.x * 128 + col4;
-                float4 f = *reinterpret_cast<const float4*>(&s_out_w[m][col4]);
-                float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
-                wht128_warp_f32(v0, v1, v2, v3, lane_id);
-
-                const uint2 sv = *reinterpret_cast<const uint2*>(svh + out_col);
-                half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
-                half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
-                v0 *= __low2float(s0);
-                v1 *= __high2float(s0);
-                v2 *= __low2float(s1);
-                v3 *= __high2float(s1);
-
-                if constexpr (OUT_FP32) {
-                    *reinterpret_cast<float4*>(y_f32 + static_cast<size_t>(m) * N + out_col) = make_float4(v0, v1, v2, v3);
-                } else {
-                    uint2 o;
-                    half2 h0 = __floats2half2_rn(v0, v1);
-                    half2 h1 = __floats2half2_rn(v2, v3);
-                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
-                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
-                    *reinterpret_cast<uint2*>(y_f16 + static_cast<size_t>(m) * N + out_col) = o;
+            if constexpr (K_BITS == 6) {
+                for (int kt = k_start; kt < k_end; ++kt) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+                    const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+                    const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                    wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                    tile_ptr += kt_stride_u32;
+                    x_wptr   += 16;
+                }
+            } else {
+                const uint32_t* tp_lane = tile_ptr + lane_id;
+                for (int kt = k_start; kt < k_end; ++kt) {
+                    uint32_t p_lo = __ldg(tp_lane);
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+                    const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+                    const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                    wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                    tp_lane += kt_stride_u32;
+                    x_wptr  += 16;
                 }
             }
-            return;
+
+            if constexpr (SPLIT_K_PARTIAL) {
+                if (valid_w) {
+                    float* dst_ks = y_f32 + (static_cast<size_t>(ks) * M + wcol) * N + n_tile * 16;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, whi)] = wacc[j];
+                }
+                return;
+            } else {
+                __shared__ float s_out_w[8][128];
+                if (valid_w) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) s_out_w[wcol][warp_id * 16 + wmma_acc_row(j, whi)] = wacc[j];
+                }
+                __syncthreads();
+                if (warp_id < M) {
+                    const int m = warp_id;
+                    const int col4 = lane_id << 2;
+                    const int out_col = blockIdx.x * 128 + col4;
+                    float4 f = *reinterpret_cast<const float4*>(&s_out_w[m][col4]);
+                    float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+                    wht128_warp_f32(v0, v1, v2, v3, lane_id);
+
+                    const uint2 sv = *reinterpret_cast<const uint2*>(svh + out_col);
+                    half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+                    half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+                    v0 *= __low2float(s0);
+                    v1 *= __high2float(s0);
+                    v2 *= __low2float(s1);
+                    v3 *= __high2float(s1);
+
+                    if constexpr (OUT_FP32) {
+                        *reinterpret_cast<float4*>(y_f32 + static_cast<size_t>(m) * N + out_col) = make_float4(v0, v1, v2, v3);
+                    } else {
+                        uint2 o;
+                        half2 h0 = __floats2half2_rn(v0, v1);
+                        half2 h1 = __floats2half2_rn(v2, v3);
+                        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                        *reinterpret_cast<uint2*>(y_f16 + static_cast<size_t>(m) * N + out_col) = o;
+                    }
+                }
+                return;
+            }
         }
     }
 #endif
@@ -266,16 +268,20 @@ void exl3_transposed_mma_fast_kernel(
             }
         }
     } else {
-        __shared__ float s_out[8][128];
-        const int m0 = tid_in_g * 2;
-        const int m1 = m0 + 1;
+        __shared__ float s_out[M_EQ_1 ? 1 : 8][128];
         const int n_lo = warp_id * 16 + group_id;
         const int n_hi = n_lo + 8;
-        if (m0 < M) { s_out[m0][n_lo] = d0; s_out[m0][n_hi] = d2; }
-        if (m1 < M) { s_out[m1][n_lo] = d1; s_out[m1][n_hi] = d3; }
+        if constexpr (M_EQ_1) {
+            if (tid_in_g == 0) { s_out[0][n_lo] = d0; s_out[0][n_hi] = d2; }
+        } else {
+            const int m0 = tid_in_g * 2;
+            const int m1 = m0 + 1;
+            if (m0 < M) { s_out[m0][n_lo] = d0; s_out[m0][n_hi] = d2; }
+            if (m1 < M) { s_out[m1][n_lo] = d1; s_out[m1][n_hi] = d3; }
+        }
         __syncthreads();
 
-        if (warp_id < M) {
+        if (M_EQ_1 ? (warp_id == 0) : (warp_id < M)) {
             const int m = warp_id;
             const int col4 = lane_id << 2;
             const int out_col = blockIdx.x * 128 + col4;
@@ -353,6 +359,24 @@ void wht128_reduce_out_svh_kernel(
     }
 }
 
+static inline int get_hip_splitk_target_ctas(int default_target, int per_cu_mult) {
+#if defined(__HIP_PLATFORM_AMD__)
+    static int cached_cus = []() {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.multiProcessorCount > 0) {
+            return prop.multiProcessorCount;
+        }
+        return 16;
+    }();
+    return std::min(default_target, std::max(64, cached_cus * per_cu_mult));
+#else
+    (void)per_cu_mult;
+    return default_target;
+#endif
+}
+
 static void launch_exl3_linear_decode_with_partials(
     const half* x_rot,
     const Exl3Linear& w,
@@ -366,19 +390,37 @@ static void launch_exl3_linear_decode_with_partials(
     const int n_blocks128 = w.out_features >> 7;
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
 
+    auto launch_fused_k1 = [&]() {
+        if (M == 1) {
+            if (w.bits == 4) {
+                if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                else          exl3_transposed_mma_fast_kernel<4, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+            } else {
+                if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                else          exl3_transposed_mma_fast_kernel<6, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+            }
+        } else {
+            if (w.bits == 4) {
+                if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                else          exl3_transposed_mma_fast_kernel<4, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+            } else {
+                if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                else          exl3_transposed_mma_fast_kernel<6, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+            }
+        }
+    };
+
     // Large N (e.g. lm_head 248320 -> 1940 CTAs): fused K_GRID=1 (already 778 GB/s!)
     if (n_blocks128 >= 256 || partials_buf == nullptr) {
-        if (w.bits == 4) {
-            if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            else          exl3_transposed_mma_fast_kernel<4, 8, false, false><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-        } else {
-            if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            else          exl3_transposed_mma_fast_kernel<6, 8, false, false><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-        }
+        launch_fused_k1();
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -386,23 +428,14 @@ static void launch_exl3_linear_decode_with_partials(
     // Small/medium N (512..8192): High-occupancy NW_CTA=4 (128 threads/CTA) Split-K partial buffer
     const int n_ctas = (n_tiles + 3) / 4; // 4 warps/CTA = 64 cols/CTA (avoids 16-blk/SM warp cap!)
     const int total_kt = w.in_features >> 4;
+    const int target_ctas = get_hip_splitk_target_ctas(328, 4);
     int k_grid = 1;
-    while (n_ctas * k_grid < 328 && k_grid < 16 && (total_kt / (k_grid * 2)) >= 4) {
+    while (n_ctas * k_grid < target_ctas && k_grid < 16 && (total_kt / (k_grid * 2)) >= 4) {
         k_grid *= 2;
     }
 
     if (k_grid == 1) {
-        if (w.bits == 4) {
-            if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            else          exl3_transposed_mma_fast_kernel<4, 8, false, false><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-        } else {
-            if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-            else          exl3_transposed_mma_fast_kernel<6, 8, false, false><<<n_blocks128, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
-        }
+        launch_fused_k1();
     } else {
         if (M == 1 && w.bits == 6 && w.in_features >= 2048 && (n_tiles & 1) == 0 && k_grid == 16) {
             // Empirically 40% faster on M=1 out_proj/o_proj (4096->2048): NW_CTA=2 -> 1024 balanced CTAs!
@@ -844,8 +877,9 @@ void launch_exl3_multi_linear_6bit(
     args.gdn_qkv_silu = spec.gdn_qkv_silu;
 
     const int total_kt = args.K >> 4;
+    const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
     int k_grid = 1;
-    while (cum_cta * k_grid < 576 && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) {
+    while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) {
         k_grid *= 2;
     }
 
