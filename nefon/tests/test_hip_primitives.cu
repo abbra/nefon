@@ -80,6 +80,24 @@ __global__ void test_mma_tf32_kernel(const float* A, const float* B, float* C) {
     C[(g + 8) * 8 + t * 2 + 1] = d3;
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+// 5. Test native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA (A[16,16] @ B[16,16]^T -> C[16,16])
+__global__ void test_hip_wmma_16x16x16_kernel(const half* A, const half* B, float* C) {
+    const int lane = threadIdx.x & 31;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    const wmma_hv_t fa = ld_wmma_hv(A + l16 * 16, hi);
+    const wmma_hv_t fb = ld_wmma_hv(B + l16 * 16, hi);
+    wmma_fv8_t acc = wmma_fv8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    acc = wmma_f16_f32_16x16x16(fa, fb, acc);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = wmma_acc_row(i, hi);
+        C[r * 16 + l16] = acc[i];
+    }
+}
+#endif
+
 static float cpu_mul1_ref(uint32_t w) {
     uint32_t x = (w & 0xFFFFu) * EXL3_MUL1_CONST;
     uint32_t sum = EXL3_MUL1_ACC
@@ -215,7 +233,40 @@ int main() {
         if (max_err >= 1e-5f) return 4;
     }
 
-    // --- 5. StaticGpuArena smoke test (64 MiB) ---
+    // --- 5. Native RDNA3/3.5/4 16x16x16 WMMA ---
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    {
+        std::vector<half> hA(16 * 16), hB(16 * 16);
+        for (int i = 0; i < 16 * 16; ++i) {
+            hA[i] = __float2half(0.05f * ((i % 13) - 6));
+            hB[i] = __float2half(0.07f * ((i % 11) - 5));
+        }
+        half *dA = nullptr, *dB = nullptr;
+        float *dC = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dA, hA.size() * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dB, hB.size() * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&dC, 16 * 16 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dA, hA.data(), hA.size() * sizeof(half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(half), cudaMemcpyHostToDevice));
+        test_hip_wmma_16x16x16_kernel<<<1, 32>>>(dA, dB, dC);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hC(16 * 16);
+        HF_CUDA_CHECK(cudaMemcpy(hC.data(), dC, 16 * 16 * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 16; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < 16; ++k) ref += double(__half2float(hA[m * 16 + k])) * double(__half2float(hB[n * 16 + k]));
+                max_err = std::max(max_err, static_cast<float>(std::fabs(hC[m * 16 + n] - ref)));
+            }
+        }
+        (void)cudaFree(dA); (void)cudaFree(dB); (void)cudaFree(dC);
+        std::printf("[PASS=%d] native gfx11/12 WMMA 16x16x16 f16->f32: max_err = %.6g\n", max_err < 1e-5f, max_err);
+        if (max_err >= 1e-5f) return 5;
+    }
+#endif
+
+    // --- 6. StaticGpuArena smoke test (64 MiB) ---
     {
         StaticGpuArena arena;
         arena.init(0, 64ULL << 20);

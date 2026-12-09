@@ -296,8 +296,76 @@ __device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2,
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+// Hardware v_dot2_f32_f16 (single-instruction FP16 dot2 -> FP32 accumulate on RDNA2/3/3.5/4).
+using hf_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
+#if (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(hf_f16x2_t, u),
+                                  __builtin_bit_cast(hf_f16x2_t, v),
+                                  acc, false);
+#else
+    const float2 fu = __half22float2(*reinterpret_cast<const half2*>(&u));
+    const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&v));
+    return fmaf(fu.x, fv.x, fmaf(fu.y, fv.y, acc));
+#endif
+}
+
+// Native RDNA3 / RDNA3.5 (gfx11) and RDNA4 (gfx12) Wave32 16x16x16 FP16->FP32 WMMA helpers.
+// Note: clang's host pass does not define __gfx11xx__/__gfx12xx__, so CMake defines
+// NEFON_HIP_WMMA_GFX11 / NEFON_HIP_WMMA_GFX12 and the builtin call is guarded by __HIP_DEVICE_COMPILE__.
+#if defined(NEFON_HIP_WMMA_GFX11) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+#define NEFON_HIP_HAS_WMMA 1
+using wmma_hv_t = _Float16 __attribute__((ext_vector_type(16)));
+using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
+using wmma_u32x8_t = uint32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int /*hi*/) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    wmma_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(wmma_hv_t, v);
+}
+
+__device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 2 * i + hi; }
+
+#elif defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+#define NEFON_HIP_HAS_WMMA 1
+using wmma_hv_t = _Float16 __attribute__((ext_vector_type(8)));
+using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int hi) {
+    const uint4 a = *reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(p) + hi * 8);
+    return __builtin_bit_cast(wmma_hv_t, a);
+}
+
+__device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 8 * hi + i; }
+#else
+#define NEFON_HIP_HAS_WMMA 0
+#endif
+
 // Wave32 HIP implementations matching exact PTX mma.sync.aligned.m16n8k* fragment layouts.
-// Phase 1 bring-up: zero shared memory, exact FP32/FP16 accumulation across all RDNA wave32 GPUs.
 __device__ __forceinline__ uint32_t f32_to_tf32_rna(float x) {
     return __float_as_uint(x);
 }
@@ -349,12 +417,6 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    auto dot2_f16 = [](uint32_t u, uint32_t v) -> float {
-        const float2 fu = __half22float2(*reinterpret_cast<const half2*>(&u));
-        const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&v));
-        return fmaf(fu.x, fv.x, fu.y * fv.y);
-    };
-
     #pragma unroll
     for (int kg = 0; kg < 4; ++kg) {
         const int src_a  = (g << 2) | kg;
@@ -371,10 +433,10 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
         const uint32_t rb0_1 = __shfl(b0, src_b1, 32);
         const uint32_t rb1_1 = __shfl(b1, src_b1, 32);
 
-        d0 += dot2_f16(ra0, rb0_0) + dot2_f16(ra2, rb1_0);
-        d1 += dot2_f16(ra0, rb0_1) + dot2_f16(ra2, rb1_1);
-        d2 += dot2_f16(ra1, rb0_0) + dot2_f16(ra3, rb1_0);
-        d3 += dot2_f16(ra1, rb0_1) + dot2_f16(ra3, rb1_1);
+        d0 = dot2_f16_acc(ra0, rb0_0, dot2_f16_acc(ra2, rb1_0, d0));
+        d1 = dot2_f16_acc(ra0, rb0_1, dot2_f16_acc(ra2, rb1_1, d1));
+        d2 = dot2_f16_acc(ra1, rb0_0, dot2_f16_acc(ra3, rb1_0, d2));
+        d3 = dot2_f16_acc(ra1, rb0_1, dot2_f16_acc(ra3, rb1_1, d3));
     }
 }
 

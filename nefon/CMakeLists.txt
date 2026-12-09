@@ -92,6 +92,11 @@ if(NEFON_USE_HIP)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+    if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx12")
+        target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
+    elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
+        target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
+    endif()
     target_compile_options(nefon_core PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
         "$<$<COMPILE_LANGUAGE:HIP>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
