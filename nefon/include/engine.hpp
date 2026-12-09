@@ -372,6 +372,9 @@ private:
     static constexpr size_t kAnchorBytes =
         static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(half);
     void remember_session_refinement(bool resumed);
+    // Cache-hit turn: probe the last `n` prompt tokens, exact the compressed tiles the
+    // question looks for, roll the state back so the caller can run them again.
+    void probe_refresh_for_question(const int64_t* tokens, int pos, int n);
     void arm_lazy_photon(const int64_t* tokens, int total_M, int comp_start, int comp_end,
                          const std::vector<int>& tiles, bool replay_spans);
 

@@ -1330,6 +1330,129 @@ int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
     return c->len;
 }
 
+// A cache-hit turn's version of the PHOTON prefill's Stage 3a/3b: run the last `n` tokens
+// of the prompt once with the indexer probe, take the compressed tiles the question
+// looks for (top-64 inside the compressed range, so exact blocks cannot crowd them out),
+// make them exact, and roll the state back so the caller can run the tokens again.
+// Hit counting alone does not reach them at long range: a block has to make the overall
+// top-512 to be counted, and at 134K tokens the exact blocks take most of those slots.
+void HyperFoldEngine::probe_refresh_for_question(const int64_t* tokens, int pos, int n) {
+    if (!lazy_active_ || n <= 0 || kv_.d_exact_blk_mask == nullptr) return;
+    const int blk_lo = lazy_comp_start_ / 4;
+    const int blk_hi = lazy_comp_end_ / 4;
+    const size_t probe_bytes = static_cast<size_t>(blk_hi) * sizeof(float);
+    if (blk_hi <= blk_lo || !photon_.loaded || work_scratch_bytes_ <= (352ULL << 20) ||
+        probe_bytes > work_scratch_bytes_ - (352ULL << 20)) {
+        return;
+    }
+
+    // Snapshot recurrent state + QSA idx_raw at `pos` into the working / saved slots.
+    const size_t gdn_st_bytes = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(float);
+    const size_t gdn_cv_bytes = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS * sizeof(half);
+    const size_t ple_cv_bytes = DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half);
+    const size_t idx_rw_bytes = ModelConfig::NUM_QSA_LAYERS * 4ULL * ModelConfig::QSA_IDX_HEAD_DIM * sizeof(half);
+    const int c_slot = state_.committed;
+    const int w_slot = state_.working;
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[w_slot], state_.gdn_state[c_slot], gdn_st_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[w_slot],  state_.gdn_conv[c_slot],  gdn_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[w_slot],  state_.ple_conv[c_slot],  ple_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(kv_.idx_raw_saved,        kv_.idx_raw,              idx_rw_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    const int64_t saved_ple_ids[2] = { state_.ple_last_ids[0], state_.ple_last_ids[1] };
+    const int saved_kv_len = kv_.seq_len;
+
+    uint8_t* ws = static_cast<uint8_t*>(d_work_scratch_);
+    float* d_blk_excess = reinterpret_cast<float*>(ws + (352ULL << 20)); // disjoint from the forward scratch
+    HF_CUDA_CHECK(cudaMemsetAsync(d_blk_excess, 0, probe_bytes, stream_compute_));
+    QsaPhotonCoarseHooks probe_hooks{};
+    probe_hooks.probe_blk_excess    = d_blk_excess;
+    probe_hooks.probe_blk_start     = blk_lo;
+    probe_hooks.probe_prefix_blocks = blk_hi;
+    probe_hooks.probe_m_start       = std::max(0, n - 128);
+    forward_tokens(tokens + pos, n, /*compute_logits=*/false, nullptr, &probe_hooks);
+
+    std::vector<float> h_excess(blk_hi, 0.0f);
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_excess.data(), d_blk_excess, probe_bytes, cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+
+    // Query-guided tiles, with tiles already exact left out and one peak per neighbourhood.
+    const int n_tiles = (lazy_comp_end_ - lazy_comp_start_) / 48;
+    struct ScoredTile { float score; int tid; };
+    std::vector<ScoredTile> q_tiles;
+    for (int t = 0; t < n_tiles; ++t) {
+        const int b0 = blk_lo + t * 12;
+        if (b0 >= static_cast<int>(lazy_exact_blk_mask_.size()) || lazy_exact_blk_mask_[b0] != 0) continue;
+        float sc = 0.0f, mx = 0.0f;
+        for (int j = 0; j < 12 && b0 + j < blk_hi; ++j) {
+            const float v = h_excess[static_cast<size_t>(b0) + j];
+            sc += v;
+            if (v > mx) mx = v;
+        }
+        const float combined = sc + 2.0f * mx;
+        if (combined > 1e-6f) q_tiles.push_back({combined, t});
+    }
+    if (q_tiles.empty()) {
+        // Nothing to do: put the state back and leave the tokens for the caller.
+        HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[c_slot], state_.gdn_state[w_slot], gdn_st_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[c_slot],  state_.gdn_conv[w_slot],  gdn_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[c_slot],  state_.ple_conv[w_slot],  ple_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(kv_.idx_raw,              kv_.idx_raw_saved,        idx_rw_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+        state_.ple_last_ids[0] = saved_ple_ids[0];
+        state_.ple_last_ids[1] = saved_ple_ids[1];
+        kv_.seq_len = saved_kv_len;
+        return;
+    }
+    std::sort(q_tiles.begin(), q_tiles.end(), [](const ScoredTile& a, const ScoredTile& b) { return a.score > b.score; });
+
+    constexpr int kBudget = 12; // 12 tiles = 576 tokens through the span refresh
+    std::vector<uint8_t> picked(static_cast<size_t>(n_tiles), 0u);
+    std::vector<int> centers;
+    std::vector<int> sel;
+    for (const ScoredTile& st : q_tiles) {
+        const int tid = st.tid;
+        bool near = false;
+        for (int c : centers) if (std::abs(tid - c) <= 3) { near = true; break; }
+        if (near) continue;
+        centers.push_back(tid);
+        if (!picked[static_cast<size_t>(tid)]) { picked[static_cast<size_t>(tid)] = 1u; sel.push_back(tid); }
+        if (centers.size() <= 3) {
+            // The lines just above a hit usually carry its header.
+            for (int dt : {-2, -1, +1}) {
+                const int nt = tid + dt;
+                if (nt >= 0 && nt < n_tiles && !picked[static_cast<size_t>(nt)]) { picked[static_cast<size_t>(nt)] = 1u; sel.push_back(nt); }
+            }
+        }
+        if (static_cast<int>(sel.size()) >= kBudget) break;
+    }
+    if (sel.empty()) return;
+
+    std::sort(sel.begin(), sel.end());
+    lazy_exact_tiles_.insert(lazy_exact_tiles_.end(), sel.begin(), sel.end());
+    std::sort(lazy_exact_tiles_.begin(), lazy_exact_tiles_.end());
+    lazy_exact_tiles_.erase(std::unique(lazy_exact_tiles_.begin(), lazy_exact_tiles_.end()), lazy_exact_tiles_.end());
+
+    std::vector<int32_t>  starts;
+    std::vector<uint32_t> is_head;
+    const int max_spans_batch = std::min(32, std::max(1, cfg_.max_prefill_chunk / 64));
+    build_seeded_islands_from_tiles(sel, lazy_comp_start_, lazy_comp_end_ - lazy_comp_start_, max_spans_batch,
+                                    starts, is_head, &lazy_exact_blk_mask_);
+    refresh_compressed_spans_exact(lazy_prompt_tokens_.data(), starts.data(), is_head.data(),
+                                   static_cast<int>(starts.size()), 16);
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        kv_.d_exact_blk_mask, lazy_exact_blk_mask_.data(),
+        lazy_exact_blk_mask_.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_compute_));
+    if (!guest_) sess_tiles_ = lazy_exact_tiles_;
+
+    // The probe pass and the refresh moved the recurrent state and the tail position:
+    // put both back, then the caller runs the tokens again for the answer.
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_state[c_slot], state_.gdn_state[w_slot], gdn_st_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.gdn_conv[c_slot],  state_.gdn_conv[w_slot],  gdn_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(state_.ple_conv[c_slot],  state_.ple_conv[w_slot],  ple_cv_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(kv_.idx_raw,              kv_.idx_raw_saved,        idx_rw_bytes, cudaMemcpyDeviceToDevice, stream_compute_));
+    state_.ple_last_ids[0] = saved_ple_ids[0];
+    state_.ple_last_ids[1] = saved_ple_ids[1];
+    kv_.seq_len = saved_kv_len;
+}
+
 // What a later in-place resume of this prompt needs to keep LazyPHOTON alive over the
 // compressed middle: its token range, the tiles exacted so far and the front anchor
 // the span refreshes seed from.
@@ -1493,12 +1616,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         arm_lazy_photon_from_leaf(tokens, M, leaf);
     }
 
-    // Tokens at the end of a range that run after the first lazy burst, so the burst
-    // sees what the rest of the new suffix attended before the answer starts. An agent
-    // follow-up (tool result plus question) is often only ~120 tokens, so the tail has
-    // to stay short for such a turn to get a burst at all.
-    constexpr int kLazyFirstBurstTail = 32;
-    bool first_burst_done = false;
+    // Window at the end of the prompt that is measured for the question before the answer
+    // starts (same size as the PHOTON prefill's probe).
+    constexpr int kProbeWindow = 256;
 
     // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
     auto exact_range = [&](int from, int to, bool logits) {
@@ -1507,16 +1627,22 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             const int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
             const int end_pos = std::min(to, (ring_capture && next_boundary < M) ? next_boundary : to);
             const bool computes_logits = logits && end_pos == M;
-            if (computes_logits && lazy_active_ && !first_burst_done && (end_pos - pos) > kLazyFirstBurstTail) {
-                forward_tokens(tokens + pos, (end_pos - pos) - kLazyFirstBurstTail,
-                               /*compute_logits=*/false, nullptr);
-                first_burst_done = true;
-                lazy_decode_steps_ = 1; // the next check fires
-                maybe_lazy_refresh_decode();
-                if (lazy_triggers_used_ == 0) {
-                    lazy_decode_steps_ = 0; // nothing qualified yet: keep the decode-step-2 check
+            if (computes_logits && lazy_active_ && (end_pos - pos) > 4) {
+                const int probe_n = std::min(kProbeWindow, end_pos - pos);
+                const int head_n = (end_pos - pos) - probe_n;
+                if (head_n > 0) {
+                    forward_tokens(tokens + pos, head_n, /*compute_logits=*/false, nullptr);
+                    // What the head of the suffix attended most is worth a first burst.
+                    lazy_decode_steps_ = 1; // the next check fires
+                    maybe_lazy_refresh_decode();
+                    if (lazy_triggers_used_ == 0) {
+                        lazy_decode_steps_ = 0; // nothing qualified yet: keep the decode-step-2 check
+                    }
                 }
-                forward_tokens(tokens + end_pos - kLazyFirstBurstTail, kLazyFirstBurstTail, true, nullptr);
+                // The last tokens carry the question. Measure what they look for inside
+                // the compressed middle, make that exact, then run them again for the answer.
+                probe_refresh_for_question(tokens, end_pos - probe_n, probe_n);
+                forward_tokens(tokens + end_pos - probe_n, probe_n, true, nullptr);
             } else {
                 forward_tokens(tokens + pos, end_pos - pos, computes_logits, nullptr);
             }
