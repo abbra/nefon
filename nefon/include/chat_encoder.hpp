@@ -41,6 +41,10 @@ public:
         const nlohmann::json& tools,
         const ChatEncodeOptions& opts) const;
 
+    // Length in tokens of the leading run of `<|im_start|>system ... <|im_end|>\n` blocks
+    // (reasoning-effort + tools + client system prompt): the prefix every turn of a session shares.
+    size_t system_prefix_len(const int64_t* ids, size_t n) const;
+
     // Parse completed assistant text into OpenAI tool_calls JSON array (if <tool_call> tags present)
     // and clean content string. Supports optional tool JSON-schema type inference (matching qwen4_detector.py)
     // and globally unique call ID prefixes.
