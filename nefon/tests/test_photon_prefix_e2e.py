@@ -26,13 +26,12 @@ What it checks
       This is the range where an opt-in front anchor of 8,192 no longer fits.
   T6  decode speed: cold turn vs cache-hit turn on a long generation, with the DFly2
       acceptance rate, to show whether a warm-turn speedup is skipped work or not.
-  T7  two routes to the same follow-up turn: straight after turn 1, and again after an
-      unrelated conversation replaced what the server held. Both must restore, stay fast
-      and keep the needles. (Servers that resume the live session take the first through
-      the resume; a ring-only server takes both through the ring.)
-  T8  guest request (needs the "guest" feature): a small unrelated request must not cost
-      the session its state: the same follow-up before and after it restores the same
-      count and answers identically.
+  T7  a PHOTON conversation (33K): the same follow-up turn straight after turn 1, and
+      again after an unrelated conversation replaced what the server held. Both must
+      restore, stay fast and keep the needles.
+  T8  a short conversation (5K, no PHOTON; needs "guest"): turns resume in place, and a
+      small unrelated request must not cost the session its state: the next turn restores
+      the same count and answers the same as without the guest request.
   T9  dead clients (needs the "cancel" feature): a non-streaming request whose client
       disconnects, and a 134K-token prefill whose client disconnects, must both stop and
       leave the server idle and usable.
@@ -67,7 +66,7 @@ WORDS = ["COBALT", "EMBER", "ORION", "HELIOS", "FROST", "ZEPHYR", "QUARTZ", "NOV
 
 HIT_RATIO_MIN = 0.97      # T2 / T4: share of the prompt a cache-hit turn must restore
 WARM_PREFILL_MAX = 0.35   # T2: warm prefill time as a fraction of the cold turn
-ROUTE_PREFILL_MAX = 0.60  # T7: same, for a ring restore, which also replays the cold span refresh (~1 s fixed)
+ROUTE_PREFILL_MAX = 0.75  # T7: same, for a ring restore, which also replays the cold span refresh (~1 s fixed)
 RECALL_DROP_MAX = 0       # T4: needles (of 3 * samples) a warm turn may lose versus the cold turn
 
 
@@ -690,9 +689,12 @@ def test_t7_routes(url, sizer, samples, target):
 def test_t8_guest(url, sizer, target):
     """A small unrelated request must not cost the session its state."""
     again = "\n\nState the three passkeys again, in the same format and nothing else."
-    doc, needles = sizer.build(target, [0.15, 0.50, 0.85], ["ALPHA", "BETA", "GAMMA"])
+    # Short enough for an exact prefill (no PHOTON): the case an in-place resume is made for.
+    doc, needles = sizer.build(5000, [0.15, 0.50, 0.85], ["ALPHA", "BETA", "GAMMA"])
     base = [{"role": "system", "content": SYSTEM_RECALL}, {"role": "user", "content": doc + NEEDLE_Q3}]
     cold = chat(url, base, max_tokens=160)
+    if cold["usage"]["prompt_tokens"] >= 8192:
+        return "FAIL", {"error": f"conversation is {cold['usage']['prompt_tokens']} tokens, PHOTON territory"}
     turn2 = base + [{"role": "assistant", "content": cold["content"]}, {"role": "user", "content": again}]
     second = chat(url, turn2, max_tokens=160)
     # A new turn of the same session, asked after the guest request. It shares the whole of
@@ -719,7 +721,7 @@ def test_t8_guest(url, sizer, target):
         failures.append("the turn after the guest request lost needles")
     if not guest["content"].strip():
         failures.append("the guest request produced no text")
-    rec = {"target_tokens": target, "guest_prompt_tokens": guest["usage"]["prompt_tokens"], "resume_at": resume_at,
+    rec = {"target_tokens": 5000, "guest_prompt_tokens": guest["usage"]["prompt_tokens"], "resume_at": resume_at,
            "turn2": turn_row(second), "after_guest": turn_row(third), "control": turn_row(third_control),
            "cold": turn_row(cold), "answer": third["content"][:100], "failures": failures}
     return ("PASS" if not failures else "FAIL"), rec

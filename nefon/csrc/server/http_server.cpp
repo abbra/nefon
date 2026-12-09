@@ -631,8 +631,15 @@ void OpenAiHttpServer::run() {
             {"backend", "cuda"},
 #endif
             // What this server can do beyond plain prefill and decode; clients may key off it.
-            {"features", nlohmann::json::array({"prefix_ring_capture", "session_resume", "guest", "cancel",
-                                                 "ngram_draft", "pin_system_prefix", "think_budget"})},
+            {"features", [&] {
+                nlohmann::json f = nlohmann::json::array({"prefix_ring_capture", "cancel", "ngram_draft",
+                                                          "pin_system_prefix", "think_budget"});
+                if (engine_.session_resume_enabled()) {
+                    f.push_back("session_resume");
+                    f.push_back("guest");
+                }
+                return f;
+            }()},
             {"think_budget", cfg_.think_budget},
             {"model_id", cfg_.model_id},
             {"busy", busy_.load()},
