@@ -96,6 +96,85 @@ void exl3_transposed_mma_fast_kernel(
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    if (!M_EQ_1 && M > 1) {
+        const int wcol = lane_id & 15;
+        const int whi  = lane_id >> 4;
+        const bool valid_w = (wcol < M);
+        const half* x_wptr = valid_w ? (x_rot + static_cast<size_t>(wcol) * K + (k_start << 4)) : nullptr;
+        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const wmma_hv_t zero_hv = {};
+
+        if constexpr (K_BITS == 6) {
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tile_ptr += kt_stride_u32;
+                x_wptr   += 16;
+            }
+        } else {
+            const uint32_t* tp_lane = tile_ptr + lane_id;
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t p_lo = __ldg(tp_lane);
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tp_lane += kt_stride_u32;
+                x_wptr  += 16;
+            }
+        }
+
+        if constexpr (SPLIT_K_PARTIAL) {
+            if (valid_w) {
+                float* dst_ks = y_f32 + (static_cast<size_t>(ks) * M + wcol) * N + n_tile * 16;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, lane_id)] = wacc[j];
+            }
+            return;
+        } else {
+            __shared__ float s_out_w[8][128];
+            if (valid_w) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) s_out_w[wcol][warp_id * 16 + wmma_acc_row(j, lane_id)] = wacc[j];
+            }
+            __syncthreads();
+            if (warp_id < M) {
+                const int m = warp_id;
+                const int col4 = lane_id << 2;
+                const int out_col = blockIdx.x * 128 + col4;
+                float4 f = *reinterpret_cast<const float4*>(&s_out_w[m][col4]);
+                float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+                wht128_warp_f32(v0, v1, v2, v3, lane_id);
+
+                const uint2 sv = *reinterpret_cast<const uint2*>(svh + out_col);
+                half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+                half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+                v0 *= __low2float(s0);
+                v1 *= __high2float(s0);
+                v2 *= __low2float(s1);
+                v3 *= __high2float(s1);
+
+                if constexpr (OUT_FP32) {
+                    *reinterpret_cast<float4*>(y_f32 + static_cast<size_t>(m) * N + out_col) = make_float4(v0, v1, v2, v3);
+                } else {
+                    uint2 o;
+                    half2 h0 = __floats2half2_rn(v0, v1);
+                    half2 h1 = __floats2half2_rn(v2, v3);
+                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                    *reinterpret_cast<uint2*>(y_f16 + static_cast<size_t>(m) * N + out_col) = o;
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     if constexpr (K_BITS == 6) {
         // VarA: ZERO __shfl_sync + direct L1 __ldg + hoisted x_ptr0 -> 870 GB/s on lm_head!
 #if defined(__HIP_PLATFORM_AMD__)
@@ -542,6 +621,34 @@ void exl3_multi_splitk_6bit_kernel(
     const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
 
     Dq6LaneMeta m6(lane_id);
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    if constexpr (!M_EQ_1) {
+        if (M > 1) {
+            const int wcol = lane_id & 15;
+            const int whi  = lane_id >> 4;
+            const bool valid_w = (wcol < M);
+            const half* x_wptr = valid_w ? (x_p + static_cast<size_t>(wcol) * K + (k_start << 4)) : nullptr;
+            wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const wmma_hv_t zero_hv = {};
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+                const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
+                const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+                wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+                tile_ptr += kt_stride_u32;
+                x_wptr   += 16;
+            }
+            if (valid_w) {
+                float* dst_ks = partials + (static_cast<size_t>(ks) * M + wcol) * args.total_N
+                                + args.n_off[p] + n_tile * 16;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst_ks[wmma_acc_row(j, lane_id)] = wacc[j];
+            }
+            return;
+        }
+    }
+#endif
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     // VarA: ZERO __shfl_sync + direct L1 __ldg + hoisted x_ptr0!
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2676,6 +2783,62 @@ void moe_gate_up_verify_routed_4bit_kernel(
     const size_t kt_stride = static_cast<size_t>(N_TILES) * TILE_U32;
     const uint32_t* tp_lane = tr + (static_cast<size_t>(k_start) * N_TILES + n_tile) * TILE_U32 + lane;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const size_t up_off_hip = static_cast<size_t>(is_up) * max_slots;
+    if (C == 1) {
+        float d0 = 0.0f, d2 = 0.0f;
+        for (int i = 0; i < KT_PER; ++i) {
+            uint32_t p_lo = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
+            const uint32_t b0 = __ldg(x_ptr0);
+            const uint32_t b1 = __ldg(x_ptr0 + 4);
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+            tp_lane += kt_stride;
+            x_ptr0  += 8;
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+        if (tid_in_g == 0) {
+            const int n_lo = n_tile * 16 + group_id;
+            float* dst = partials_routed + ((up_off_hip + item.slot_idx[0]) * K_GRID + ks) * N;
+            dst[n_lo]     = d0;
+            dst[n_lo + 8] = d2;
+        }
+        return;
+    }
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
+    {
+        const int wcol = lane & 15;
+        const int whi  = lane >> 4;
+        const bool valid_w = (wcol < C);
+        const int w_slot = valid_w ? item.slot_idx[wcol] : item.slot_idx[0];
+        const half* x_wptr = valid_w
+            ? (xrot_routed + (up_off_hip + w_slot) * K + (k_start << 4))
+            : nullptr;
+        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const wmma_hv_t zero_hv = {};
+        for (int i = 0; i < KT_PER; ++i) {
+            uint32_t p_lo = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
+            const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+            const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+            wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+            tp_lane += kt_stride;
+            x_wptr  += 16;
+        }
+        if (valid_w) {
+            float* dst = partials_routed + ((up_off_hip + w_slot) * K_GRID + ks) * N + n_tile * 16;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, lane)] = wacc[j];
+        }
+        return;
+    }
+#endif
+#endif
+
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (int i = 0; i < KT_PER; ++i) {
         uint32_t p_lo = __ldg(tp_lane);
@@ -2807,6 +2970,61 @@ void moe_down_verify_routed_4bit_splitk_kernel(
         down_trellis + static_cast<size_t>(eid) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE);
     const size_t kt_stride = static_cast<size_t>(N_TILES_TOTAL) * TILE_U32;
     const uint32_t* tp_lane = tr + (static_cast<size_t>(k_start) * N_TILES_TOTAL + n_tile) * TILE_U32 + lane;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    if (C == 1) {
+        float d0 = 0.0f, d2 = 0.0f;
+        for (int i = 0; i < KT_PER; ++i) {
+            uint32_t cur_w = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
+            const uint32_t b0 = __ldg(x_ptr0);
+            const uint32_t b1 = __ldg(x_ptr0 + 4);
+            d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+            d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+            tp_lane += kt_stride;
+            x_ptr0  += 8;
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+        if (tid_in_g == 0) {
+            const int n_lo = n_tile * 16 + group_id;
+            float* dst = down_partials + (static_cast<size_t>(item.slot_idx[0]) * K_GRID + ks) * N;
+            dst[n_lo]     = d0;
+            dst[n_lo + 8] = d2;
+        }
+        return;
+    }
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
+    {
+        const int wcol = lane & 15;
+        const int whi  = lane >> 4;
+        const bool valid_w = (wcol < C);
+        const int w_slot = valid_w ? item.slot_idx[wcol] : item.slot_idx[0];
+        const half* x_wptr = valid_w
+            ? (interm_routed + static_cast<size_t>(w_slot) * K + (k_start << 4))
+            : nullptr;
+        wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const wmma_hv_t zero_hv = {};
+        for (int i = 0; i < KT_PER; ++i) {
+            uint32_t cur_w = __ldg(tp_lane);
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
+            const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
+            const wmma_hv_t b_hv = valid_w ? ld_wmma_hv(x_wptr, whi) : zero_hv;
+            wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
+            tp_lane += kt_stride;
+            x_wptr  += 16;
+        }
+        if (valid_w) {
+            float* dst = down_partials + (static_cast<size_t>(w_slot) * K_GRID + ks) * N + n_tile * 16;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dst[wmma_acc_row(j, lane)] = wacc[j];
+        }
+        return;
+    }
+#endif
+#endif
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (int i = 0; i < KT_PER; ++i) {
