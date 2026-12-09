@@ -1,5 +1,8 @@
 #include "host_hugepage_dma.cuh"
 #include "arena_allocator.cuh"
+#if defined(NEFON_USE_HIP)
+#include "hip_uma_guard.hpp"
+#endif
 
 #include <sys/mman.h>
 #include <algorithm>
@@ -16,6 +19,20 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
                                                bool strict_hugepages, bool register_cuda) {
     HugePageRegion r{};
     size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
+#if defined(NEFON_USE_HIP)
+    // On Linux AMD KFD (especially gfx1103 / gfx1150 UMA APUs), THP / hugepages on
+    // hipHostRegister userptr buffers can trigger amdgpu MES queue-eviction resets.
+    (void)strict_hugepages;
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, HUGEPAGE_2M, aligned) != 0) {
+        throw std::runtime_error("posix_memalign failed for " + std::to_string(aligned >> 20) + " MiB");
+    }
+    hf::hip_uma::advise_no_thp_linux(ptr, aligned);
+    std::memset(ptr, 0, aligned);
+    r.ptr = ptr;
+    r.bytes = aligned;
+    r.is_hugetlb = false;
+#else
     void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
     if (ptr != MAP_FAILED) {
@@ -37,6 +54,7 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
         r.bytes = aligned;
         r.is_hugetlb = false;
     }
+#endif
 
     if (register_cuda) {
         unsigned int flags = cudaHostRegisterMapped;

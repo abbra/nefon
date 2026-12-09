@@ -1,4 +1,7 @@
 #include "engine.hpp"
+#if defined(NEFON_USE_HIP)
+#include "hip_uma_guard.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -396,6 +399,22 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     release();
     cfg_ = cfg;
     HF_CUDA_CHECK(cudaSetDevice(cfg_.device_id));
+
+#if defined(NEFON_USE_HIP)
+    {
+        cudaDeviceProp prop{};
+        HF_CUDA_CHECK(cudaGetDeviceProperties(&prop, cfg_.device_id));
+        const auto guard = hf::hip_uma::compute_dispatch_guard(
+            prop.gcnArchName, prop.multiProcessorCount, prop.integrated != 0);
+        if (cfg_.max_prefill_chunk > guard.max_prefill_chunk) {
+            std::fprintf(stderr,
+                         "[Engine] HIP dispatch guard (%s, %d CUs): clamping max_prefill_chunk %d -> %d\n",
+                         prop.gcnArchName, prop.multiProcessorCount,
+                         cfg_.max_prefill_chunk, guard.max_prefill_chunk);
+            cfg_.max_prefill_chunk = guard.max_prefill_chunk;
+        }
+    }
+#endif
 
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_compute_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux_,     cudaStreamNonBlocking));
