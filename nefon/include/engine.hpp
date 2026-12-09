@@ -134,6 +134,27 @@ public:
     );
 
     bool has_dfly2() const { return dfly2_.loaded; }
+    bool has_mtp() const { return weights_.mtp.loaded; }
+    bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
+    int  spec_max_draft_k() const {
+        if (dfly2_.loaded) return cfg_.dfly2_draft_k;
+        if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 3);
+        return 0;
+    }
+    int  mtp_remaining_slots() const {
+        return weights_.mtp.loaded ? std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len) : 0;
+    }
+    SpeculativeAcceptResult decode_step_speculative(
+        int64_t pending_token,
+        int draft_k,
+        const SamplingParams& params,
+        uint64_t step_counter
+    ) {
+        if (dfly2_.loaded) {
+            return decode_step_speculative_dfly2(pending_token, draft_k, params, step_counter);
+        }
+        return decode_step_speculative_mtp(pending_token, draft_k, params, step_counter);
+    }
     int  dfly2_draft_k() const { return cfg_.dfly2_draft_k; }
     size_t vram_dfly2_mib() const { return dfly2_.total_vram_bytes >> 20; }
     bool has_photon() const { return photon_.loaded; }

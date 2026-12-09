@@ -545,6 +545,7 @@ void OpenAiHttpServer::run() {
             {"seq_len", engine_.seq_len()},
             {"dfly2_enabled", engine_.has_dfly2()},
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
+            {"mtp_enabled", engine_.has_mtp()},
             {"photon_enabled", engine_.has_photon()},
             {"photon_vram_mib", engine_.vram_photon_mib()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
@@ -720,17 +721,20 @@ void OpenAiHttpServer::run() {
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
                 // <think> reasoning, Coding, JSON) with dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)!
                 AdaptiveSpecController spec;
-                spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
+                spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) {
                         finish_reason = "length";
                         break;
                     }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                    const int spec_room = engine_.has_dfly2()
+                        ? (max_ctx - engine_.seq_len() - 1)
+                        : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                    const bool can_spec = spec.use_spec && (spec_room >= 1);
                     if (can_spec) {
-                        const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                        auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                        const int k_req = std::min(spec.cur_k, spec_room);
+                        auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         for (int j = 0; j < r.num_emitted && cont; ++j) {
                             cont = emit_token(r.emitted_tokens[j]);
@@ -926,17 +930,20 @@ void OpenAiHttpServer::run() {
                     int64_t pending = first_id;
 
                     AdaptiveSpecController spec;
-                    spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(pids.size()));
+                    spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(pids.size()));
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) {
                             finish_reason = "length";
                             break;
                         }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                        const int spec_room = engine_.has_dfly2()
+                            ? (max_ctx - engine_.seq_len() - 1)
+                            : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                        const bool can_spec = spec.use_spec && (spec_room >= 1);
                         if (can_spec) {
-                            const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                            auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                            const int k_req = std::min(spec.cur_k, spec_room);
+                            auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             for (int j = 0; j < r.num_emitted && cont; ++j) {
                                 cont = emit_sse_tok(r.emitted_tokens[j]);
@@ -1177,14 +1184,17 @@ void OpenAiHttpServer::run() {
                 int64_t pending = first_id;
 
                 AdaptiveSpecController spec;
-                spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
+                spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                    const int spec_room = engine_.has_dfly2()
+                        ? (max_ctx - engine_.seq_len() - 1)
+                        : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                    const bool can_spec = spec.use_spec && (spec_room >= 1);
                     if (can_spec) {
-                        const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                        auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                        const int k_req = std::min(spec.cur_k, spec_room);
+                        auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_token(r.emitted_tokens[j]);
                         pending = r.emitted_tokens[r.num_emitted - 1];
@@ -1452,14 +1462,17 @@ void OpenAiHttpServer::run() {
                     int64_t pending = first_id;
 
                     AdaptiveSpecController spec;
-                    spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(pids.size()));
+                    spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(pids.size()));
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                        const int spec_room = engine_.has_dfly2()
+                            ? (max_ctx - engine_.seq_len() - 1)
+                            : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
+                        const bool can_spec = spec.use_spec && (spec_room >= 1);
                         if (can_spec) {
-                            const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                            auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                            const int k_req = std::min(spec.cur_k, spec_room);
+                            auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_sse_tok(r.emitted_tokens[j]);
                             flush_ev();
