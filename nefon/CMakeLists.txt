@@ -66,3 +66,43 @@ target_link_libraries(nefon_core PUBLIC
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
 target_link_libraries(nefon-serve PRIVATE nefon_core)
+
+# ---------------------------------------------------------------------------
+# Tests. `ctest` in the build dir runs every test that needs no model weights.
+#   NEFON_TEST_MODEL_DIR: when set, the model-backed tests are registered as well
+#   (they also need the PHOTON / DFly2 adapters, see the test file headers).
+#   tests/test_photon_prefix_e2e.py is a client for a running nefon-serve and is run
+#   by hand: python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902
+# ---------------------------------------------------------------------------
+include(CTest)
+set(NEFON_TEST_MODEL_DIR "" CACHE PATH
+    "Qwen4-35B-A3B EXL3 model directory; when set, model-backed tests are registered in ctest")
+if(BUILD_TESTING)
+    add_executable(test_prefix_hash_chain tests/test_prefix_hash_chain.cpp)
+    target_link_libraries(test_prefix_hash_chain PRIVATE nefon_core)
+    add_test(NAME prefix_hash_chain COMMAND test_prefix_hash_chain)
+
+    add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
+    target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
+    add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
+    set_tests_properties(prefix_ring_cache PROPERTIES LABELS "gpu")
+
+    # A test may only use API that this checkout has. The flags are detected from the
+    # headers so the same test files build before and after the change that added
+    # the API; checks for a missing feature report SKIP instead of failing.
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/prefix_ring_cache.cuh" _nefon_prefix_ring_cuh)
+    if(_nefon_prefix_ring_cuh MATCHES "capture_kv_only_boundary")
+        target_compile_definitions(test_prefix_ring_cache PRIVATE NEFON_HAS_KV_ONLY_CAPTURE=1)
+    endif()
+
+    add_executable(test_photon_prefix_capture tests/test_photon_prefix_capture.cu)
+    target_link_libraries(test_photon_prefix_capture PRIVATE nefon_core)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/hyperfold_config.hpp" _nefon_hyperfold_config_hpp)
+    if(_nefon_hyperfold_config_hpp MATCHES "prefix_ring_gib")
+        target_compile_definitions(test_photon_prefix_capture PRIVATE NEFON_HAS_PREFIX_RING_GIB=1)
+    endif()
+    if(NEFON_TEST_MODEL_DIR)
+        add_test(NAME photon_prefix_capture COMMAND test_photon_prefix_capture ${NEFON_TEST_MODEL_DIR})
+        set_tests_properties(photon_prefix_capture PROPERTIES LABELS "gpu;model" TIMEOUT 1800)
+    endif()
+endif()
