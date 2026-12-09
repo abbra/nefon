@@ -20,6 +20,10 @@ inline int photon_front_anchor_target(int requested, int total_tokens) {
     const int want = std::max(PHOTON_FRONT_ANCHOR_MIN,
                               (requested / PHOTON_FRONT_ANCHOR_ALIGN) * PHOTON_FRONT_ANCHOR_ALIGN);
     if (total_tokens - want >= PHOTON_FRONT_ANCHOR_MARGIN) return want;
+    // Too short for the requested anchor: keep the minimum sink anchor instead of
+    // dropping it. A prompt routed through PHOTON is always long enough for this, and
+    // without it the BOS + attention-sink tokens are compressed like any other text.
+    if (total_tokens - PHOTON_FRONT_ANCHOR_MIN >= PHOTON_FRONT_ANCHOR_MARGIN) return PHOTON_FRONT_ANCHOR_MIN;
     return 0;
 }
 

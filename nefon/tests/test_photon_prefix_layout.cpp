@@ -120,7 +120,10 @@ int main() {
           "a 9,000-token cold prompt with the default front keeps an exact front for the sinks");
     check(hf::photon_front_anchor_target(8192, 137047) == 8192, "a 137K prompt with the default front gets its 8,192-token anchor");
     check(hf::photon_front_anchor_target(512, 137047) == 512, "--photon-front-exact 512 keeps the pre-PR anchor");
-    check(hf::photon_front_anchor_target(8192, 4096) == 0, "a prompt shorter than anchor + margin gets no anchor (plain prefill)");
+    check(hf::photon_front_anchor_target(16384, 17000) == 512,
+          "a 17,000-token prompt with --photon-front-exact 16384 falls back to the 512-token sink anchor");
+    check(hf::photon_front_anchor_target(8192, 2559) == 0,
+          "a prompt with no room for the 512-token sink anchor plus its 2,048-token margin gets no anchor");
 
     std::printf("== photon prefix layout: %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
