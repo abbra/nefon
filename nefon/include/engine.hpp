@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <algorithm>
 #include <functional>
 #include <stdexcept>
 #include <string>
