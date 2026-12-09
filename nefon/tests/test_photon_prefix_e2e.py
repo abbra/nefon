@@ -587,10 +587,15 @@ def test_t4_paired_recall(url, sizer, expect_capture, samples, target):
             expected = ((r["cold"]["prompt_tokens"] - 256) // 2048) * 2048
             r["expected_cached"] = expected
             got = r["warm"]["cached"]
-            r["route"] = "session-resume" if got > expected else ("ring" if got == expected else "none")
-            if got not in (expected, r["cold"]["prompt_tokens"]):
+            # A restored turn's exact suffix leaves a deeper ring boundary behind (its last
+            # 2,048 mark, which needs no probe margin), so a later turn may restore more.
+            deeper = expected < got < r["cold"]["prompt_tokens"] and got % 2048 == 0
+            r["route"] = ("session-resume" if got == r["cold"]["prompt_tokens"] else
+                          "ring" if got == expected else "ring, deeper leaf" if deeper else "none")
+            if got != expected and got != r["cold"]["prompt_tokens"] and not deeper:
                 failures.append(f"sample {r['sample']}: warm turn restored {got} tokens, expected {expected} "
-                                f"(the last 2,048 boundary of turn 1) or {r['cold']['prompt_tokens']} (a session resume)")
+                                f"(the last 2,048 boundary of turn 1), a deeper 2,048 mark, or "
+                                f"{r['cold']['prompt_tokens']} (a session resume)")
     for r in rows:
         for which in ("cold", "warm"):
             if r[f"{which}_tool_call"]:
