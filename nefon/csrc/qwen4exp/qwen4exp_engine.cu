@@ -1253,7 +1253,7 @@ void Qwen4ExpEngine::forward_chunk(
 
     // 2. 48 Transformer Layers (36 GDN + 12 QSA, each followed by 512-expert MoE + Shared Expert)
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        if (M > 1 && (l & 3) == 0) check_cancelled();
+        if (M > 1 && !save_spec_hist && (l & 3) == 0) check_cancelled();
         const auto& lw = layers_[l];
 
         // PLE runs right before layer ple_layer_idx (after layer 0's FFN apply into streams!)

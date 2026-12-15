@@ -693,14 +693,6 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     (void)cudaSetDevice(cfg_.device_id);
     if (engine_.max_batch_slots() > 1) engine_.set_active_slot(0);
 
-    struct CancelGuard {
-        Qwen4ExpEngine& e;
-        CancelGuard(Qwen4ExpEngine& eng, std::function<bool()> fn) : e(eng) { e.set_cancel_check(std::move(fn)); }
-        ~CancelGuard() { e.set_cancel_check(nullptr); }
-    } cancel_guard(engine_, [this, &cancel_check]() -> bool {
-        return stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check());
-    });
-
     struct VisualGuard {
         Qwen4ExpEngine& e;
         bool active = false;
@@ -743,6 +735,13 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const auto tp0 = std::chrono::steady_clock::now();
     int32_t first_argmax = 0;
     try {
+        struct CancelGuard {
+            Qwen4ExpEngine& e;
+            CancelGuard(Qwen4ExpEngine& eng, std::function<bool()> fn) : e(eng) { e.set_cancel_check(std::move(fn)); }
+            ~CancelGuard() { e.set_cancel_check(nullptr); }
+        } cancel_guard(engine_, [this, &cancel_check]() -> bool {
+            return stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check());
+        });
         size_t prefill_start = prefix_hit;
         if (!has_visual && engine_.prefix_cache_stats().enabled && prompt_ids.size() >= 192) {
             size_t split_pos = 0;
@@ -797,7 +796,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const auto td0 = std::chrono::steady_clock::now();
     int emitted = 0;
     auto emit_one = [&](int64_t tok_id) -> bool {
-        if (stop_requested_.load(std::memory_order_relaxed)) {
+        if (stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check())) {
             res.aborted = true;
             res.finish_reason = "stop";
             return false;
@@ -842,6 +841,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     uint64_t req_spec_steps = 0;
     uint64_t req_spec_accepted = 0;
     uint64_t req_m1_steps = 0;
+    try {
     while (emitted < max_new) {
         if (!emit_one(next_tok)) break;
 
@@ -941,6 +941,10 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         ++req_m1_steps;
         next_tok = greedy ? int64_t(am)
                           : int64_t(sample_logits(h_logits.data(), V, params, res.gen_ids, rng_state));
+    }
+    } catch (const Qwen4ExpCancelled&) {
+        res.aborted = true;
+        res.finish_reason = "stop";
     }
     const auto td1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
