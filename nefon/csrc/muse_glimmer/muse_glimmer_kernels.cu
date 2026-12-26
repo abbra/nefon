@@ -3250,10 +3250,12 @@ void mg_gqa_attention_d128_batched_gqa16_f16_kernel(
     const int32_t* __restrict__ d_batch_pos,
     const int32_t* __restrict__ d_batch_slots,
     size_t slot_kv_stride,
-    const int32_t* __restrict__ d_page_table, int page_table_stride)
+    const int32_t* __restrict__ d_page_table, int page_table_stride,
+    const float* __restrict__ d_kv_logit_bias = nullptr)
 {
     __shared__ __half s_K[16][128];
     __shared__ __half s_V[16][128];
+    __shared__ float  s_B[16];
 
     const int m       = int(blockIdx.x);
     const int kvh     = int(blockIdx.y);
@@ -3304,6 +3306,9 @@ void mg_gqa_attention_d128_batched_gqa16_f16_kernel(
             const size_t kv_off = (size_t(slot) * size_t(n_kv_heads) + size_t(kvh)) * 128;
             *reinterpret_cast<uint4*>(&s_K[tk][tc]) = *reinterpret_cast<const uint4*>(k_cache + kv_off + tc);
             *reinterpret_cast<uint4*>(&s_V[tk][tc]) = *reinterpret_cast<const uint4*>(v_cache + kv_off + tc);
+            if (tc == 0) {
+                s_B[tk] = (d_kv_logit_bias != nullptr) ? d_kv_logit_bias[slot] : 0.0f;
+            }
         }
         __syncthreads();
 
@@ -3315,8 +3320,9 @@ void mg_gqa_attention_d128_batched_gqa16_f16_kernel(
 
             float dot0 = warp_reduce_sum32(q4_0.x * kf0.x + q4_0.y * kf0.y + q4_0.z * kf1.x + q4_0.w * kf1.y);
             float dot1 = warp_reduce_sum32(q4_1.x * kf0.x + q4_1.y * kf0.y + q4_1.z * kf1.x + q4_1.w * kf1.y);
-            const float sc0 = __shfl_sync(0xFFFFFFFFu, dot0, 0);
-            const float sc1 = __shfl_sync(0xFFFFFFFFu, dot1, 0);
+            const float kb  = (d_kv_logit_bias != nullptr) ? s_B[t] : 0.0f;
+            const float sc0 = __shfl_sync(0xFFFFFFFFu, dot0, 0) + kb;
+            const float sc1 = __shfl_sync(0xFFFFFFFFu, dot1, 0) + kb;
 
             const uint2 v2 = reinterpret_cast<const uint2*>(s_V[t])[lane];
             const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&v2.x));
@@ -3368,7 +3374,8 @@ void launch_mg_gqa_attention_batched(
     cudaStream_t stream,
     const int32_t* d_page_table, int page_table_stride,
     float* d_partial,
-    int8_t* out_i8, float* out_scale, float* out_sum)
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    const float* d_kv_logit_bias)
 {
     if (M <= 0) return;
     if (d_partial != nullptr && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
@@ -3379,7 +3386,7 @@ void launch_mg_gqa_attention_batched(
             q, k_cache, v_cache, d_partial,
             n_q_heads, n_kv_heads, sliding_window, cache_capacity,
             d_batch_pos, d_batch_slots, slot_kv_stride,
-            d_page_table, page_table_stride);
+            d_page_table, page_table_stride, d_kv_logit_bias);
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum);
         return;
@@ -3388,7 +3395,8 @@ void launch_mg_gqa_attention_batched(
     mg_gqa_attention_d128_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
         q, k_cache, v_cache, gate, out, 0, nullptr,
         M, n_q_heads, n_kv_heads, sliding_window, cache_capacity,
-        d_batch_pos, d_batch_slots, slot_kv_stride, d_page_table, page_table_stride);
+        d_batch_pos, d_batch_slots, slot_kv_stride, d_page_table, page_table_stride,
+        d_kv_logit_bias);
     if (out_i8 != nullptr && out_scale != nullptr && out != nullptr) {
         launch_mg_f32_to_i8(out, out_i8, out_scale, out_sum, M, n_q_heads * 128, stream);
     }

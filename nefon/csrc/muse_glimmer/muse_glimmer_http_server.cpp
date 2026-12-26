@@ -53,9 +53,26 @@ int find_muse_system_eot_pos(const TokT& tok, const std::vector<int64_t>& prompt
     return 0;
 }
 
-// Pin a compact, system-framed tool declaration block into Sub-band 1 `[0, tool_len)` of the
-// Fixed-Frame `[recalled]` band so declared tool names, parameter signatures, `<atem:function_calls>`
-// syntax, and `# Valid recipients` stay verbatim across arbitrarily long multi-turn sessions.
+// Locate the token index right after the first user turn `<|eot|>` following `sys_end`.
+template <typename TokT>
+int find_muse_first_user_eot_pos(const TokT& tok, const std::vector<int64_t>& prompt_ids, int sys_end) {
+    if (sys_end <= 0 || sys_end >= static_cast<int>(prompt_ids.size())) return 0;
+    const int lim = std::min(static_cast<int>(prompt_ids.size()), sys_end + 4096);
+    const int64_t eot_id = tok.eot_token_id();
+    if (eot_id >= 0) {
+        for (int i = sys_end; i < lim; ++i) {
+            if (prompt_ids[static_cast<size_t>(i)] == eot_id) {
+                return i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Pin Sub-band 1 `[0, pinned_len)` of the Fixed-Frame `[recalled]` band with:
+//  (1) Native system-framed Muse-Glimmer tool schemas + `<atem:function_calls>` protocol, AND
+//  (2) The initial user request for this session (capped at ~160 tokens)
+// so neither declared tools nor the session's original goal are ever lost in `[gist]` compaction.
 template <typename TokT>
 int pin_fixed_frame_tool_schemas(
     MuseGlimmerEngine& engine,
@@ -77,19 +94,55 @@ int pin_fixed_frame_tool_schemas(
         sys_text += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
     }
     const auto schemas = hf::extract_tool_schemas_from_text(sys_text, sys_text.size());
-    if (schemas.empty()) return 0;
 
-    const int max_tool_toks = std::min(std::max(128, (cfg.recalled_cap * 3) / 5), 640);
-    const std::string block = hf::format_muse_glimmer_tool_recall_block(
-        schemas, sys_text, static_cast<size_t>(max_tool_toks) * 4);
-    if (block.empty()) return 0;
+    // Extract initial user request right after `sys_end` (up to ~640 chars) so the model always
+    // retains the session's primary task even at 100K-2M tokens.
+    std::string goal_block;
+    if (sys_end > 0 && sys_end < static_cast<int>(prompt_ids.size())) {
+        const int u_end = find_muse_first_user_eot_pos(tok, prompt_ids, sys_end);
+        const int u_lim = (u_end > sys_end) ? std::min(u_end, sys_end + 256)
+                                            : std::min(static_cast<int>(prompt_ids.size()), sys_end + 256);
+        std::string utext;
+        utext.reserve(static_cast<size_t>(std::max(0, u_lim - sys_end)) * 4);
+        for (int i = sys_end; i < u_lim; ++i) {
+            utext += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+        }
+        const size_t mp = utext.find("<|message|>");
+        if (mp != std::string::npos) {
+            utext.erase(0, mp + 11);
+        }
+        const size_t ep = utext.find("<|eot|>");
+        if (ep != std::string::npos) {
+            utext.erase(ep);
+        }
+        // Skip visual placeholders if Turn 1 started with raw image patches.
+        if (utext.size() > 640) utext.resize(640);
+        if (!utext.empty()) {
+            goal_block = "<|start|>system<|message|>[Initial user request for this session]\n" + utext + "\n<|eot|>";
+        }
+    }
 
-    std::vector<int64_t> tool_toks = tok.encode(block, true);
-    if (tool_toks.empty()) return 0;
-    const int tool_len = std::min(static_cast<int>(tool_toks.size()), max_tool_toks);
+    const int max_pin_toks = std::min(std::max(160, (cfg.recalled_cap * 3) / 5), 832);
+    const int tool_budget_toks = goal_block.empty()
+        ? max_pin_toks
+        : std::max(128, max_pin_toks - 192);
+    std::string combined;
+    if (!schemas.empty()) {
+        combined = hf::format_muse_glimmer_tool_recall_block(
+            schemas, sys_text, static_cast<size_t>(tool_budget_toks) * 4);
+    }
+    if (!goal_block.empty()) {
+        if (!combined.empty()) combined += '\n';
+        combined += goal_block;
+    }
+    if (combined.empty()) return 0;
+
+    std::vector<int64_t> pin_toks = tok.encode(combined, true);
+    if (pin_toks.empty()) return 0;
+    const int pin_len = std::min(static_cast<int>(pin_toks.size()), max_pin_toks);
     engine.rehydrate_fixed_frame_recalled(
-        slot, tool_toks.data(), tool_len, /*recalled_offset=*/0, /*mask_unused_tail=*/true);
-    return tool_len;
+        slot, pin_toks.data(), pin_len, /*recalled_offset=*/0, /*mask_unused_tail=*/true);
+    return pin_len;
 }
 
 // Per-turn orbital span rehydration for opt-in Fixed-Frame Global KV mode.
@@ -775,6 +828,7 @@ void MuseGlimmerHttpServer::batch_loop() {
     std::vector<bool> slot_df2_synced(static_cast<size_t>(max_slots), false);
     std::vector<std::unordered_set<std::string>> slot_rehydrated_syms(static_cast<size_t>(max_slots));
     std::vector<int> slot_pinned_tool_len(static_cast<size_t>(max_slots), 0);
+    std::vector<uint64_t> slot_last_files_hash(static_cast<size_t>(max_slots), 0);
     auto can_df2_slot = [&](int s) -> bool {
         return has_df2_global && allow_elastic && s >= 0 && s < df2_max_slots;
     };
@@ -1169,6 +1223,7 @@ void MuseGlimmerHttpServer::batch_loop() {
         engine_.reset_slot(victim);
         slot_rehydrated_syms[static_cast<size_t>(victim)].clear();
         slot_pinned_tool_len[static_cast<size_t>(victim)] = 0;
+        slot_last_files_hash[static_cast<size_t>(victim)] = 0;
         if (can_df2_slot(victim)) {
             dflash_->reset_slot(victim);
             slot_df2_synced[static_cast<size_t>(victim)] = false;
@@ -1279,6 +1334,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                     engine_.reset_slot(best_other_s);
                     slot_rehydrated_syms[static_cast<size_t>(best_other_s)].clear();
                     slot_pinned_tool_len[static_cast<size_t>(best_other_s)] = 0;
+                    slot_last_files_hash[static_cast<size_t>(best_other_s)] = 0;
                 }
                 const int solo_need_toks = (best_other_s > 0)
                     ? (static_cast<int>(r->prompt_ids->size()) + 64)
@@ -1590,12 +1646,22 @@ void MuseGlimmerHttpServer::batch_loop() {
                             }
                         }
                     }
-                    if (hit_lcp > 0 && engine_.fixed_frame_enabled() &&
-                        slot_pinned_tool_len[static_cast<size_t>(chosen_s)] == 0 &&
-                        engine_.slot_pos(chosen_s) >= engine_.fixed_frame_config().recalled_start()) {
-                        slot_pinned_tool_len[static_cast<size_t>(chosen_s)] =
-                            pin_fixed_frame_tool_schemas(engine_, tok_, chosen_s, pids);
+                    if (hit_lcp > 0 && engine_.fixed_frame_enabled()) {
+                        const int sys_end = find_muse_system_eot_pos(tok_, pids);
+                        const int u1_end = find_muse_first_user_eot_pos(tok_, pids, sys_end);
+                        if (u1_end > 0 && static_cast<int>(hit_lcp) < u1_end) {
+                            // Prefix rewound before the first user turn closed (e.g. new session sharing
+                            // only the system prompt): re-pin Sub-band 1 for this session's own task.
+                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
+                            slot_last_files_hash[static_cast<size_t>(chosen_s)] = 0;
+                        }
+                        if (slot_pinned_tool_len[static_cast<size_t>(chosen_s)] == 0 &&
+                            engine_.slot_pos(chosen_s) >= engine_.fixed_frame_config().recalled_start()) {
+                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] =
+                                pin_fixed_frame_tool_schemas(engine_, tok_, chosen_s, pids);
+                        }
                     }
+                    bool did_bloom_rehydrate = false;
                     if (hit_lcp > 0 && engine_.slot_has_compressed_spans(chosen_s)) {
                         std::vector<std::pair<int, int>> esc_spans;
                         std::vector<std::string> esc_syms;
@@ -1606,7 +1672,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 esc_spans, esc_syms)) {
                             r->res.spill_status = "escalated";
                             if (engine_.fixed_frame_enabled()) {
-                                maybe_rehydrate_fixed_frame_bloom_spans(
+                                did_bloom_rehydrate = maybe_rehydrate_fixed_frame_bloom_spans(
                                     engine_, tok_, chosen_s, pids, hit_lcp, esc_syms,
                                     slot_rehydrated_syms[static_cast<size_t>(chosen_s)],
                                     total_bloom_fp_filtered_,
@@ -1615,12 +1681,51 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 engine_.reset_slot(chosen_s);
                                 slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
                                 slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
+                                slot_last_files_hash[static_cast<size_t>(chosen_s)] = 0;
                                 if (df2_ok) {
                                     dflash_->reset_slot(chosen_s);
                                     slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
                                 }
                                 engine_.add_slot_pinned_exact_ranges(chosen_s, esc_spans);
                                 hit_lcp = 0;
+                            }
+                        }
+                    }
+                    if (!did_bloom_rehydrate && hit_lcp > 0 && engine_.fixed_frame_enabled()) {
+                        const auto& ff_cfg = engine_.fixed_frame_config();
+                        const int sys_end = find_muse_system_eot_pos(tok_, pids);
+                        const int evict_end = static_cast<int>(hit_lcp) - ff_cfg.window_cap;
+                        const int pin_len = slot_pinned_tool_len[static_cast<size_t>(chosen_s)];
+                        if (sys_end > 0 && evict_end > sys_end &&
+                            engine_.slot_pos(chosen_s) >= ff_cfg.recalled_start() + pin_len &&
+                            ff_cfg.recalled_cap - pin_len >= 64) {
+                            const int scan_from = std::max(sys_end, evict_end - 8192);
+                            std::string conv_tail;
+                            conv_tail.reserve(static_cast<size_t>(evict_end - scan_from) * 4);
+                            for (int i = scan_from; i < evict_end; ++i) {
+                                conv_tail += tok_.decode_one(pids[static_cast<size_t>(i)], false);
+                            }
+                            const auto paths = hf::extract_recent_file_paths(conv_tail, 14);
+                            if (!paths.empty()) {
+                                std::string fline = "<|start|>system<|message|>[Recent workspace files: ";
+                                uint64_t fh = 14695981039346656037ULL;
+                                for (size_t pi = 0; pi < paths.size(); ++pi) {
+                                    if (pi > 0) fline += ", ";
+                                    fline += paths[pi];
+                                    for (unsigned char ch : paths[pi]) { fh ^= ch; fh *= 1099511628211ULL; }
+                                    fh ^= 0xffULL; fh *= 1099511628211ULL;
+                                }
+                                fline += "]<|eot|>";
+                                if (fh != slot_last_files_hash[static_cast<size_t>(chosen_s)]) {
+                                    slot_last_files_hash[static_cast<size_t>(chosen_s)] = fh;
+                                    auto ftoks = tok_.encode(fline, true);
+                                    const int flen = std::min(static_cast<int>(ftoks.size()), ff_cfg.recalled_cap - pin_len);
+                                    if (flen > 0) {
+                                        engine_.rehydrate_fixed_frame_recalled(
+                                            chosen_s, ftoks.data(), flen,
+                                            /*recalled_offset=*/pin_len, /*mask_unused_tail=*/true);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1881,6 +1986,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                     engine_.reset_slot(prefill_slot_idx);
                     slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)].clear();
                     slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] = 0;
+                    slot_last_files_hash[static_cast<size_t>(prefill_slot_idx)] = 0;
                     if (can_df2_slot(prefill_slot_idx)) {
                         dflash_->reset_slot(prefill_slot_idx);
                         slot_df2_synced[static_cast<size_t>(prefill_slot_idx)] = false;

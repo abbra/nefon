@@ -533,9 +533,37 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         lora_bytes += size_t(max_chunk_) * size_t(lora_r) * sizeof(float) + 4096;
     }
 
-    const size_t fixed_bytes = weight_bytes + swa_kv_bytes + scratch_bytes + page_table_bytes + lora_bytes;
+    size_t fixed_bytes = weight_bytes + swa_kv_bytes + scratch_bytes + page_table_bytes + lora_bytes;
     const size_t reserve_bytes = std::max<size_t>(opt.reserve_vram_mib, 256) << 20;
-    const size_t avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
+    size_t avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
+
+    // Auto-upgrade Fixed-Frame KV from 4096 -> 8192 tokens/slot on GPUs with >= 1 GiB spare VRAM
+    // (unless the user explicitly configured NEFON_FIXED_FRAME_* caps), giving 3,328 verbatim recent
+    // tokens + 1,536 recalled tokens + 3,200 gist wells while remaining strictly O(1) (~104 MiB/slot).
+    if (fixed_frame_global_ && fixed_frame_cfg_.frame_cap() == 4096 &&
+        std::getenv("NEFON_FIXED_FRAME_CAP") == nullptr &&
+        std::getenv("NEFON_FIXED_FRAME_WINDOW") == nullptr &&
+        std::getenv("NEFON_FIXED_FRAME_GIST") == nullptr &&
+        std::getenv("NEFON_FIXED_FRAME_RECALLED") == nullptr) {
+        const size_t pages_8k = 64ULL;
+        const size_t need_8k_bytes = size_t(max_batch_slots_) * pages_8k * kv_page_bytes + (1024ULL << 20);
+        if (avail_for_kv >= need_8k_bytes) {
+            fixed_frame_cfg_.anchor_cap   = 128;
+            fixed_frame_cfg_.gist_cap     = 3200;
+            fixed_frame_cfg_.recalled_cap = 1536;
+            fixed_frame_cfg_.bridge_cap   = 256;
+            fixed_frame_cfg_.window_cap   = 3072; // total = 8192 (exact 64 pages/slot)
+            const size_t old_ff_mass = ff_mass_bytes;
+            const size_t old_pt_bytes = page_table_bytes;
+            max_pages_per_slot_ = (fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
+            const size_t new_ff_mass = size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_global_layers)) *
+                                       size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) + 4096ULL;
+            const size_t new_pt_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
+            fixed_bytes = fixed_bytes - old_ff_mass - old_pt_bytes + new_ff_mass + new_pt_bytes;
+            avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
+        }
+    }
+
     const size_t max_needed_pages = size_t(max_batch_slots_) * size_t(max_pages_per_slot_);
     size_t pool_pages = std::min(max_needed_pages, avail_for_kv / kv_page_bytes);
     if (const char* env_pages = std::getenv("NEFON_MUSE_KV_PAGES")) {
@@ -549,6 +577,27 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     if (num_global_pages_ < max_pages_per_slot_) {
         max_seq_len_ = num_global_pages_ * MG_KV_PAGE_SIZE;
         max_pages_per_slot_ = num_global_pages_;
+    }
+    // Ironclad safety invariant for Fixed-Frame KV: each slot owns a dedicated contiguous slice
+    // `[slot * max_pages_per_slot_, (slot + 1) * max_pages_per_slot_)`, so never expose more
+    // batch slots than fit inside `num_global_pages_`.
+    if (fixed_frame_global_ && max_pages_per_slot_ > 0 &&
+        num_global_pages_ < max_batch_slots_ * max_pages_per_slot_) {
+        const int fit_slots = std::max(1, num_global_pages_ / max_pages_per_slot_);
+        if (fit_slots < max_batch_slots_) {
+            max_batch_slots_ = fit_slots;
+            slot_pos_.resize(size_t(max_batch_slots_), 0);
+            slot_logical_pos_.resize(size_t(max_batch_slots_), 0);
+            slot_swa_pos_.resize(size_t(max_batch_slots_), 0);
+            slot_history_.resize(size_t(max_batch_slots_));
+            slot_photon_l02_pos_.resize(size_t(max_batch_slots_), 0);
+            slot_photon_compressed_end_.resize(size_t(max_batch_slots_), 0);
+            slot_pinned_exact_ranges_.resize(size_t(max_batch_slots_));
+            slot_visual_spans_.resize(size_t(max_batch_slots_));
+            slot_bloom_spill_.resize(size_t(max_batch_slots_));
+            slot_swa_ckpt_.resize(size_t(max_batch_slots_));
+            num_global_pages_ = max_batch_slots_ * max_pages_per_slot_;
+        }
     }
     const size_t global_kv_bytes = size_t(num_global_pages_) * kv_page_bytes;
 
@@ -3564,6 +3613,9 @@ void MuseGlimmerEngine::forward_layer_impl(
                                     ggml_q::supports_iq_linear_q8_in(lw.wo.type));
                 const bool want_wo_i8 = ((use_q8in && lw.wo.type == uint32_t(GgmlType::Q4_K) && (QD & 255) == 0) || wo_iq);
                 const bool fused_i8 = (want_wo_i8 && std::getenv("NEFON_NO_FUSED_ATTN_I8") == nullptr);
+                const float* batch_bias = (!lw.is_swa && d_global_kv_logit_bias_ && fixed_frame_global_)
+                    ? d_global_kv_logit_bias_
+                    : nullptr;
                 launch_mg_gqa_attention_batched(d_q_, k_cache, v_cache, d_gate_, d_attn_out_,
                                                 layer_d_batch_pos, d_batch_slots_, slot_kv_stride,
                                                 M, HQ, HKV, lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
@@ -3571,7 +3623,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                 (M <= 16) ? d_attn_partial_ : nullptr,
                                                 fused_i8 ? d_x_i8_ : nullptr,
                                                 fused_i8 ? d_x_scale_ : nullptr,
-                                                fused_i8 ? d_x_sum_ : nullptr);
+                                                fused_i8 ? d_x_sum_ : nullptr,
+                                                batch_bias);
                 if (want_wo_i8) {
                     if (!fused_i8) {
                         launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, M, QD, stream_);

@@ -328,7 +328,8 @@ void launch_mg_gqa_attention_batched(
     cudaStream_t stream,
     const int32_t* d_page_table = nullptr, int page_table_stride = 0,
     float* d_partial = nullptr,
-    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr,
+    const float* d_kv_logit_bias = nullptr);
 
 void launch_mg_gqa_attention_batched_i8(
     const float* q, const int8_t* k_cache, const int8_t* v_cache,
