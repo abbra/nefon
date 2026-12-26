@@ -347,7 +347,8 @@ private:
                             double* prof_qkv = nullptr, double* prof_attn = nullptr,
                             double* prof_wo = nullptr, double* prof_ffn_gu = nullptr,
                             double* prof_ffn_dn = nullptr,
-                            bool* pre_i8_ready = nullptr, bool* pre_bf16_ready = nullptr);
+                            bool* pre_i8_ready = nullptr, bool* pre_bf16_ready = nullptr,
+                            int swa_past_len = -1, const int32_t* d_swa_past_len = nullptr);
     int32_t forward_chunk(const int64_t* h_tokens, int M, bool compute_logits, float* h_logits_out,
                           float* d_taps_out = nullptr, const int* tap_layers = nullptr, int num_taps = 0,
                           int slot_id = 0, const int* batch_slots = nullptr,
@@ -396,6 +397,7 @@ private:
     int32_t* d_global_page_table_ = nullptr;
     int32_t* d_batch_slots_ = nullptr;
     int32_t* d_batch_pos_   = nullptr;
+    int32_t* d_swa_batch_pos_ = nullptr;
 
     // KV caches: SWA layers use a ring of `swa_cap_`, global layers use `max_seq_len_`.
     __half* d_swa_k_cache_       = nullptr;
@@ -439,6 +441,7 @@ private:
     int32_t* d_topk_ids_    = nullptr;
     float* d_topk_vals_     = nullptr;
     int32_t* d_cur_pos_     = nullptr;
+    int32_t* d_swa_cur_pos_ = nullptr;
     uint32_t* d_tree_mask_  = nullptr;
     int32_t* d_tree_depth_  = nullptr;
     int32_t* d_tree_slots_  = nullptr;
