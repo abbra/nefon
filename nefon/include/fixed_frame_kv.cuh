@@ -88,8 +88,8 @@ struct FixedFrameConfig {
         c.anchor_cap   = env_i("NEFON_FIXED_FRAME_ANCHOR",   c.anchor_cap,   16, 2048);
         c.gist_cap     = env_i("NEFON_FIXED_FRAME_GIST",     c.gist_cap,     64, 16384);
         c.recalled_cap = env_i("NEFON_FIXED_FRAME_RECALLED", c.recalled_cap, 0,  8192);
-        c.bridge_cap   = env_i("NEFON_FIXED_FRAME_BRIDGE",   c.bridge_cap,   16, 2048);
-        c.window_cap   = env_i("NEFON_FIXED_FRAME_WINDOW",   c.window_cap,   64, 16384);
+        c.bridge_cap   = env_i("NEFON_FIXED_FRAME_BRIDGE",   c.bridge_cap,   16, 4096);
+        c.window_cap   = env_i("NEFON_FIXED_FRAME_WINDOW",   c.window_cap,   64, 32768);
         c.lambda_mass        = env_f("NEFON_FIXED_FRAME_LAMBDA",     c.lambda_mass,        0.0f, 2.0f);
         c.sharpness_mass_cap = env_f("NEFON_FIXED_FRAME_MASS_CAP",   c.sharpness_mass_cap, 2.0f, 1e6f);
         c.mass_bias_alpha    = env_f("NEFON_FIXED_FRAME_BIAS_ALPHA", c.mass_bias_alpha,    0.0f, 2.0f);
@@ -97,7 +97,7 @@ struct FixedFrameConfig {
 
         // Optional total-cap override scales gist+window cleanly while staying 128-aligned.
         if (const char* cap_s = std::getenv("NEFON_FIXED_FRAME_CAP"); cap_s && cap_s[0]) {
-            int target = std::clamp(std::atoi(cap_s), 512, 32768);
+            int target = std::clamp(std::atoi(cap_s), 512, 65536);
             target = ((target + 127) / 128) * 128;
             int fixed = c.anchor_cap + c.recalled_cap + c.bridge_cap;
             if (target > fixed + 128) {

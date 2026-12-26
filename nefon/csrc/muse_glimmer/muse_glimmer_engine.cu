@@ -538,22 +538,33 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     size_t avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
 
     // Auto-tier Fixed-Frame KV on GPUs with spare VRAM (unless NEFON_FIXED_FRAME_* is explicitly set):
+    //  - Tier 0 (32K frame, ~320 MiB/slot): 23,424 window + 1,024 bridge (=24,448 verbatim recent tokens)
+    //    + 2,048 recalled + 6,144 gist wells + 128 anchor — holds a full 18K-20K file read + tool call verbatim!
     //  - Tier 1 (16K frame, ~160 MiB/slot): 9,600 exact window + 512 bridge (=10,112 verbatim recent tokens)
-    //    + 2,048 recalled + 4,096 gist wells + 128 anchor — keeps full `ls -R` + multiple file reads verbatim!
+    //    + 2,048 recalled + 4,096 gist wells + 128 anchor.
     //  - Tier 2 (8K frame, ~80 MiB/slot): 3,072 window + 256 bridge + 1,536 recalled + 3,200 gist + 128 anchor.
     //  - Tier 3 (4K default, ~40 MiB/slot): low-VRAM GPUs.
-    // All tiers remain strictly O(1) VRAM from 16K to 2M+ tokens.
+    // All tiers remain strictly O(1) VRAM from 32K to 2M+ tokens.
     if (fixed_frame_global_ && fixed_frame_cfg_.frame_cap() == 4096 &&
         std::getenv("NEFON_FIXED_FRAME_CAP") == nullptr &&
         std::getenv("NEFON_FIXED_FRAME_WINDOW") == nullptr &&
         std::getenv("NEFON_FIXED_FRAME_GIST") == nullptr &&
         std::getenv("NEFON_FIXED_FRAME_RECALLED") == nullptr) {
+        const size_t pages_32k = 256ULL;
         const size_t pages_16k = 128ULL;
         const size_t pages_8k  = 64ULL;
+        const size_t need_32k_bytes = size_t(max_batch_slots_) * pages_32k * kv_page_bytes + (2048ULL << 20);
         const size_t need_16k_bytes = size_t(max_batch_slots_) * pages_16k * kv_page_bytes + (1536ULL << 20);
         const size_t need_8k_bytes  = size_t(max_batch_slots_) * pages_8k * kv_page_bytes + (1024ULL << 20);
         bool upgraded = false;
-        if (avail_for_kv >= need_16k_bytes) {
+        if (avail_for_kv >= need_32k_bytes) {
+            fixed_frame_cfg_.anchor_cap   = 128;
+            fixed_frame_cfg_.gist_cap     = 6144;
+            fixed_frame_cfg_.recalled_cap = 2048;
+            fixed_frame_cfg_.bridge_cap   = 1024;
+            fixed_frame_cfg_.window_cap   = 23424; // total = 32768 (exact 256 pages/slot)
+            upgraded = true;
+        } else if (avail_for_kv >= need_16k_bytes) {
             fixed_frame_cfg_.anchor_cap   = 128;
             fixed_frame_cfg_.gist_cap     = 4096;
             fixed_frame_cfg_.recalled_cap = 2048;
