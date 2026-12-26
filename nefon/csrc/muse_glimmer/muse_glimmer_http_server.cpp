@@ -487,6 +487,7 @@ void MuseGlimmerHttpServer::batch_loop() {
         size_t prefill_aligned_ckpt = 0;
         size_t prefill_shared_ckpt = 0;
         size_t prefill_tap_start = 0;
+        size_t prefill_rehydrate_at = 0;
         double prefill_ms_acc = 0.0;
         int64_t next_tok = 0;
         int limit = 0;
@@ -532,6 +533,11 @@ void MuseGlimmerHttpServer::batch_loop() {
     std::vector<bool> slot_df2_synced(static_cast<size_t>(max_slots), false);
     auto can_df2_slot = [&](int s) -> bool {
         return has_df2_global && allow_elastic && s >= 0 && s < df2_max_slots;
+    };
+    auto df2_pos_of = [&](int s) -> int {
+        return engine_.fixed_frame_enabled()
+            ? static_cast<int>(engine_.slot_logical_pos(s))
+            : engine_.slot_pos(s);
     };
     uint64_t idle_seq = 0;
     std::string last_published_sid;
@@ -729,7 +735,7 @@ void MuseGlimmerHttpServer::batch_loop() {
             ss.last_uptime_s = up_s;
         }
         if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)] && !as.prefilling && engine_.slot_pos(s) > 0) {
-            dflash_->save_checkpoint_slot(s, engine_.slot_pos(s));
+            dflash_->save_checkpoint_slot(s, df2_pos_of(s));
         } else if (can_df2_slot(s) && as.prefilling) {
             slot_df2_synced[static_cast<size_t>(s)] = false;
         }
@@ -745,6 +751,7 @@ void MuseGlimmerHttpServer::batch_loop() {
         as.prefill_aligned_ckpt = 0;
         as.prefill_shared_ckpt = 0;
         as.prefill_tap_start = 0;
+        as.prefill_rehydrate_at = 0;
         as.prefill_ms_acc = 0.0;
         as.think_budget_hit = false;
         as.generated_text.clear();
@@ -752,7 +759,7 @@ void MuseGlimmerHttpServer::batch_loop() {
         as.mtp_hidden_row = -1;
         as.last_used_seq = ++idle_seq;
         as.last_used_tp = t_end;
-        active_seq_len_.store(engine_.slot_pos(s), std::memory_order_relaxed);
+        active_seq_len_.store(df2_pos_of(s), std::memory_order_relaxed);
         // Elastic KV page reclamation: transient small slots (s > 0) return their KV pages
         // immediately on finish when small (< 4K tok) or when free global pages dip below 20%.
         if (allow_elastic && s > 0) {
@@ -1269,7 +1276,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                         hit_lcp = best_gpu_lcp;
                         if (df2_ok) {
                             if (!slot_df2_synced[static_cast<size_t>(chosen_s)] ||
-                                !dflash_->restore_checkpoint_slot(chosen_s, engine_.slot_pos(chosen_s))) {
+                                !dflash_->restore_checkpoint_slot(chosen_s, df2_pos_of(chosen_s))) {
                                 dflash_->reset_slot(chosen_s);
                                 slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
                             }
@@ -1305,7 +1312,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 swa_clamped = h_clamped;
                                 host_restored = true;
                                 if (want_df2_restore && (!slot_df2_synced[static_cast<size_t>(chosen_s)] ||
-                                                         !dflash_->restore_checkpoint_slot(chosen_s, engine_.slot_pos(chosen_s)))) {
+                                                         !dflash_->restore_checkpoint_slot(chosen_s, df2_pos_of(chosen_s)))) {
                                     dflash_->reset_slot(chosen_s);
                                     slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
                                 }
@@ -1354,6 +1361,13 @@ void MuseGlimmerHttpServer::batch_loop() {
                     as.prefill_offset = hit_lcp;
                     as.prefilling = true;
                     as.prefill_tap_start = pids.size();
+                    as.prefill_rehydrate_at = 0;
+                    if (engine_.fixed_frame_enabled() &&
+                        pids.size() > static_cast<size_t>(engine_.fixed_frame_config().frame_cap()) &&
+                        (pids.size() - hit_lcp) > 256) {
+                        const size_t tail_q = std::min<size_t>(256, (pids.size() - hit_lcp) / 4);
+                        as.prefill_rehydrate_at = pids.size() - tail_q;
+                    }
                     if (df2_ok) {
                         const size_t rem = pids.size() - hit_lcp;
                         const size_t df2_win = static_cast<size_t>(std::max(512, dflash_->swa_window()));
@@ -1396,10 +1410,12 @@ void MuseGlimmerHttpServer::batch_loop() {
                     prefill_slot_idx = s;
                     prefill_slot_rem = s_rem;
                 }
-                if (allow_prefill_pack && as.prefill_shared_ckpt == 0 && as.prefill_aligned_ckpt == 0) {
+                if (allow_prefill_pack && as.prefill_shared_ckpt == 0 && as.prefill_aligned_ckpt == 0 &&
+                    as.prefill_rehydrate_at == 0) {
                     const int rem = static_cast<int>(as.req->prompt_ids->size() - as.prefill_offset);
                     const int sp = engine_.slot_pos(s);
-                    const bool bdy_ok = !engine_.use_kvarn_global() || (((sp & 127) + rem) < 128);
+                    const bool bdy_ok = (!engine_.use_kvarn_global() || (((sp & 127) + rem) < 128)) &&
+                                        (!engine_.fixed_frame_enabled() || (sp + rem <= engine_.fixed_frame_config().frame_cap()));
                     if (rem >= 1 && rem <= 12 && bdy_ok && (short_prefill_sum + rem) <= 16) {
                         const auto& p = *as.req->params;
                         const bool sg = (p.temperature <= 0.0f && !p.return_logprobs &&
@@ -1449,7 +1465,7 @@ void MuseGlimmerHttpServer::batch_loop() {
             int p_base_pos[16] = {};
             for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
                 const int s = short_prefill_slots[i];
-                p_base_pos[i] = engine_.slot_pos(s);
+                p_base_pos[i] = df2_pos_of(s);
                 if (can_df2_slot(s)) pack_any_taps = true;
             }
             engine_.batched_verify_step(
@@ -1480,7 +1496,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 for (size_t i = 0; i < short_prefill_slots.size(); ++i) {
                     const int s = short_prefill_slots[i];
                     if (can_df2_slot(s)) {
-                        dflash_->save_checkpoint_slot(s, engine_.slot_pos(s));
+                        dflash_->save_checkpoint_slot(s, df2_pos_of(s));
                         slot_df2_synced[static_cast<size_t>(s)] = true;
                     }
                 }
@@ -1631,6 +1647,10 @@ void MuseGlimmerHttpServer::batch_loop() {
                 as.prefill_offset + take > as.prefill_aligned_ckpt) {
                 take = as.prefill_aligned_ckpt - as.prefill_offset;
             }
+            if (as.prefill_rehydrate_at > as.prefill_offset &&
+                as.prefill_offset + take > as.prefill_rehydrate_at) {
+                take = as.prefill_rehydrate_at - as.prefill_offset;
+            }
             if (can_df2_slot(prefill_slot_idx) &&
                 as.prefill_offset < as.prefill_tap_start &&
                 as.prefill_offset + take > as.prefill_tap_start) {
@@ -1665,7 +1685,12 @@ void MuseGlimmerHttpServer::batch_loop() {
             const auto t1 = std::chrono::steady_clock::now();
             as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
             as.prefill_offset += take;
-            active_seq_len_.store(engine_.slot_pos(prefill_slot_idx), std::memory_order_relaxed);
+            active_seq_len_.store(df2_pos_of(prefill_slot_idx), std::memory_order_relaxed);
+            if (as.prefill_rehydrate_at > 0 && as.prefill_offset == as.prefill_rehydrate_at && !is_last) {
+                index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
+                maybe_rehydrate_fixed_frame_slot(engine_, tok_, prefill_slot_idx, pids);
+                as.prefill_rehydrate_at = 0;
+            }
             if (hit_shared_ckpt) {
                 engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
                 as.prefill_shared_ckpt = 0;
@@ -1673,10 +1698,13 @@ void MuseGlimmerHttpServer::batch_loop() {
             if (hit_aligned_ckpt) {
                 engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
                 if (can_df2_slot(prefill_slot_idx) && capture_df2_taps) {
-                    dflash_->save_checkpoint_slot(prefill_slot_idx, engine_.slot_pos(prefill_slot_idx));
+                    dflash_->save_checkpoint_slot(prefill_slot_idx, df2_pos_of(prefill_slot_idx));
                 }
             }
             if (is_last) {
+                if (engine_.fixed_frame_enabled()) {
+                    index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
+                }
                 as.prefilling = false;
                 r->res.prefill_ms = as.prefill_ms_acc;
                 // With KVarN global pages, cross-page rewinds always align to 128 tokens, and
@@ -1688,14 +1716,14 @@ void MuseGlimmerHttpServer::batch_loop() {
                     engine_.save_slot_prefill_checkpoint(prefill_slot_idx);
                 }
                 if (can_df2_slot(prefill_slot_idx)) {
-                    dflash_->save_checkpoint_slot(prefill_slot_idx, engine_.slot_pos(prefill_slot_idx));
+                    dflash_->save_checkpoint_slot(prefill_slot_idx, df2_pos_of(prefill_slot_idx));
                     slot_df2_synced[static_cast<size_t>(prefill_slot_idx)] = true;
                 }
                 if (!greedy) {
                     tok = sample_logits(logits_single.data(), vocab_size,
                                         r->params->temperature, r->params->top_p, r->params->top_k, r->rng_state);
                 }
-                const int max_avail = std::max(0, engine_.max_seq_len() - engine_.slot_pos(prefill_slot_idx) - 1);
+                const int max_avail = std::max(0, engine_.max_seq_len() - df2_pos_of(prefill_slot_idx) - 1);
                 as.limit = std::min(r->params->max_tokens, max_avail);
                 as.t_decode_start = std::chrono::steady_clock::now();
                 as.mtp_hidden_row = -1;
@@ -1792,8 +1820,13 @@ void MuseGlimmerHttpServer::batch_loop() {
                     for (int df_step = 0; df_step < df2_burst; ++df_step) {
                         if (df_step > 0 && queue_depth_.load(std::memory_order_relaxed) > 0) break;
                         if (!as.occupied || as.prefilling) break;
+                        if (engine_.fixed_frame_enabled() &&
+                            engine_.slot_pos(solo_s) + B_df2 > engine_.fixed_frame_config().frame_cap()) {
+                            engine_.compact_fixed_frame_slot(solo_s, B_df2);
+                        }
                         const int base_pos = engine_.slot_pos(solo_s);
-                        if (base_pos + B_df2 > engine_.max_seq_len()) break;
+                        const int df2_base_pos = df2_pos_of(solo_s);
+                        if (df2_base_pos + B_df2 > engine_.max_seq_len()) break;
                         if (static_cast<int>(as.req->res.gen_ids.size()) >= as.limit) break;
                         if (!engine_.can_allocate_tokens(B_df2)) {
                             if (!evict_idle_slot_for_pages(solo_s, 0) || !engine_.can_allocate_tokens(B_df2)) break;
@@ -1813,7 +1846,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 mtp1_tok = mtp1_->predict_next(as.next_tok, h_ptr);
                             }
                             int64_t top2_04[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-                            dflash_->draft_block_slot(solo_s, as.next_tok, base_pos, draft_block, mtp1_tok,
+                            dflash_->draft_block_slot(solo_s, as.next_tok, df2_base_pos, draft_block, mtp1_tok,
                                                       can_tree ? top2_04 : nullptr);
                             if (use_df2_ngram) {
                                 (void)as.ngram.try_splice_tail(as.next_tok, B_df2, draft_block, /*min_avail=*/4);
@@ -2019,7 +2052,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                                                       dflash_->taps_buffer(), B_df2, solo_s);
                         }
                         engine_.rewind_slot_to(solo_s, base_pos + k_acc);
-                        dflash_->accept_context_slot(solo_s, base_pos, k_acc, dflash_->taps_buffer(), verify_B, 0);
+                        dflash_->accept_context_slot(solo_s, df2_base_pos, k_acc, dflash_->taps_buffer(), verify_B, 0);
                         as.mtp_hidden_row = can_tree ? accepted_slots[k_acc - 1] : (k_acc - 1);
                         if (ngram_hit) as.ngram.note_fastpath_result(k_acc);
                         ++as.req->res.spec_steps;
@@ -2096,6 +2129,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 int slice_off[16];
                 int slice_len[16];
                 int slot_base_pos[16];
+                int slot_df2_base_pos[16];
                 int slot_max_k[16];
                 int64_t slot_dbuf[16][16];
                 int slot_k[16];
@@ -2109,13 +2143,22 @@ void MuseGlimmerHttpServer::batch_loop() {
                 for (int i = 0; i < B; ++i) {
                     const int s = b_slots[static_cast<size_t>(i)];
                     auto& as = slots[static_cast<size_t>(s)];
+                    if (engine_.fixed_frame_enabled() &&
+                        engine_.slot_pos(s) + 16 > engine_.fixed_frame_config().frame_cap()) {
+                        engine_.compact_fixed_frame_slot(s, 16);
+                    }
                     const int sp = engine_.slot_pos(s);
+                    const int df2_sp = df2_pos_of(s);
                     slot_base_pos[i] = sp;
+                    slot_df2_base_pos[i] = df2_sp;
                     int mk = 16;
                     if (engine_.use_kvarn_global()) {
                         mk = std::min(mk, 127 - (sp & 127));
                     }
-                    const int rem_seq = engine_.max_seq_len() - sp - 1;
+                    if (engine_.fixed_frame_enabled()) {
+                        mk = std::min(mk, std::max(1, engine_.fixed_frame_config().frame_cap() - sp));
+                    }
+                    const int rem_seq = engine_.max_seq_len() - df2_sp - 1;
                     const int rem_lim = as.limit - static_cast<int>(as.req->res.gen_ids.size());
                     mk = std::max(1, std::min({mk, rem_seq, rem_lim + 1}));
                     slot_max_k[i] = mk;
@@ -2126,7 +2169,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                         df2_idx[n_df2_cand]   = i;
                         df2_s_arr[n_df2_cand] = s;
                         df2_a_arr[n_df2_cand] = as.next_tok;
-                        df2_p_arr[n_df2_cand] = sp;
+                        df2_p_arr[n_df2_cand] = df2_sp;
                         ++n_df2_cand;
                     }
                 }
@@ -2343,7 +2386,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                         if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
                             for (int cj = 0; cj < k_acc; ++cj) {
                                 acc_slots[total_acc] = s;
-                                acc_pos[total_acc]   = slot_base_pos[i] + cj;
+                                acc_pos[total_acc]   = slot_df2_base_pos[i] + cj;
                                 acc_rows[total_acc]  = off + cj;
                                 ++total_acc;
                             }
@@ -2389,7 +2432,7 @@ void MuseGlimmerHttpServer::batch_loop() {
             int dec_base_pos[32] = {};
             for (int i = 0; i < B; ++i) {
                 const int s = b_slots[static_cast<size_t>(i)];
-                dec_base_pos[i] = engine_.slot_pos(s);
+                dec_base_pos[i] = df2_pos_of(s);
                 if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)]) {
                     any_dec_taps = true;
                 }
@@ -2996,7 +3039,10 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     };
     int32_t next_tok = 0;
     if (use_df2) {
-        if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(engine_.cur_pos())) {
+        const int df2_init_pos = engine_.fixed_frame_enabled()
+            ? static_cast<int>(engine_.slot_logical_pos(0))
+            : engine_.cur_pos();
+        if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(df2_init_pos)) {
             dflash_->reset();
         }
         const int tap_window = std::min(rem_len, (rem_len >= 4096) ? 1024 : 512);
@@ -3052,7 +3098,10 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const auto t1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (use_df2) {
-        dflash_->save_checkpoint(engine_.cur_pos());
+        const int df2_ckpt_pos = engine_.fixed_frame_enabled()
+            ? static_cast<int>(engine_.slot_logical_pos(0))
+            : engine_.cur_pos();
+        dflash_->save_checkpoint(df2_ckpt_pos);
     }
     engine_.save_prefill_checkpoint();
     active_start_ = t1;
@@ -3179,12 +3228,18 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 res.finish_reason = "stop";
                 break;
             }
-            if (engine_.cur_pos() + B > engine_.max_seq_len()) {
+            if (engine_.fixed_frame_enabled() &&
+                engine_.cur_pos() + B > engine_.fixed_frame_config().frame_cap()) {
+                engine_.compact_fixed_frame_slot(0, B);
+            }
+            const int base_pos = engine_.cur_pos();
+            const int df2_base_pos = engine_.fixed_frame_enabled()
+                ? static_cast<int>(engine_.slot_logical_pos(0))
+                : base_pos;
+            if (df2_base_pos + B > engine_.max_seq_len()) {
                 res.finish_reason = "length";
                 break;
             }
-
-            const int base_pos = engine_.cur_pos();
             const auto td0 = std::chrono::steady_clock::now();
             const bool ngram_hit = use_ngram &&
                 ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8);
@@ -3198,7 +3253,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                     mtp1_tok = mtp1_->predict_next(next_tok, h_ptr);
                 }
                 int64_t top2_04[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-                dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok,
+                dflash_->draft_block(next_tok, df2_base_pos, draft_block.data(), mtp1_tok,
                                      can_tree ? top2_04 : nullptr);
                 if (use_ngram) {
                     (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
@@ -3370,7 +3425,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             if (ngram_hit) ngram.note_fastpath_result(k_acc);
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();
-            dflash_->accept_context(base_pos, k_acc, dflash_->taps_buffer(), B);
+            dflash_->accept_context(df2_base_pos, k_acc, dflash_->taps_buffer(), B);
             const auto td4 = std::chrono::steady_clock::now();
             if (df2_dbg) {
                 dbg_accept_ms += std::chrono::duration<double, std::milli>(td4 - td3).count();
