@@ -631,6 +631,8 @@ private:
     int photon_head_tokens_ = 512;
     int photon_tail_tokens_ = 512;
     std::vector<int> slot_photon_l02_pos_;
+    std::vector<int> slot_photon_compressed_end_;
+    int visual_raw_base_override_ = -1;
     std::vector<std::vector<std::pair<int, int>>> slot_pinned_exact_ranges_;
     std::vector<hf::WholeSymbolBloom> slot_bloom_spill_;
     float* d_global_kv_logit_bias_ = nullptr; // [global_bias_cap_] bounded log-mass bias for compressed/merged global KV

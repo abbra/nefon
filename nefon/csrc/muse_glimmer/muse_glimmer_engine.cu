@@ -323,8 +323,9 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         kvarn_mode_ = kvarn::KVarNMode::OFF;
         use_kvarn_global_ = false;
         kv_int8_ = false;
-        enable_photon_ = false;
-        enable_photon_dsa_ = false;
+        const bool ff_no_photon = (std::getenv("NEFON_FIXED_FRAME_NO_PHOTON") != nullptr);
+        enable_photon_ = !ff_no_photon && (opt.enable_photon || (std::getenv("NEFON_MUSE_PHOTON") != nullptr));
+        enable_photon_dsa_ = !ff_no_photon && (opt.enable_photon_dsa || (std::getenv("NEFON_MUSE_PHOTON_DSA") != nullptr));
     } else {
         kvarn_mode_   = opt.kvarn_mode;
         if (kvarn_mode_ == kvarn::KVarNMode::OFF) {
@@ -398,6 +399,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     slot_logical_pos_.assign(size_t(max_batch_slots_), 0);
     slot_history_.assign(size_t(max_batch_slots_), {});
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
+    slot_photon_compressed_end_.assign(size_t(max_batch_slots_), 0);
     slot_pinned_exact_ranges_.assign(size_t(max_batch_slots_), {});
     slot_bloom_spill_.assign(size_t(max_batch_slots_), hf::WholeSymbolBloom{});
     slot_swa_ckpt_.assign(size_t(max_batch_slots_), SwaCheckpoint{});
@@ -1074,6 +1076,7 @@ void MuseGlimmerEngine::reset() {
     std::fill(slot_logical_pos_.begin(), slot_logical_pos_.end(), 0);
     for (auto& h : slot_history_) h.clear();
     std::fill(slot_photon_l02_pos_.begin(), slot_photon_l02_pos_.end(), 0);
+    std::fill(slot_photon_compressed_end_.begin(), slot_photon_compressed_end_.end(), 0);
     std::fill(slot_has_photon_bias_.begin(), slot_has_photon_bias_.end(), 0u);
     if (d_global_kv_logit_bias_ && global_bias_cap_ > 0) {
         HF_CUDA_CHECK(cudaMemsetAsync(d_global_kv_logit_bias_, 0, global_bias_cap_ * sizeof(float), stream_));
@@ -1252,6 +1255,7 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = 0;
     slot_history_[size_t(slot)].clear();
     slot_photon_l02_pos_[size_t(slot)] = 0;
+    if (size_t(slot) < slot_photon_compressed_end_.size()) slot_photon_compressed_end_[size_t(slot)] = 0;
     if (size_t(slot) < slot_bloom_spill_.size()) {
         slot_bloom_spill_[size_t(slot)].clear();
     }
@@ -1543,7 +1547,8 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     }
     if (new_pos < 0 || new_pos > cur) return false;
     if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size() &&
-        slot_logical_pos_[size_t(slot)] > cur && new_pos < fixed_frame_cfg_.tail_start()) {
+        ((slot_logical_pos_[size_t(slot)] > cur && new_pos < fixed_frame_cfg_.tail_start()) ||
+         (size_t(slot) < slot_photon_compressed_end_.size() && new_raw_pos < slot_photon_compressed_end_[size_t(slot)]))) {
         reset_slot(slot);
         return false;
     }
@@ -1681,7 +1686,8 @@ bool MuseGlimmerEngine::can_reuse_prefix_slot(int slot, int new_raw_pos) const {
     }
     if (new_pos < 0 || new_pos > cur) return false;
     if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size() &&
-        slot_logical_pos_[size_t(slot)] > cur && new_pos < fixed_frame_cfg_.tail_start()) {
+        ((slot_logical_pos_[size_t(slot)] > cur && new_pos < fixed_frame_cfg_.tail_start()) ||
+         (size_t(slot) < slot_photon_compressed_end_.size() && new_raw_pos < slot_photon_compressed_end_[size_t(slot)]))) {
         return false;
     }
     const int slack = swa_slack();
@@ -4064,6 +4070,7 @@ bool MuseGlimmerEngine::will_photon_compress(const int64_t* h_tokens, int num_to
     if (!enable_photon_ || h_tokens == nullptr || num_tokens < photon_min_tokens_) {
         return false;
     }
+    bool high_entropy = false;
     if (enable_photon_dsa_ && photon_compress_ < 2) {
         const int probe_s = std::min(256, num_tokens);
         const int probe_e = std::max(probe_s, num_tokens - std::min(2048, num_tokens / 4));
@@ -4076,11 +4083,13 @@ bool MuseGlimmerEngine::will_photon_compress(const int64_t* h_tokens, int num_to
             }
             const float unique_ratio = static_cast<float>(probe_freq.size()) / static_cast<float>(probe_n);
             if (unique_ratio > 0.05f) {
-                return false;
+                if (!fixed_frame_global_) return false;
+                high_entropy = true;
             }
         }
     }
-    const int C = (photon_compress_ >= 2) ? photon_compress_ : ((num_tokens >= 24576) ? 32 : 8);
+    const int C = (photon_compress_ >= 2) ? photon_compress_
+                : (high_entropy ? 4 : ((num_tokens >= 24576) ? (fixed_frame_global_ ? 16 : 32) : 8));
     const int h_cfg = std::min(photon_head_tokens_, 512);
     const int t_cfg = std::max(photon_tail_tokens_, std::min(2048, std::max(256, num_tokens / 4)));
     const int head = std::min(h_cfg, num_tokens);
@@ -4102,6 +4111,7 @@ int32_t MuseGlimmerEngine::prefill_slot(
     if (enable_photon_ && num_tokens >= photon_min_tokens_) {
         bool run_photon = true;
         bool dense_large = false;
+        bool high_entropy = false;
         std::unordered_map<int64_t, int> probe_freq;
         if (enable_photon_dsa_ && photon_compress_ < 2) {
             const int probe_s = std::min(256, num_tokens);
@@ -4114,16 +4124,22 @@ int32_t MuseGlimmerEngine::prefill_slot(
                 }
                 const float unique_ratio = static_cast<float>(probe_freq.size()) / static_cast<float>(probe_n);
                 if (unique_ratio > 0.05f) {
-                    run_photon = false;
+                    if (fixed_frame_global_) {
+                        high_entropy = true;
+                    } else {
+                        run_photon = false;
+                    }
                 }
             }
         }
 
         const int C = (photon_compress_ >= 2) ? photon_compress_
+                    : (high_entropy ? 4
                     : (dense_large ? ((num_tokens >= 49152) ? 16 : 8)
-                                   : ((num_tokens >= 24576) ? 32 : 8));
+                                   : ((num_tokens >= 24576) ? (fixed_frame_global_ ? 16 : 32) : 8)));
         const int cap_head = dense_large ? 1024 : 512;
-        const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(256, num_tokens / 4));
+        const int min_ff_tail = (fixed_frame_global_ && (query_tail == nullptr || query_tail_len < 1024)) ? 1024 : 256;
+        const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(min_ff_tail, num_tokens / 4));
         const int h_cfg = dense_large ? std::max(photon_head_tokens_, cap_head) : std::min(photon_head_tokens_, cap_head);
         const int t_cfg = std::max(photon_tail_tokens_, cap_tail);
         const int head = std::min(h_cfg, num_tokens);
@@ -4254,15 +4270,52 @@ int32_t MuseGlimmerEngine::prefill_slot(
                 }
                 struct SuppressGuard {
                     bool& f;
-                    explicit SuppressGuard(bool& flag) : f(flag) { f = true; }
-                    ~SuppressGuard() { f = false; }
-                } suppress_guard(suppress_history_);
-                slot_photon_l02_pos_[size_t(slot)] = slot_pos_[size_t(slot)];
-                for (int off = 0; off < head; off += max_chunk_) {
-                    const int c = std::min(max_chunk_, head - off);
-                    forward_chunk(h_tokens + off, c, false, nullptr, nullptr, nullptr, 0, slot, nullptr);
-                }
-                slot_photon_l02_pos_[size_t(slot)] = slot_pos_[size_t(slot)];
+                    int& vis_ov;
+                    SuppressGuard(bool& flag, int& ov) : f(flag), vis_ov(ov) { f = true; }
+                    ~SuppressGuard() { f = false; vis_ov = -1; }
+                } suppress_guard(suppress_history_, visual_raw_base_override_);
+
+                const int ff_cap = fixed_frame_cfg_.frame_cap();
+                const int max_ff_step = fixed_frame_global_
+                    ? std::min(dense_chunk_, std::max(fixed_frame_cfg_.bridge_cap, (ff_cap - fixed_frame_cfg_.tail_start()) / 2))
+                    : max_chunk_;
+
+                auto run_dense_span = [&](const int64_t* ptr, int len, int raw_pos, bool want_last_logits, float* logits_dst) -> int32_t {
+                    int32_t tok_out = 0;
+                    for (int off = 0; off < len; ) {
+                        int c = std::min(fixed_frame_global_ ? max_ff_step : max_chunk_, len - off);
+                        if (fixed_frame_global_) {
+                            if (slot_pos_[size_t(slot)] + c > ff_cap) {
+                                compact_fixed_frame_slot(slot, c);
+                            }
+                            const int free_room = std::max(1, ff_cap - slot_pos_[size_t(slot)]);
+                            c = std::min(c, free_room);
+                        }
+                        const bool sub_last = want_last_logits && (off + c == len);
+                        visual_raw_base_override_ = raw_pos + off;
+                        tok_out = forward_chunk(ptr + off, c, sub_last, sub_last ? logits_dst : nullptr,
+                                                nullptr, nullptr, 0, slot, nullptr);
+                        visual_raw_base_override_ = -1;
+                        if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
+                            slot_logical_pos_[size_t(slot)] += c;
+                        }
+                        off += c;
+                    }
+                    return tok_out;
+                };
+
+                auto sync_l02_pos = [&]() {
+                    slot_photon_l02_pos_[size_t(slot)] = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
+                        ? static_cast<int>(slot_logical_pos_[size_t(slot)])
+                        : slot_pos_[size_t(slot)];
+                };
+
+                sync_l02_pos();
+                (void)run_dense_span(h_tokens, head, photon_raw_base, false, nullptr);
+                sync_l02_pos();
+                const int max_wins_chunk = fixed_frame_global_
+                    ? std::min({max_chunk_, 480, max_ff_step})
+                    : std::min(max_chunk_, 480);
                 if (enable_photon_dsa_) {
                     int w = 0;
                     while (w < n_win) {
@@ -4271,10 +4324,8 @@ int32_t MuseGlimmerEngine::prefill_slot(
                             while (w_end < n_win && is_salient[static_cast<size_t>(w_end)]) ++w_end;
                             const int tok_start = head + w * C;
                             const int tok_len = (w_end - w) * C;
-                            for (int off = 0; off < tok_len; off += max_chunk_) {
-                                const int c = std::min(max_chunk_, tok_len - off);
-                                forward_chunk(h_tokens + tok_start + off, c, false, nullptr, nullptr, nullptr, 0, slot, nullptr);
-                            }
+                            (void)run_dense_span(h_tokens + tok_start, tok_len, photon_raw_base + tok_start, false, nullptr);
+                            sync_l02_pos();
                             w = w_end;
                         } else {
                             int w_end = w + 1;
@@ -4285,9 +4336,16 @@ int32_t MuseGlimmerEngine::prefill_slot(
                                     photon_raw_base + head + w * C,
                                     photon_raw_base + head + w_end * C);
                             }
-                            const int max_wins_chunk = std::min(max_chunk_, 480);
+                            if (size_t(slot) < slot_photon_compressed_end_.size()) {
+                                slot_photon_compressed_end_[size_t(slot)] = std::max(
+                                    slot_photon_compressed_end_[size_t(slot)],
+                                    photon_raw_base + head + w_end * C);
+                            }
                             for (int wo = 0; wo < run_wins; wo += max_wins_chunk) {
                                 const int wc = std::min(max_wins_chunk, run_wins - wo);
+                                if (fixed_frame_global_ && slot_pos_[size_t(slot)] + wc > ff_cap) {
+                                    compact_fixed_frame_slot(slot, wc);
+                                }
                                 forward_photon_chunk(h_tokens + head + (w + wo) * C, wc, C, slot);
                             }
                             w = w_end;
@@ -4300,30 +4358,43 @@ int32_t MuseGlimmerEngine::prefill_slot(
                             photon_raw_base + head,
                             photon_raw_base + head + mid_aligned);
                     }
-                    const int max_wins_chunk = std::min(max_chunk_, 480);
+                    if (size_t(slot) < slot_photon_compressed_end_.size()) {
+                        slot_photon_compressed_end_[size_t(slot)] = std::max(
+                            slot_photon_compressed_end_[size_t(slot)],
+                            photon_raw_base + head + mid_aligned);
+                    }
                     for (int off = 0; off < mid_aligned; ) {
                         const int wc = std::min(max_wins_chunk, (mid_aligned - off) / C);
+                        if (fixed_frame_global_ && slot_pos_[size_t(slot)] + wc > ff_cap) {
+                            compact_fixed_frame_slot(slot, wc);
+                        }
                         forward_photon_chunk(h_tokens + head + off, wc, C, slot);
                         off += wc * C;
                         if (cancel_check_ && cancel_check_()) return 0;
                     }
                 }
                 int32_t last_tok = 0;
-                const int slot_cur_p = slot_pos_[size_t(slot)];
-                const int rem_aligned = use_kvarn_global_
-                    ? (((slot_cur_p + rem_tail) & ~127) - slot_cur_p)
-                    : 0;
-                for (int off = 0; off < rem_tail; ) {
-                    int c = std::min(max_chunk_, rem_tail - off);
-                    if (rem_aligned > 0 && off < rem_aligned && off + c > rem_aligned) {
-                        c = rem_aligned - off;
-                    }
-                    const bool is_last = (off + c == rem_tail);
-                    last_tok = forward_chunk(h_tokens + head + mid_aligned + off, c, is_last, is_last ? h_logits_out : nullptr,
-                                             nullptr, nullptr, 0, slot, nullptr);
-                    off += c;
-                    if (rem_aligned > 0 && off == rem_aligned && off < rem_tail) {
-                        save_slot_prefill_checkpoint(slot);
+                if (fixed_frame_global_) {
+                    last_tok = run_dense_span(
+                        h_tokens + head + mid_aligned, rem_tail,
+                        photon_raw_base + head + mid_aligned, true, h_logits_out);
+                } else {
+                    const int slot_cur_p = slot_pos_[size_t(slot)];
+                    const int rem_aligned = use_kvarn_global_
+                        ? (((slot_cur_p + rem_tail) & ~127) - slot_cur_p)
+                        : 0;
+                    for (int off = 0; off < rem_tail; ) {
+                        int c = std::min(max_chunk_, rem_tail - off);
+                        if (rem_aligned > 0 && off < rem_aligned && off + c > rem_aligned) {
+                            c = rem_aligned - off;
+                        }
+                        const bool is_last = (off + c == rem_tail);
+                        last_tok = forward_chunk(h_tokens + head + mid_aligned + off, c, is_last, is_last ? h_logits_out : nullptr,
+                                                 nullptr, nullptr, 0, slot, nullptr);
+                        off += c;
+                        if (rem_aligned > 0 && off == rem_aligned && off < rem_tail) {
+                            save_slot_prefill_checkpoint(slot);
+                        }
                     }
                 }
                 return last_tok;
@@ -4964,8 +5035,9 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                                          cfg_.rope_dim, theta, cfg_.rms_norm_eps, lw.is_swa, rope_neox_,
                                          cache_cap, stream_, nullptr, page_table);
             const float* photon_bias = (!lw.is_swa && d_global_kv_logit_bias_ &&
-                                        slot_id < static_cast<int>(slot_has_photon_bias_.size()) &&
-                                        slot_has_photon_bias_[size_t(slot_id)] != 0u)
+                                        (fixed_frame_global_ ||
+                                         (slot_id < static_cast<int>(slot_has_photon_bias_.size()) &&
+                                          slot_has_photon_bias_[size_t(slot_id)] != 0u)))
                                            ? d_global_kv_logit_bias_
                                            : nullptr;
             if (cur_m > 1 && HQ / HKV == 16 && D == 128) {
@@ -5062,9 +5134,16 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
     }
 
     for (int l = 1; l < cfg_.num_layers; ++l) {
-        run_layer(l, M_out, slot_pos_[size_t(slot_id)]);
+        const bool l_swa = layers_[size_t(l)].is_swa;
+        const int l_past = (l_swa && fixed_frame_global_ && size_t(slot_id) < slot_logical_pos_.size())
+            ? static_cast<int>(slot_logical_pos_[size_t(slot_id)])
+            : slot_pos_[size_t(slot_id)];
+        run_layer(l, M_out, l_past);
     }
     slot_pos_[size_t(slot_id)] += M_out;
+    if (fixed_frame_global_ && size_t(slot_id) < slot_logical_pos_.size()) {
+        slot_logical_pos_[size_t(slot_id)] += static_cast<int64_t>(M_out) * static_cast<int64_t>(C);
+    }
     if (slot_id == 0) cur_pos_ = slot_pos_[0];
 }
 

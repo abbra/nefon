@@ -133,6 +133,10 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
         return false;
     }
 
+    int warm_cap = std::min(cfg.recalled_cap, 384);
+    if (const char* ew = std::getenv("NEFON_BLOOM_WARM_REHYDRATE_CAP"); ew && ew[0] != '\0') {
+        warm_cap = std::clamp(std::atoi(ew), 64, cfg.recalled_cap);
+    }
     const auto& bloom = engine.slot_bloom_spill(slot);
     auto spans = hf::verify_and_locate_compressed_symbol_spans(
         prompt_ids.data(),
@@ -140,31 +144,31 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
         [&](int64_t id) { return tok.decode_one(id, false); },
         bloom.compressed_ranges(),
         new_syms,
-        /*halo_tokens=*/64,
-        /*max_total_tokens=*/cfg.recalled_cap);
+        /*halo_tokens=*/48,
+        /*max_total_tokens=*/warm_cap);
     if (spans.empty()) {
         fp_cnt.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
     std::vector<int64_t> rehyd_toks;
-    rehyd_toks.reserve(static_cast<size_t>(cfg.recalled_cap));
+    rehyd_toks.reserve(static_cast<size_t>(warm_cap));
     for (const auto& iv : spans) {
         const int b = std::clamp(iv.first, 0, static_cast<int>(prompt_ids.size()));
         const int e = std::clamp(iv.second, b, static_cast<int>(prompt_ids.size()));
-        for (int i = b; i < e && static_cast<int>(rehyd_toks.size()) < cfg.recalled_cap; ++i) {
+        for (int i = b; i < e && static_cast<int>(rehyd_toks.size()) < warm_cap; ++i) {
             rehyd_toks.push_back(prompt_ids[static_cast<size_t>(i)]);
         }
-        if (static_cast<int>(rehyd_toks.size()) >= cfg.recalled_cap) break;
+        if (static_cast<int>(rehyd_toks.size()) >= warm_cap) break;
     }
     if (rehyd_toks.empty()) return false;
 
     engine.rehydrate_fixed_frame_recalled(slot, rehyd_toks.data(), static_cast<int>(rehyd_toks.size()));
-    rehydrated_syms.clear();
+    if (rehydrated_syms.size() > 1024) rehydrated_syms.clear();
     std::string rtext;
     rtext.reserve(rehyd_toks.size() * 4);
     for (int64_t tid : rehyd_toks) rtext += tok.decode_one(tid, false);
-    for (auto& sym : hf::extract_whole_symbols(rtext, 512)) {
+    for (auto& sym : hf::extract_whole_symbols(rtext, 256)) {
         rehydrated_syms.insert(std::move(sym));
     }
     for (const auto& ns : new_syms) {
@@ -1648,25 +1652,34 @@ void MuseGlimmerHttpServer::batch_loop() {
             // into DFlash-2 taps + KVarN checkpoint cleanly. Opt out via NEFON_NO_MULTI_SLOT_PHOTON=1.
             const bool allow_multi_photon = (std::getenv("NEFON_NO_MULTI_SLOT_PHOTON") == nullptr);
             const size_t photon_head = can_df2_slot(prefill_slot_idx) ? as.prefill_tap_start : pids.size();
+            const size_t photon_delta = (photon_head > as.prefill_offset) ? (photon_head - as.prefill_offset) : 0;
             const bool slot_photon_ok = allow_multi_photon
-                ? (decoding_count == 0 || photon_head >= 16384)
+                ? (decoding_count == 0 || photon_delta >= 16384)
                 : (prefill_slot_idx == 0 && active_count == 1);
+            const bool offset_ok_for_photon = (as.prefill_offset == 0) || engine_.fixed_frame_enabled();
             if (slot_photon_ok &&
-                as.prefill_offset == 0 && as.prefill_shared_ckpt == 0 &&
-                photon_head >= static_cast<size_t>(engine_.photon_min_tokens()) &&
-                engine_.will_photon_compress(pids.data(), static_cast<int>(photon_head))) {
+                offset_ok_for_photon && as.prefill_shared_ckpt == 0 &&
+                photon_delta >= static_cast<size_t>(engine_.photon_min_tokens()) &&
+                engine_.will_photon_compress(pids.data() + as.prefill_offset, static_cast<int>(photon_delta))) {
                 const bool greedy = (r->params->temperature <= 0.0f);
                 const bool is_full = (photon_head == pids.size());
+                const bool was_cold = (as.prefill_offset == 0);
                 engine_.set_cancel_check(r->should_abort);
                 const auto t0 = std::chrono::steady_clock::now();
                 int32_t tok = engine_.prefill_slot(
                     prefill_slot_idx,
-                    pids.data(),
-                    static_cast<int>(photon_head),
+                    pids.data() + as.prefill_offset,
+                    static_cast<int>(photon_delta),
                     (is_full && !greedy) ? logits_single.data() : nullptr,
                     (!is_full) ? (pids.data() + photon_head) : nullptr,
                     (!is_full) ? static_cast<int>(pids.size() - photon_head) : 0);
                 index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
+                if (was_cold && engine_.fixed_frame_enabled() && !is_full) {
+                    maybe_rehydrate_fixed_frame_slot(
+                        engine_, tok_, prefill_slot_idx, pids, nullptr,
+                        &slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)]);
+                    as.prefill_rehydrate_at = 0;
+                }
                 engine_.set_cancel_check({});
                 const auto t1 = std::chrono::steady_clock::now();
                 as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
