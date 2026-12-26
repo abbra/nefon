@@ -399,11 +399,21 @@ private:
     __half* d_kvarn_kv_f16_        = nullptr;
     float* d_kvarn_rot_scratch_    = nullptr;
     int dosa_topk_                 = 0;
+    bool dosa_wavefront_           = true;
+    float dosa_wavefront_tau_      = 0.65f;
+    bool dosa_adaptive_k_          = true;
+    int dosa_min_k_                = 48;
+    bool dosa_far_field_           = true;
     __half* d_global_kvarn_page_keys_ = nullptr;
+    __half* d_global_kvarn_page_vals_ = nullptr;
     int32_t* d_dosa_page_table_       = nullptr;
     float* d_dosa_scores_             = nullptr;
+    uint8_t* d_dosa_coh_              = nullptr;
     float* d_dosa_q_fold_             = nullptr;
     int32_t* d_dosa_eff_past_len_     = nullptr;
+    float* d_dosa_ff_k_               = nullptr;
+    float* d_dosa_ff_v_               = nullptr;
+    float* d_dosa_ff_bias_            = nullptr;
 
     // Scratch buffers
     void verify_block_impl(
@@ -499,7 +509,8 @@ private:
             if (!on_disk_only && payload) {
                 b += payload->swa_kv.size() + payload->swa_ckpt_kv.size() +
                      payload->global_kv.size() + payload->global_tail.size() +
-                     payload->page_keys.size() + payload->df2_kv.size() +
+                     payload->page_keys.size() + payload->page_vals.size() +
+                     payload->df2_kv.size() +
                      payload->df2_ckpt_kv.size();
             }
             return b;

@@ -2402,7 +2402,10 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     float* __restrict__ out = nullptr,
     __nv_bfloat16* __restrict__ out_bf16 = nullptr,
     __half* __restrict__ out_f16 = nullptr,
-    const float* __restrict__ d_kv_logit_bias = nullptr)
+    const float* __restrict__ d_kv_logit_bias = nullptr,
+    const float* __restrict__ d_ff_k = nullptr,
+    const float* __restrict__ d_ff_v = nullptr,
+    const float* __restrict__ d_ff_bias = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2722,6 +2725,45 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                 }
             }
             __syncthreads();
+        }
+    }
+
+    if (sp == 0 && valid_m && d_ff_k != nullptr && d_ff_v != nullptr && d_ff_bias != nullptr) {
+        const float ff_bias = *d_ff_bias;
+        if (ff_bias > -1e20f) {
+            const float* ffk = d_ff_k + size_t(kvh) * 128ULL;
+            const float* ffv = d_ff_v + size_t(kvh) * 128ULL;
+            float ffk_r[8], ffv_r[8];
+            #pragma unroll
+            for (int dc = 0; dc < 8; ++dc) {
+                const int d = dc * 16 + l16;
+                ffk_r[dc] = ffk[d];
+                ffv_r[dc] = ffv[d];
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int qh = kvh * 16 + 2 * i + hi;
+                const float* qp = q + (size_t(m) * size_t(n_q_heads) + size_t(qh)) * 128ULL;
+                float kd = 0.0f;
+                #pragma unroll
+                for (int dc = 0; dc < 8; ++dc) {
+                    kd += qp[dc * 16 + l16] * kScale * ffk_r[dc];
+                }
+                kd += __shfl_xor_sync(0xFFFFFFFFu, kd, 1);
+                kd += __shfl_xor_sync(0xFFFFFFFFu, kd, 2);
+                kd += __shfl_xor_sync(0xFFFFFFFFu, kd, 4);
+                kd += __shfl_xor_sync(0xFFFFFFFFu, kd, 8);
+                kd += ff_bias;
+                const float new_max = fmaxf(m_max[i], kd);
+                const float alpha = (m_max[i] > -1e20f) ? __expf(m_max[i] - new_max) : 0.0f;
+                const float prob = __expf(kd - new_max);
+                l_sum[i] = l_sum[i] * alpha + prob;
+                m_max[i] = new_max;
+                #pragma unroll
+                for (int dc = 0; dc < 8; ++dc) {
+                    o_acc[dc][i] = o_acc[dc][i] * alpha + prob * ffv_r[dc];
+                }
+            }
         }
     }
 
@@ -3659,7 +3701,10 @@ void mg_gqa_attention_d128_kvarn_kernel(
     int n_q_heads,
     int n_kv_heads,
     const uint32_t* __restrict__ d_tree_mask = nullptr,
-    const float* __restrict__ d_kv_logit_bias = nullptr)
+    const float* __restrict__ d_kv_logit_bias = nullptr,
+    const float* __restrict__ d_ff_k = nullptr,
+    const float* __restrict__ d_ff_v = nullptr,
+    const float* __restrict__ d_ff_bias = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -3811,6 +3856,28 @@ void mg_gqa_attention_d128_kvarn_kernel(
         }
     }
 
+    if (split_id == 0 && d_ff_k != nullptr && d_ff_v != nullptr && d_ff_bias != nullptr) {
+        const float ff_bias = *d_ff_bias;
+        if (ff_bias > -1e20f) {
+            const int ff_off = hk * D + lane * 4;
+            float kd = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) kd += q_unrot[i] * d_ff_k[ff_off + i];
+            kd = warp_reduce_sum32(kd);
+            kd = __shfl_sync(0xFFFFFFFFu, kd, 0) + ff_bias;
+            const float m_new = fmaxf(m_max, kd);
+            const float alpha = (m_max > -1e20f) ? expf(m_max - m_new) : 0.0f;
+            const float prob = expf(kd - m_new);
+            l_sum = l_sum * alpha + prob;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                out_rot[i] *= alpha;
+                out_unrot[i] = out_unrot[i] * alpha + prob * d_ff_v[ff_off + i];
+            }
+            m_max = m_new;
+        }
+    }
+
     kvarn::fwht_warp<D>(out_rot, lane);
 
     if constexpr (SPLIT_K) {
@@ -3862,7 +3929,10 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
     int n_q_heads,
     int n_kv_heads,
     const uint32_t* __restrict__ d_tree_mask = nullptr,
-    const float* __restrict__ d_kv_logit_bias = nullptr)
+    const float* __restrict__ d_kv_logit_bias = nullptr,
+    const float* __restrict__ d_ff_k = nullptr,
+    const float* __restrict__ d_ff_v = nullptr,
+    const float* __restrict__ d_ff_bias = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -4104,6 +4174,42 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
         }
     }
 
+    if (split_id == 0 && d_ff_k != nullptr && d_ff_v != nullptr && d_ff_bias != nullptr) {
+        const float ff_bias = *d_ff_bias;
+        if (ff_bias > -1e20f) {
+            const int ff_off = hk * D + lane * 4;
+            float ffk[4], ffv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                ffk[i] = d_ff_k[ff_off + i];
+                ffv[i] = d_ff_v[ff_off + i];
+            }
+            #pragma unroll
+            for (int pr = 0; pr < 4; ++pr) {
+                const int mr = pr >> 1;
+                const int hr = warp * 2 + (pr & 1);
+                const int m = m_base + mr;
+                if (m < M) {
+                    float kd = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) kd += __half2float(s_q_unrot[mr][hr][lane * 4 + i]) * ffk[i];
+                    kd = warp_reduce_sum32(kd);
+                    kd = __shfl_sync(0xFFFFFFFFu, kd, 0) + ff_bias;
+                    const float m_new = fmaxf(m_max[pr], kd);
+                    const float alpha = (m_max[pr] > -1e20f) ? expf(m_max[pr] - m_new) : 0.0f;
+                    const float prob = expf(kd - m_new);
+                    l_sum[pr] = l_sum[pr] * alpha + prob;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        out_rot[pr][i] *= alpha;
+                        out_unrot[pr][i] = out_unrot[pr][i] * alpha + prob * ffv[i];
+                    }
+                    m_max[pr] = m_new;
+                }
+            }
+        }
+    }
+
     #pragma unroll
     for (int pr = 0; pr < 4; ++pr) {
         const int mr = pr >> 1;
@@ -4149,18 +4255,107 @@ __global__ __launch_bounds__(128)
 void mg_kvarn_page_summary_kernel(
     const __half* __restrict__ k_page,
     __half* __restrict__ page_keys,
+    const __half* __restrict__ v_page,
+    __half* __restrict__ page_vals,
     int pid, int n_kv_heads)
 {
     const int hk = int(blockIdx.x);
     const int d = int(threadIdx.x);
     const int kvd = n_kv_heads * 128;
-    float sum = 0.0f;
-    #pragma unroll 8
-    for (int t = 0; t < 128; ++t) {
-        sum += __half2float(k_page[size_t(t) * size_t(kvd) + size_t(hk) * 128ULL + size_t(d)]);
+    const size_t out_off = size_t(pid) * size_t(kvd) + size_t(hk) * 128ULL + size_t(d);
+    if (page_keys != nullptr && k_page != nullptr) {
+        float sum_k = 0.0f;
+        #pragma unroll 8
+        for (int t = 0; t < 128; ++t) {
+            sum_k += __half2float(k_page[size_t(t) * size_t(kvd) + size_t(hk) * 128ULL + size_t(d)]);
+        }
+        page_keys[out_off] = __float2half(sum_k * (1.0f / 128.0f));
     }
-    page_keys[size_t(pid) * size_t(kvd) + size_t(hk) * 128ULL + size_t(d)] =
-        __float2half(sum * (1.0f / 128.0f));
+    if (page_vals != nullptr && v_page != nullptr) {
+        float sum_v = 0.0f;
+        #pragma unroll 8
+        for (int t = 0; t < 128; ++t) {
+            sum_v += __half2float(v_page[size_t(t) * size_t(kvd) + size_t(hk) * 128ULL + size_t(d)]);
+        }
+        page_vals[out_off] = __float2half(sum_v * (1.0f / 128.0f));
+    }
+}
+
+template <int V_BITS>
+__global__ __launch_bounds__(32)
+void mg_kvarn_reconstruct_page_vals_kernel(
+    const uint8_t* __restrict__ kvarn_tiles,
+    size_t tile_bytes,
+    const int32_t* __restrict__ d_page_table,
+    __half* __restrict__ page_vals,
+    int n_pages, int n_kv_heads)
+{
+    constexpr int D = 128;
+    constexpr int G = kvarn::KVARN_GROUP;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int p = int(blockIdx.x);
+    const int hk = int(blockIdx.y);
+    const int lane = int(threadIdx.x) & 31;
+    if (p >= n_pages || hk >= n_kv_heads) return;
+
+    const int pid = d_page_table[p];
+    const size_t tile_stride = size_t(n_kv_heads) * tile_bytes;
+    const uint8_t* tbase = kvarn_tiles + size_t(pid) * tile_stride + size_t(hk) * tile_bytes;
+    const uint8_t* v_packed = tbase + L.v_packed_off;
+    const __half* v_s_col = reinterpret_cast<const __half*>(tbase + L.v_s_col_off);
+    const __half* v_s_row = reinterpret_cast<const __half*>(tbase + L.v_s_row_off);
+    const __half* v_zp    = reinterpret_cast<const __half*>(tbase + L.v_zp_off);
+
+    float v_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float zp_sum = 0.0f;
+    for (int g = 0; g < G; ++g) {
+        const float vsr = __half2float(v_s_row[g]);
+        zp_sum += __half2float(v_zp[g]);
+        const uint8_t* vrow = v_packed + size_t(g) * L.v_row_bytes;
+        if constexpr (V_BITS == 2) {
+            const uint8_t vp = vrow[lane];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v_acc[i] += float((vp >> (i * 2)) & 0x3u) * vsr;
+            }
+        } else {
+            const uint16_t vp = reinterpret_cast<const uint16_t*>(vrow)[lane];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v_acc[i] += float((vp >> (i * 4)) & 0xFu) * vsr;
+            }
+        }
+    }
+    const float inv_g = 1.0f / float(G);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v_acc[i] = __half2float(v_s_col[lane * 4 + i]) * (v_acc[i] + zp_sum) * inv_g;
+    }
+    kvarn::fwht_warp<D>(v_acc, lane);
+    const int kvd = n_kv_heads * D;
+    const size_t out_off = size_t(pid) * size_t(kvd) + size_t(hk) * 128ULL + size_t(lane * 4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        page_vals[out_off + size_t(i)] = __float2half(v_acc[i]);
+    }
+}
+
+void launch_mg_kvarn_reconstruct_page_vals(
+    const uint8_t* kvarn_tiles, size_t tile_bytes,
+    const int32_t* d_page_table, __half* page_vals,
+    int n_pages, int n_kv_heads, int v_bits, cudaStream_t stream)
+{
+    if (n_pages <= 0 || n_kv_heads <= 0 || kvarn_tiles == nullptr ||
+        d_page_table == nullptr || page_vals == nullptr) return;
+    dim3 grid(n_pages, n_kv_heads);
+    if (v_bits == 2) {
+        mg_kvarn_reconstruct_page_vals_kernel<2><<<grid, 32, 0, stream>>>(
+            kvarn_tiles, tile_bytes, d_page_table, page_vals, n_pages, n_kv_heads);
+    } else {
+        mg_kvarn_reconstruct_page_vals_kernel<4><<<grid, 32, 0, stream>>>(
+            kvarn_tiles, tile_bytes, d_page_table, page_vals, n_pages, n_kv_heads);
+    }
 }
 
 __global__ __launch_bounds__(256)
@@ -4259,6 +4454,8 @@ void mg_dosa_score_pages_kernel(
     const __half* __restrict__ page_keys,
     const int32_t* __restrict__ d_page_table,
     float* __restrict__ d_scores,
+    uint8_t* __restrict__ d_coh,
+    float wavefront_tau,
     int past_len, const int32_t* __restrict__ d_past_len,
     int M, int n_kv_heads, int topk)
 {
@@ -4278,7 +4475,10 @@ void mg_dosa_score_pages_kernel(
         const float4 q1 = *reinterpret_cast<const float4*>(d_q_fold + size_t(lane) * 8ULL + 4ULL);
         for (int p = warp_g; p < n_pages; p += total_warps) {
             if (p == 0 || p >= n_pages - local_pages) {
-                if (lane == 0) d_scores[p] = 1e30f;
+                if (lane == 0) {
+                    d_scores[p] = 1e30f;
+                    if (d_coh != nullptr) d_coh[p] = 0u;
+                }
                 continue;
             }
             const int pid = d_page_table[p];
@@ -4295,6 +4495,35 @@ void mg_dosa_score_pages_kernel(
                 s += __shfl_xor_sync(0xffffffffu, s, off);
             }
             if (lane == 0) d_scores[p] = s;
+            if (d_coh != nullptr) {
+                if (p <= 1) {
+                    if (lane == 0) d_coh[p] = 0u;
+                } else {
+                    const int prev_pid = d_page_table[p - 1];
+                    const uint4 pp = *reinterpret_cast<const uint4*>(
+                        page_keys + size_t(prev_pid) * 256ULL + size_t(lane) * 8ULL);
+                    const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&pp.x));
+                    const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&pp.y));
+                    const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&pp.z));
+                    const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&pp.w));
+                    float dot_ab = fmaf(f0.x, g0.x, fmaf(f0.y, g0.y, fmaf(f1.x, g1.x, fmaf(f1.y, g1.y,
+                                   fmaf(f2.x, g2.x, fmaf(f2.y, g2.y, fmaf(f3.x, g3.x, f3.y * g3.y)))))));
+                    float na = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y,
+                               fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, f3.y * f3.y)))))));
+                    float nb = fmaf(g0.x, g0.x, fmaf(g0.y, g0.y, fmaf(g1.x, g1.x, fmaf(g1.y, g1.y,
+                               fmaf(g2.x, g2.x, fmaf(g2.y, g2.y, fmaf(g3.x, g3.x, g3.y * g3.y)))))));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot_ab += __shfl_xor_sync(0xffffffffu, dot_ab, off);
+                        na     += __shfl_xor_sync(0xffffffffu, na, off);
+                        nb     += __shfl_xor_sync(0xffffffffu, nb, off);
+                    }
+                    if (lane == 0) {
+                        const float cos_val = dot_ab * rsqrtf(na * nb + 1e-12f);
+                        d_coh[p] = (cos_val >= wavefront_tau) ? 1u : 0u;
+                    }
+                }
+            }
         }
         return;
     }
@@ -4302,35 +4531,72 @@ void mg_dosa_score_pages_kernel(
     const int kvd = n_kv_heads * 128;
     for (int p = warp_g; p < n_pages; p += total_warps) {
         if (p == 0 || p >= n_pages - local_pages) {
-            if (lane == 0) d_scores[p] = 1e30f;
+            if (lane == 0) {
+                d_scores[p] = 1e30f;
+                if (d_coh != nullptr) d_coh[p] = 0u;
+            }
             continue;
         }
         const int pid = d_page_table[p];
         const __half* pk_base = page_keys + size_t(pid) * size_t(kvd);
+        const __half* prev_base = (d_coh != nullptr && p > 1)
+            ? (page_keys + size_t(d_page_table[p - 1]) * size_t(kvd))
+            : nullptr;
         float s = 0.0f;
+        float dot_ab = 0.0f, na = 0.0f, nb = 0.0f;
         for (int hk = 0; hk < n_kv_heads; ++hk) {
             const float4 qv = *reinterpret_cast<const float4*>(d_q_fold + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
             const uint2 pk2 = *reinterpret_cast<const uint2*>(pk_base + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
             const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pk2.x));
             const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pk2.y));
             s = fmaf(qv.x, f0.x, fmaf(qv.y, f0.y, fmaf(qv.z, f1.x, fmaf(qv.w, f1.y, s))));
+            if (prev_base != nullptr) {
+                const uint2 pp2 = *reinterpret_cast<const uint2*>(prev_base + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
+                const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&pp2.x));
+                const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&pp2.y));
+                dot_ab = fmaf(f0.x, g0.x, fmaf(f0.y, g0.y, fmaf(f1.x, g1.x, fmaf(f1.y, g1.y, dot_ab))));
+                na     = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, na))));
+                nb     = fmaf(g0.x, g0.x, fmaf(g0.y, g0.y, fmaf(g1.x, g1.x, fmaf(g1.y, g1.y, nb))));
+            }
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             s += __shfl_xor_sync(0xffffffffu, s, off);
+            if (prev_base != nullptr) {
+                dot_ab += __shfl_xor_sync(0xffffffffu, dot_ab, off);
+                na     += __shfl_xor_sync(0xffffffffu, na, off);
+                nb     += __shfl_xor_sync(0xffffffffu, nb, off);
+            }
         }
-        if (lane == 0) d_scores[p] = s;
+        if (lane == 0) {
+            d_scores[p] = s;
+            if (d_coh != nullptr) {
+                if (prev_base == nullptr) {
+                    d_coh[p] = 0u;
+                } else {
+                    const float cos_val = dot_ab * rsqrtf(na * nb + 1e-12f);
+                    d_coh[p] = (cos_val >= wavefront_tau) ? 1u : 0u;
+                }
+            }
+        }
     }
 }
 
 __global__ __launch_bounds__(256)
 void mg_dosa_select_topk_kernel(
     const float* __restrict__ d_scores,
+    const uint8_t* __restrict__ d_coh,
+    const __half* __restrict__ page_keys,
+    const __half* __restrict__ page_vals,
     const int32_t* __restrict__ d_page_table,
     int32_t* __restrict__ d_out_page_table,
     int32_t* __restrict__ d_out_eff_past_len,
+    float* __restrict__ d_ff_k,
+    float* __restrict__ d_ff_v,
+    float* __restrict__ d_ff_bias,
     int past_len, const int32_t* __restrict__ d_past_len,
-    int M, int topk)
+    int M, int n_kv_heads, int topk,
+    int enable_wavefront, int enable_adaptive_k, int min_k, int enable_far_field)
 {
     const int cur_past = d_past_len ? *d_past_len : past_len;
     const int total_tok = cur_past + M;
@@ -4341,49 +4607,151 @@ void mg_dosa_select_topk_kernel(
         for (int p = tid; p < n_pages; p += 256) {
             d_out_page_table[p] = d_page_table[p];
         }
-        if (tid == 0 && d_out_eff_past_len != nullptr) {
-            *d_out_eff_past_len = cur_past;
+        if (tid == 0) {
+            if (d_out_eff_past_len != nullptr) *d_out_eff_past_len = cur_past;
+            if (d_ff_bias != nullptr) *d_ff_bias = -1e30f;
         }
         return;
     }
 
     const int n_cap = (n_pages <= 8192) ? n_pages : 8192;
     __shared__ float s_scores[8192];
+    __shared__ uint32_t s_pruned_mask[256];
     __shared__ float s_min_w[8];
     __shared__ float s_max_w[8];
+    __shared__ float s_z_w[8];
+    __shared__ float s_wz_w[8];
     __shared__ int s_cnt_w[8];
     __shared__ int s_eq_w[8];
 
     float lmin = 1e20f, lmax = -1e20f;
+    int lpinned = 0;
     for (int p = tid; p < n_cap; p += 256) {
         const float v = d_scores[p];
         s_scores[p] = v;
         if (v < 1e29f) {
             lmin = fminf(lmin, v);
             lmax = fmaxf(lmax, v);
+        } else {
+            ++lpinned;
         }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, off));
         lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
+        lpinned += __shfl_xor_sync(0xffffffffu, lpinned, off);
     }
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    if (lane == 0) { s_min_w[wid] = lmin; s_max_w[wid] = lmax; }
+    if (lane == 0) {
+        s_min_w[wid] = lmin;
+        s_max_w[wid] = lmax;
+        s_cnt_w[wid] = lpinned;
+    }
     __syncthreads();
     if (tid == 0) {
         float gmin = s_min_w[0], gmax = s_max_w[0];
+        int tot_pinned = s_cnt_w[0];
         for (int w = 1; w < 8; ++w) {
             gmin = fminf(gmin, s_min_w[w]);
             gmax = fmaxf(gmax, s_max_w[w]);
+            tot_pinned += s_cnt_w[w];
         }
         s_min_w[0] = gmin;
         s_max_w[0] = gmax;
+        s_cnt_w[0] = tot_pinned;
     }
     __syncthreads();
 
-    float lo = s_min_w[0], hi = s_max_w[0];
+    const float gmin = s_min_w[0];
+    const float gmax = s_max_w[0];
+    const int n_pinned = s_cnt_w[0];
+
+    // 1. Coherence-Gated Wavefront Expansion (2-hop symmetric decay along coherent NoPE spans).
+    if (enable_wavefront && d_coh != nullptr && gmin < gmax) {
+        constexpr float kAlpha1 = 0.92f;
+        constexpr float kAlpha2 = 0.85f;
+        for (int p = tid; p < n_cap; p += 256) {
+            float v = d_scores[p];
+            if (v < 1e29f) {
+                if (p >= 1 && d_coh[p] != 0u) {
+                    const float s1 = d_scores[p - 1];
+                    if (s1 < 1e29f) {
+                        v = fmaxf(v, gmin + kAlpha1 * (s1 - gmin));
+                    }
+                    if (p >= 2 && d_coh[p - 1] != 0u) {
+                        const float s2 = d_scores[p - 2];
+                        if (s2 < 1e29f) {
+                            v = fmaxf(v, gmin + kAlpha2 * (s2 - gmin));
+                        }
+                    }
+                }
+                if (p + 1 < n_cap && d_coh[p + 1] != 0u) {
+                    const float s1 = d_scores[p + 1];
+                    if (s1 < 1e29f) {
+                        v = fmaxf(v, gmin + kAlpha1 * (s1 - gmin));
+                    }
+                    if (p + 2 < n_cap && d_coh[p + 2] != 0u) {
+                        const float s2 = d_scores[p + 2];
+                        if (s2 < 1e29f) {
+                            v = fmaxf(v, gmin + kAlpha2 * (s2 - gmin));
+                        }
+                    }
+                }
+                s_scores[p] = v;
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Thermodynamic Entropy-Adaptive K_dyn: H = ln(Z) - W_z / Z.
+    int eff_topk = topk;
+    if (enable_adaptive_k && n_kv_heads > 0 && gmin < gmax) {
+        const float temp_scale = 1.0f / (float(n_kv_heads) * 11.313708498984761f);
+        float lz = 0.0f, lwz = 0.0f;
+        for (int p = tid; p < n_cap; p += 256) {
+            const float v = s_scores[p];
+            if (v < 1e29f) {
+                const float z = (v - gmax) * temp_scale;
+                const float w = expf(z);
+                lz  += w;
+                lwz += w * z;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            lz  += __shfl_xor_sync(0xffffffffu, lz, off);
+            lwz += __shfl_xor_sync(0xffffffffu, lwz, off);
+        }
+        if (lane == 0) {
+            s_z_w[wid]  = lz;
+            s_wz_w[wid] = lwz;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float Z = 0.0f, WZ = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                Z  += s_z_w[w];
+                WZ += s_wz_w[w];
+            }
+            int k_dyn = topk;
+            if (Z > 1e-12f) {
+                const float H = fmaxf(0.0f, logf(Z) - (WZ / Z));
+                const float eff_support = expf(fminf(H, 12.0f));
+                const int eff_min = min(topk, max(min_k, n_pinned + 1));
+                k_dyn = int(ceilf(2.2f * eff_support)) + n_pinned;
+                if (k_dyn < eff_min) k_dyn = eff_min;
+                if (k_dyn > topk) k_dyn = topk;
+            }
+            s_cnt_w[0] = k_dyn;
+        }
+        __syncthreads();
+        eff_topk = s_cnt_w[0];
+    }
+
+    float lo = gmin, hi = gmax;
     for (int it = 0; it < 18; ++it) {
         const float mid = 0.5f * (lo + hi);
         int lcnt = 0;
@@ -4399,7 +4767,7 @@ void mg_dosa_select_topk_kernel(
         int tot = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_cnt_w[w];
-        if (tot >= topk) lo = mid;
+        if (tot >= eff_topk) lo = mid;
         else hi = mid;
         __syncthreads();
     }
@@ -4439,25 +4807,65 @@ void mg_dosa_select_topk_kernel(
     }
     const int gt_off = w_gt_off + (gt_scan - my_gt);
     const int eq_off = w_eq_off + (eq_scan - my_eq);
-    const int eq_budget = (topk > tot_gt) ? (topk - tot_gt) : 0;
+    const int eq_budget = (eff_topk > tot_gt) ? (eff_topk - tot_gt) : 0;
     const int prev_eq_keep = (eq_off < eq_budget) ? eq_off : eq_budget;
     const int rem_eq = eq_budget - prev_eq_keep;
     const int my_eq_keep = (my_eq < rem_eq) ? my_eq : rem_eq;
 
     int out_idx = gt_off + prev_eq_keep;
     int eq_seen = 0;
-    for (int i = 0; i < len && out_idx < topk; ++i) {
+    uint32_t kept_mask = 0u;
+    for (int i = 0; i < len; ++i) {
         const bool is_gt = ((gt_mask >> i) & 1u) != 0u;
         const bool is_eq = ((eq_mask >> i) & 1u) != 0u;
-        if (is_gt || (is_eq && eq_seen < my_eq_keep)) {
+        if (out_idx < eff_topk && (is_gt || (is_eq && eq_seen < my_eq_keep))) {
             d_out_page_table[out_idx++] = d_page_table[p_beg + i];
+            kept_mask |= (1u << i);
         }
         if (is_eq) ++eq_seen;
     }
+    const uint32_t valid_mask = (len == 32) ? 0xFFFFFFFFu : ((len > 0) ? ((1u << len) - 1u) : 0u);
+    s_pruned_mask[tid] = (~kept_mask) & valid_mask;
 
     if (tid == 0 && d_out_eff_past_len != nullptr) {
-        const int kept = min(topk, tot_gt + tot_eq);
+        const int kept = min(eff_topk, tot_gt + tot_eq);
         *d_out_eff_past_len = (kept << 7) + (total_tok & 127) - M;
+    }
+
+    // 3. Fused Damped Far-Field Background Multipole over pruned pages (100% coalesced across kvd).
+    if (enable_far_field && d_ff_k != nullptr && d_ff_v != nullptr && d_ff_bias != nullptr &&
+        page_keys != nullptr && page_vals != nullptr && n_kv_heads > 0) {
+        __syncthreads();
+        const int kvd = n_kv_heads * 128;
+        for (int d = tid; d < kvd; d += 256) {
+            float acc_k = 0.0f;
+            float acc_v = 0.0f;
+            int n_pruned = 0;
+            for (int blk = 0; blk < 256; ++blk) {
+                uint32_t pm = s_pruned_mask[blk];
+                if (pm == 0u) continue;
+                const int base_p = blk * chunk;
+                while (pm != 0u) {
+                    const int bit = __ffs(static_cast<int>(pm)) - 1;
+                    pm &= (pm - 1u);
+                    const int pid = d_page_table[base_p + bit];
+                    const size_t off = size_t(pid) * size_t(kvd) + size_t(d);
+                    acc_k += __half2float(page_keys[off]);
+                    acc_v += __half2float(page_vals[off]);
+                    ++n_pruned;
+                }
+            }
+            if (n_pruned > 0) {
+                const float inv = 1.0f / float(n_pruned);
+                d_ff_k[d] = acc_k * inv;
+                d_ff_v[d] = acc_v * inv;
+                if (d == 0) *d_ff_bias = 0.25f * logf(float(n_pruned) * 128.0f);
+            } else if (d == 0) {
+                *d_ff_bias = -1e30f;
+            }
+        }
+    } else if (tid == 0 && d_ff_bias != nullptr) {
+        *d_ff_bias = -1e30f;
     }
 }
 
@@ -4466,7 +4874,7 @@ void launch_mg_kv_store_kvarn(
     __half* k_tail, __half* v_tail, __half* kv_f16_scratch, float* rot_scratch,
     uint8_t* kvarn_tiles, size_t tile_bytes, const int32_t* h_page_table,
     int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
-    const int32_t* d_past_len, __half* page_keys)
+    const int32_t* d_past_len, __half* page_keys, __half* page_vals)
 {
     if (M <= 0) return;
     if (d_past_len != nullptr) {
@@ -4503,9 +4911,11 @@ void launch_mg_kv_store_kvarn(
                     v_f16 + static_cast<size_t>(offset) * kvd,
                     kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
             }
-            if (page_keys != nullptr) {
+            if (page_keys != nullptr || page_vals != nullptr) {
                 mg_kvarn_page_summary_kernel<<<n_kv_heads, 128, 0, stream>>>(
-                    k_f16 + static_cast<size_t>(offset) * kvd, page_keys, pid, n_kv_heads);
+                    k_f16 + static_cast<size_t>(offset) * kvd, page_keys,
+                    v_f16 + static_cast<size_t>(offset) * kvd, page_vals,
+                    pid, n_kv_heads);
             }
         } else {
             mg_copy_kv_f16_kernel<<<(n_elems + 255) / 256, 256, 0, stream>>>(
@@ -4523,9 +4933,9 @@ void launch_mg_kv_store_kvarn(
                     kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __half><<<dim3(1, n_kv_heads), 256, 0, stream>>>(
                         k_tail, v_tail, kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
                 }
-                if (page_keys != nullptr) {
+                if (page_keys != nullptr || page_vals != nullptr) {
                     mg_kvarn_page_summary_kernel<<<n_kv_heads, 128, 0, stream>>>(
-                        k_tail, page_keys, pid, n_kv_heads);
+                        k_tail, page_keys, v_tail, page_vals, pid, n_kv_heads);
                 }
             }
         }
@@ -4585,7 +4995,7 @@ void launch_mg_kv_store_batched_kvarn(
     int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
     const int* h_batch_slots, const int* h_batch_pos,
     const int32_t* const* h_slot_page_tables,
-    __half* page_keys)
+    __half* page_keys, __half* page_vals)
 {
     if (M <= 0) return;
     mg_kv_norm_to_f16_batched_tail_kernel<<<dim3(M, n_kv_heads), 32, 0, stream>>>(
@@ -4610,9 +5020,9 @@ void launch_mg_kv_store_batched_kvarn(
                 kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __half><<<dim3(1, n_kv_heads), 256, 0, stream>>>(
                     kt, vt, kvd, 128, rot_scratch, kvarn_tiles, tile_stride, tile_bytes, pid, use_pp);
             }
-            if (page_keys != nullptr) {
+            if (page_keys != nullptr || page_vals != nullptr) {
                 mg_kvarn_page_summary_kernel<<<n_kv_heads, 128, 0, stream>>>(
-                    kt, page_keys, pid, n_kv_heads);
+                    kt, page_keys, vt, page_vals, pid, n_kv_heads);
             }
         }
     }
@@ -4712,7 +5122,10 @@ void mg_dosa_score_pages_batched_kernel(
     const int32_t* __restrict__ d_page_table_all, int page_table_stride,
     const int32_t* __restrict__ d_batch_slots,
     const int32_t* __restrict__ d_batch_pos,
-    float* __restrict__ d_scores_all, int out_pt_stride,
+    float* __restrict__ d_scores_all,
+    uint8_t* __restrict__ d_coh_all,
+    float wavefront_tau,
+    int out_pt_stride,
     int n_kv_heads, int topk)
 {
     const int m = int(blockIdx.y);
@@ -4725,6 +5138,7 @@ void mg_dosa_score_pages_batched_kernel(
     const int kvd = n_kv_heads * 128;
     const float* d_q_fold = d_q_fold_all + size_t(m) * size_t(kvd);
     float* d_scores = d_scores_all + size_t(m) * size_t(out_pt_stride);
+    uint8_t* d_coh = (d_coh_all != nullptr) ? (d_coh_all + size_t(m) * size_t(out_pt_stride)) : nullptr;
 
     const int wid = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
@@ -4737,7 +5151,10 @@ void mg_dosa_score_pages_batched_kernel(
         const float4 q1 = *reinterpret_cast<const float4*>(d_q_fold + size_t(lane) * 8ULL + 4ULL);
         for (int p = warp_g; p < n_pages; p += total_warps) {
             if (p == 0 || p >= n_pages - local_pages) {
-                if (lane == 0) d_scores[p] = 1e30f;
+                if (lane == 0) {
+                    d_scores[p] = 1e30f;
+                    if (d_coh != nullptr) d_coh[p] = 0u;
+                }
                 continue;
             }
             const int pid = d_page_table[p];
@@ -4754,42 +5171,108 @@ void mg_dosa_score_pages_batched_kernel(
                 s += __shfl_xor_sync(0xffffffffu, s, off);
             }
             if (lane == 0) d_scores[p] = s;
+            if (d_coh != nullptr) {
+                if (p <= 1) {
+                    if (lane == 0) d_coh[p] = 0u;
+                } else {
+                    const int prev_pid = d_page_table[p - 1];
+                    const uint4 pp = *reinterpret_cast<const uint4*>(
+                        page_keys + size_t(prev_pid) * 256ULL + size_t(lane) * 8ULL);
+                    const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&pp.x));
+                    const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&pp.y));
+                    const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&pp.z));
+                    const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&pp.w));
+                    float dot_ab = fmaf(f0.x, g0.x, fmaf(f0.y, g0.y, fmaf(f1.x, g1.x, fmaf(f1.y, g1.y,
+                                   fmaf(f2.x, g2.x, fmaf(f2.y, g2.y, fmaf(f3.x, g3.x, f3.y * g3.y)))))));
+                    float na = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y,
+                               fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, f3.y * f3.y)))))));
+                    float nb = fmaf(g0.x, g0.x, fmaf(g0.y, g0.y, fmaf(g1.x, g1.x, fmaf(g1.y, g1.y,
+                               fmaf(g2.x, g2.x, fmaf(g2.y, g2.y, fmaf(g3.x, g3.x, g3.y * g3.y)))))));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot_ab += __shfl_xor_sync(0xffffffffu, dot_ab, off);
+                        na     += __shfl_xor_sync(0xffffffffu, na, off);
+                        nb     += __shfl_xor_sync(0xffffffffu, nb, off);
+                    }
+                    if (lane == 0) {
+                        const float cos_val = dot_ab * rsqrtf(na * nb + 1e-12f);
+                        d_coh[p] = (cos_val >= wavefront_tau) ? 1u : 0u;
+                    }
+                }
+            }
         }
         return;
     }
 
     for (int p = warp_g; p < n_pages; p += total_warps) {
         if (p == 0 || p >= n_pages - local_pages) {
-            if (lane == 0) d_scores[p] = 1e30f;
+            if (lane == 0) {
+                d_scores[p] = 1e30f;
+                if (d_coh != nullptr) d_coh[p] = 0u;
+            }
             continue;
         }
         const int pid = d_page_table[p];
         const __half* pk_base = page_keys + size_t(pid) * size_t(kvd);
+        const __half* prev_base = (d_coh != nullptr && p > 1)
+            ? (page_keys + size_t(d_page_table[p - 1]) * size_t(kvd))
+            : nullptr;
         float s = 0.0f;
+        float dot_ab = 0.0f, na = 0.0f, nb = 0.0f;
         for (int hk = 0; hk < n_kv_heads; ++hk) {
             const float4 qv = *reinterpret_cast<const float4*>(d_q_fold + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
             const uint2 pk2 = *reinterpret_cast<const uint2*>(pk_base + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
             const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pk2.x));
             const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pk2.y));
             s = fmaf(qv.x, f0.x, fmaf(qv.y, f0.y, fmaf(qv.z, f1.x, fmaf(qv.w, f1.y, s))));
+            if (prev_base != nullptr) {
+                const uint2 pp2 = *reinterpret_cast<const uint2*>(prev_base + size_t(hk) * 128ULL + size_t(lane) * 4ULL);
+                const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&pp2.x));
+                const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&pp2.y));
+                dot_ab = fmaf(f0.x, g0.x, fmaf(f0.y, g0.y, fmaf(f1.x, g1.x, fmaf(f1.y, g1.y, dot_ab))));
+                na     = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, na))));
+                nb     = fmaf(g0.x, g0.x, fmaf(g0.y, g0.y, fmaf(g1.x, g1.x, fmaf(g1.y, g1.y, nb))));
+            }
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             s += __shfl_xor_sync(0xffffffffu, s, off);
+            if (prev_base != nullptr) {
+                dot_ab += __shfl_xor_sync(0xffffffffu, dot_ab, off);
+                na     += __shfl_xor_sync(0xffffffffu, na, off);
+                nb     += __shfl_xor_sync(0xffffffffu, nb, off);
+            }
         }
-        if (lane == 0) d_scores[p] = s;
+        if (lane == 0) {
+            d_scores[p] = s;
+            if (d_coh != nullptr) {
+                if (prev_base == nullptr) {
+                    d_coh[p] = 0u;
+                } else {
+                    const float cos_val = dot_ab * rsqrtf(na * nb + 1e-12f);
+                    d_coh[p] = (cos_val >= wavefront_tau) ? 1u : 0u;
+                }
+            }
+        }
     }
 }
 
 __global__ __launch_bounds__(256)
 void mg_dosa_select_topk_batched_kernel(
     const float* __restrict__ d_scores_all,
+    const uint8_t* __restrict__ d_coh_all,
+    const __half* __restrict__ page_keys,
+    const __half* __restrict__ page_vals,
     const int32_t* __restrict__ d_page_table_all, int page_table_stride,
     const int32_t* __restrict__ d_batch_slots,
     const int32_t* __restrict__ d_batch_pos,
     int32_t* __restrict__ d_out_page_table_all, int out_pt_stride,
     int32_t* __restrict__ d_out_eff_pos,
-    int topk)
+    float* __restrict__ d_ff_k_all,
+    float* __restrict__ d_ff_v_all,
+    float* __restrict__ d_ff_bias_all,
+    int n_kv_heads, int topk,
+    int enable_wavefront, int enable_adaptive_k, int min_k, int enable_far_field)
 {
     const int m = int(blockIdx.y);
     const int pos = d_batch_pos[m];
@@ -4804,48 +5287,153 @@ void mg_dosa_select_topk_batched_kernel(
         for (int p = tid; p < n_pages; p += 256) {
             d_out_page_table[p] = d_page_table[p];
         }
-        if (tid == 0) d_out_eff_pos[m] = pos;
+        if (tid == 0) {
+            d_out_eff_pos[m] = pos;
+            if (d_ff_bias_all != nullptr) d_ff_bias_all[m] = -1e30f;
+        }
         return;
     }
 
     const float* d_scores = d_scores_all + size_t(m) * size_t(out_pt_stride);
+    const uint8_t* d_coh = (d_coh_all != nullptr) ? (d_coh_all + size_t(m) * size_t(out_pt_stride)) : nullptr;
     const int n_cap = (n_pages <= 8192) ? n_pages : 8192;
     __shared__ float s_scores[8192];
+    __shared__ uint32_t s_pruned_mask[256];
     __shared__ float s_min_w[8];
     __shared__ float s_max_w[8];
+    __shared__ float s_z_w[8];
+    __shared__ float s_wz_w[8];
     __shared__ int s_cnt_w[8];
     __shared__ int s_eq_w[8];
 
     float lmin = 1e20f, lmax = -1e20f;
+    int lpinned = 0;
     for (int p = tid; p < n_cap; p += 256) {
         const float v = d_scores[p];
         s_scores[p] = v;
         if (v < 1e29f) {
             lmin = fminf(lmin, v);
             lmax = fmaxf(lmax, v);
+        } else {
+            ++lpinned;
         }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, off));
         lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
+        lpinned += __shfl_xor_sync(0xffffffffu, lpinned, off);
     }
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    if (lane == 0) { s_min_w[wid] = lmin; s_max_w[wid] = lmax; }
+    if (lane == 0) {
+        s_min_w[wid] = lmin;
+        s_max_w[wid] = lmax;
+        s_cnt_w[wid] = lpinned;
+    }
     __syncthreads();
     if (tid == 0) {
         float gmin = s_min_w[0], gmax = s_max_w[0];
+        int tot_pinned = s_cnt_w[0];
         for (int w = 1; w < 8; ++w) {
             gmin = fminf(gmin, s_min_w[w]);
             gmax = fmaxf(gmax, s_max_w[w]);
+            tot_pinned += s_cnt_w[w];
         }
         s_min_w[0] = gmin;
         s_max_w[0] = gmax;
+        s_cnt_w[0] = tot_pinned;
     }
     __syncthreads();
 
-    float lo = s_min_w[0], hi = s_max_w[0];
+    const float gmin = s_min_w[0];
+    const float gmax = s_max_w[0];
+    const int n_pinned = s_cnt_w[0];
+
+    // 1. Coherence-Gated Wavefront Expansion
+    if (enable_wavefront && d_coh != nullptr && gmin < gmax) {
+        constexpr float kAlpha1 = 0.92f;
+        constexpr float kAlpha2 = 0.85f;
+        for (int p = tid; p < n_cap; p += 256) {
+            float v = d_scores[p];
+            if (v < 1e29f) {
+                if (p >= 1 && d_coh[p] != 0u) {
+                    const float s1 = d_scores[p - 1];
+                    if (s1 < 1e29f) {
+                        v = fmaxf(v, gmin + kAlpha1 * (s1 - gmin));
+                    }
+                    if (p >= 2 && d_coh[p - 1] != 0u) {
+                        const float s2 = d_scores[p - 2];
+                        if (s2 < 1e29f) {
+                            v = fmaxf(v, gmin + kAlpha2 * (s2 - gmin));
+                        }
+                    }
+                }
+                if (p + 1 < n_cap && d_coh[p + 1] != 0u) {
+                    const float s1 = d_scores[p + 1];
+                    if (s1 < 1e29f) {
+                        v = fmaxf(v, gmin + kAlpha1 * (s1 - gmin));
+                    }
+                    if (p + 2 < n_cap && d_coh[p + 2] != 0u) {
+                        const float s2 = d_scores[p + 2];
+                        if (s2 < 1e29f) {
+                            v = fmaxf(v, gmin + kAlpha2 * (s2 - gmin));
+                        }
+                    }
+                }
+                s_scores[p] = v;
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Thermodynamic Entropy-Adaptive K_dyn
+    int eff_topk = topk;
+    if (enable_adaptive_k && n_kv_heads > 0 && gmin < gmax) {
+        const float temp_scale = 1.0f / (float(n_kv_heads) * 11.313708498984761f);
+        float lz = 0.0f, lwz = 0.0f;
+        for (int p = tid; p < n_cap; p += 256) {
+            const float v = s_scores[p];
+            if (v < 1e29f) {
+                const float z = (v - gmax) * temp_scale;
+                const float w = expf(z);
+                lz  += w;
+                lwz += w * z;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            lz  += __shfl_xor_sync(0xffffffffu, lz, off);
+            lwz += __shfl_xor_sync(0xffffffffu, lwz, off);
+        }
+        if (lane == 0) {
+            s_z_w[wid]  = lz;
+            s_wz_w[wid] = lwz;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float Z = 0.0f, WZ = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                Z  += s_z_w[w];
+                WZ += s_wz_w[w];
+            }
+            int k_dyn = topk;
+            if (Z > 1e-12f) {
+                const float H = fmaxf(0.0f, logf(Z) - (WZ / Z));
+                const float eff_support = expf(fminf(H, 12.0f));
+                const int eff_min = min(topk, max(min_k, n_pinned + 1));
+                k_dyn = int(ceilf(2.2f * eff_support)) + n_pinned;
+                if (k_dyn < eff_min) k_dyn = eff_min;
+                if (k_dyn > topk) k_dyn = topk;
+            }
+            s_cnt_w[0] = k_dyn;
+        }
+        __syncthreads();
+        eff_topk = s_cnt_w[0];
+    }
+
+    float lo = gmin, hi = gmax;
     for (int it = 0; it < 18; ++it) {
         const float mid = 0.5f * (lo + hi);
         int lcnt = 0;
@@ -4861,7 +5449,7 @@ void mg_dosa_select_topk_batched_kernel(
         int tot = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_cnt_w[w];
-        if (tot >= topk) lo = mid;
+        if (tot >= eff_topk) lo = mid;
         else hi = mid;
         __syncthreads();
     }
@@ -4899,25 +5487,67 @@ void mg_dosa_select_topk_batched_kernel(
     }
     const int gt_off = w_gt_off + (gt_scan - my_gt);
     const int eq_off = w_eq_off + (eq_scan - my_eq);
-    const int eq_budget = (topk > tot_gt) ? (topk - tot_gt) : 0;
+    const int eq_budget = (eff_topk > tot_gt) ? (eff_topk - tot_gt) : 0;
     const int prev_eq_keep = (eq_off < eq_budget) ? eq_off : eq_budget;
     const int rem_eq = eq_budget - prev_eq_keep;
     const int my_eq_keep = (my_eq < rem_eq) ? my_eq : rem_eq;
 
     int out_idx = gt_off + prev_eq_keep;
     int eq_seen = 0;
-    for (int i = 0; i < len && out_idx < topk; ++i) {
+    uint32_t kept_mask = 0u;
+    for (int i = 0; i < len; ++i) {
         const bool is_gt = ((gt_mask >> i) & 1u) != 0u;
         const bool is_eq = ((eq_mask >> i) & 1u) != 0u;
-        if (is_gt || (is_eq && eq_seen < my_eq_keep)) {
+        if (out_idx < eff_topk && (is_gt || (is_eq && eq_seen < my_eq_keep))) {
             d_out_page_table[out_idx++] = d_page_table[p_beg + i];
+            kept_mask |= (1u << i);
         }
         if (is_eq) ++eq_seen;
     }
+    const uint32_t valid_mask = (len == 32) ? 0xFFFFFFFFu : ((len > 0) ? ((1u << len) - 1u) : 0u);
+    s_pruned_mask[tid] = (~kept_mask) & valid_mask;
 
     if (tid == 0) {
-        const int kept = min(topk, tot_gt + tot_eq);
+        const int kept = min(eff_topk, tot_gt + tot_eq);
         d_out_eff_pos[m] = (kept << 7) + (total_tok & 127) - 1;
+    }
+
+    // 3. Fused Damped Far-Field Background Multipole over pruned pages
+    if (enable_far_field && d_ff_k_all != nullptr && d_ff_v_all != nullptr && d_ff_bias_all != nullptr &&
+        page_keys != nullptr && page_vals != nullptr && n_kv_heads > 0) {
+        __syncthreads();
+        const int kvd = n_kv_heads * 128;
+        float* d_ff_k = d_ff_k_all + size_t(m) * size_t(kvd);
+        float* d_ff_v = d_ff_v_all + size_t(m) * size_t(kvd);
+        for (int d = tid; d < kvd; d += 256) {
+            float acc_k = 0.0f;
+            float acc_v = 0.0f;
+            int n_pruned = 0;
+            for (int blk = 0; blk < 256; ++blk) {
+                uint32_t pm = s_pruned_mask[blk];
+                if (pm == 0u) continue;
+                const int base_p = blk * chunk;
+                while (pm != 0u) {
+                    const int bit = __ffs(static_cast<int>(pm)) - 1;
+                    pm &= (pm - 1u);
+                    const int pid = d_page_table[base_p + bit];
+                    const size_t off = size_t(pid) * size_t(kvd) + size_t(d);
+                    acc_k += __half2float(page_keys[off]);
+                    acc_v += __half2float(page_vals[off]);
+                    ++n_pruned;
+                }
+            }
+            if (n_pruned > 0) {
+                const float inv = 1.0f / float(n_pruned);
+                d_ff_k[d] = acc_k * inv;
+                d_ff_v[d] = acc_v * inv;
+                if (d == 0) d_ff_bias_all[m] = 0.25f * logf(float(n_pruned) * 128.0f);
+            } else if (d == 0) {
+                d_ff_bias_all[m] = -1e30f;
+            }
+        }
+    } else if (tid == 0 && d_ff_bias_all != nullptr) {
+        d_ff_bias_all[m] = -1e30f;
     }
 }
 
@@ -4928,20 +5558,38 @@ void launch_mg_dosa_select_pages_batched(
     int32_t* d_out_page_table_all, int out_pt_stride,
     float* d_q_fold_all, float* d_scores_all, int32_t* d_out_eff_pos,
     int M, int n_q_heads, int n_kv_heads, int topk, int max_pages_hint,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const MgDosaOptions* opts)
 {
     if (M <= 0 || topk <= 0 || n_kv_heads <= 0) return;
+    const bool en_wf = (opts != nullptr && opts->enable_wavefront && opts->d_coh != nullptr);
+    const float wf_tau = (opts != nullptr) ? opts->wavefront_tau : 0.65f;
+    const bool en_ak = (opts != nullptr && opts->enable_adaptive_k);
+    const int min_k = (opts != nullptr && opts->min_k > 0) ? opts->min_k : 48;
+    const bool en_ff = (opts != nullptr && opts->enable_far_field &&
+                        opts->page_vals != nullptr && opts->d_ff_k != nullptr &&
+                        opts->d_ff_v != nullptr && opts->d_ff_bias != nullptr);
+
     mg_dosa_fold_query_batched_kernel<<<dim3(n_kv_heads, M), 256, 0, stream>>>(
         q, page_keys, d_page_table_all, page_table_stride,
         d_batch_slots, d_batch_pos, d_q_fold_all, n_q_heads, n_kv_heads, topk);
     const int score_blks = std::min(128, std::max(1, (max_pages_hint + 7) / 8));
     mg_dosa_score_pages_batched_kernel<<<dim3(score_blks, M), 256, 0, stream>>>(
         d_q_fold_all, page_keys, d_page_table_all, page_table_stride,
-        d_batch_slots, d_batch_pos, d_scores_all, out_pt_stride, n_kv_heads, topk);
+        d_batch_slots, d_batch_pos, d_scores_all,
+        en_wf ? opts->d_coh : nullptr, wf_tau,
+        out_pt_stride, n_kv_heads, topk);
     mg_dosa_select_topk_batched_kernel<<<dim3(1, M), 256, 0, stream>>>(
-        d_scores_all, d_page_table_all, page_table_stride,
+        d_scores_all, en_wf ? opts->d_coh : nullptr,
+        page_keys, en_ff ? opts->page_vals : nullptr,
+        d_page_table_all, page_table_stride,
         d_batch_slots, d_batch_pos, d_out_page_table_all, out_pt_stride,
-        d_out_eff_pos, topk);
+        d_out_eff_pos,
+        en_ff ? opts->d_ff_k : nullptr,
+        en_ff ? opts->d_ff_v : nullptr,
+        (opts != nullptr) ? opts->d_ff_bias : nullptr,
+        n_kv_heads, topk,
+        en_wf ? 1 : 0, en_ak ? 1 : 0, min_k, en_ff ? 1 : 0);
 }
 
 template <int V_BITS>
@@ -4962,7 +5610,10 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_kernel(
     float* __restrict__ d_partial,
     int split_k,
     int n_q_heads,
-    int n_kv_heads)
+    int n_kv_heads,
+    const float* __restrict__ d_ff_k = nullptr,
+    const float* __restrict__ d_ff_v = nullptr,
+    const float* __restrict__ d_ff_bias = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -5156,6 +5807,37 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_kernel(
         }
     }
 
+    if (split_id == 0 && d_ff_k != nullptr && d_ff_v != nullptr && d_ff_bias != nullptr) {
+        const float ff_bias = d_ff_bias[m];
+        if (ff_bias > -1e20f) {
+            const size_t ff_off = (size_t(m) * size_t(n_kv_heads) + size_t(hk)) * D + size_t(lane * 4);
+            float ffk[4], ffv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                ffk[i] = d_ff_k[ff_off + size_t(i)];
+                ffv[i] = d_ff_v[ff_off + size_t(i)];
+            }
+            #pragma unroll
+            for (int pr = 0; pr < 2; ++pr) {
+                float kd = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) kd += q_unrot[pr][i] * ffk[i];
+                kd = warp_reduce_sum32(kd);
+                kd = __shfl_sync(0xFFFFFFFFu, kd, 0) + ff_bias;
+                const float m_new = fmaxf(m_max[pr], kd);
+                const float alpha = (m_max[pr] > -1e20f) ? __expf(m_max[pr] - m_new) : 0.0f;
+                const float prob = __expf(kd - m_new);
+                l_sum[pr] = l_sum[pr] * alpha + prob;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    out_rot[pr][i] *= alpha;
+                    out_unrot[pr][i] = out_unrot[pr][i] * alpha + prob * ffv[i];
+                }
+                m_max[pr] = m_new;
+            }
+        }
+    }
+
     #pragma unroll
     for (int pr = 0; pr < 2; ++pr) {
         const int hq = hk * 16 + warp * 2 + pr;
@@ -5192,7 +5874,10 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
     float* __restrict__ d_partial,
     int split_k,
     int n_q_heads,
-    int n_kv_heads)
+    int n_kv_heads,
+    const float* __restrict__ d_ff_k = nullptr,
+    const float* __restrict__ d_ff_v = nullptr,
+    const float* __restrict__ d_ff_bias = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -5516,6 +6201,36 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
         }
     }
 
+    if (split_id == 0 && d_ff_k != nullptr && d_ff_v != nullptr && d_ff_bias != nullptr) {
+        const float ff_bias = d_ff_bias[m];
+        if (ff_bias > -1e20f) {
+            const size_t ff_off = (size_t(m) * size_t(n_kv_heads) + size_t(hk)) * D + size_t(lane * 4);
+            float ffk[4], ffv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                ffk[i] = d_ff_k[ff_off + size_t(i)];
+                ffv[i] = d_ff_v[ff_off + size_t(i)];
+            }
+            #pragma unroll
+            for (int pr = 0; pr < 4; ++pr) {
+                float kd = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) kd += q_unrot[pr][i] * ffk[i];
+                kd = warp_reduce_sum32(kd);
+                kd = __shfl_sync(0xFFFFFFFFu, kd, 0) + ff_bias;
+                const float m_new = fmaxf(m_final[pr], kd);
+                const float alpha = (m_final[pr] > -1e20f) ? __expf(m_final[pr] - m_new) : 0.0f;
+                const float prob = __expf(kd - m_new);
+                l_final[pr] = l_final[pr] * alpha + prob;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    out_vec[pr][i] = out_vec[pr][i] * alpha + prob * ffv[i];
+                }
+                m_final[pr] = m_new;
+            }
+        }
+    }
+
     #pragma unroll
     for (int pr = 0; pr < 4; ++pr) {
         const int hq = hk * 16 + warp * 4 + pr;
@@ -5543,7 +6258,10 @@ void launch_mg_gqa_attention_batched_kvarn(
     cudaStream_t stream,
     const int32_t* d_eff_pos,
     bool pt_indexed_by_m,
-    int8_t* out_i8, float* out_scale, float* out_sum)
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    const float* d_ff_k,
+    const float* d_ff_v,
+    const float* d_ff_bias)
 {
     if (M <= 0 || d_partial == nullptr) return;
     const int split_k = (M <= 8) ? 16 : 8;
@@ -5555,12 +6273,14 @@ void launch_mg_gqa_attention_batched_kvarn(
             mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel<2><<<grid, 128, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail_base, v_tail_base, tail_slot_stride,
                 d_page_table, page_table_stride, d_batch_pos, d_batch_slots,
-                d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads);
+                d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads,
+                d_ff_k, d_ff_v, d_ff_bias);
         } else {
             mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel<4><<<grid, 128, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail_base, v_tail_base, tail_slot_stride,
                 d_page_table, page_table_stride, d_batch_pos, d_batch_slots,
-                d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads);
+                d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads,
+                d_ff_k, d_ff_v, d_ff_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum);
@@ -5571,12 +6291,14 @@ void launch_mg_gqa_attention_batched_kvarn(
         mg_gqa_attention_d128_batched_gqa16_kvarn_kernel<2><<<grid, 256, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail_base, v_tail_base, tail_slot_stride,
             d_page_table, page_table_stride, d_batch_pos, d_batch_slots,
-            d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads);
+            d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads,
+            d_ff_k, d_ff_v, d_ff_bias);
     } else {
         mg_gqa_attention_d128_batched_gqa16_kvarn_kernel<4><<<grid, 256, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail_base, v_tail_base, tail_slot_stride,
             d_page_table, page_table_stride, d_batch_pos, d_batch_slots,
-            d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads);
+            d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads,
+            d_ff_k, d_ff_v, d_ff_bias);
     }
     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
         d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum);
@@ -5588,18 +6310,36 @@ void launch_mg_dosa_select_pages(
     float* d_q_fold, float* d_scores, int32_t* d_out_eff_past_len,
     int past_len, const int32_t* d_past_len,
     int M, int n_q_heads, int n_kv_heads, int topk,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const MgDosaOptions* opts)
 {
     if (M <= 0 || topk <= 0 || n_kv_heads <= 0) return;
     const int n_pages_hint = (d_past_len != nullptr) ? 8192 : ((past_len + M) >> 7);
     if (d_past_len == nullptr && n_pages_hint <= topk) return;
+    const bool en_wf = (opts != nullptr && opts->enable_wavefront && opts->d_coh != nullptr);
+    const float wf_tau = (opts != nullptr) ? opts->wavefront_tau : 0.65f;
+    const bool en_ak = (opts != nullptr && opts->enable_adaptive_k);
+    const int min_k = (opts != nullptr && opts->min_k > 0) ? opts->min_k : 48;
+    const bool en_ff = (opts != nullptr && opts->enable_far_field &&
+                        opts->page_vals != nullptr && opts->d_ff_k != nullptr &&
+                        opts->d_ff_v != nullptr && opts->d_ff_bias != nullptr);
+
     mg_dosa_fold_query_kernel<<<n_kv_heads, 256, 0, stream>>>(
         q, page_keys, d_page_table, d_q_fold, past_len, d_past_len, M, n_q_heads, n_kv_heads, topk);
     const int score_blks = std::min(256, std::max(1, (n_pages_hint + 7) / 8));
     mg_dosa_score_pages_kernel<<<score_blks, 256, 0, stream>>>(
-        d_q_fold, page_keys, d_page_table, d_scores, past_len, d_past_len, M, n_kv_heads, topk);
+        d_q_fold, page_keys, d_page_table, d_scores,
+        en_wf ? opts->d_coh : nullptr, wf_tau,
+        past_len, d_past_len, M, n_kv_heads, topk);
     mg_dosa_select_topk_kernel<<<1, 256, 0, stream>>>(
-        d_scores, d_page_table, d_out_page_table, d_out_eff_past_len, past_len, d_past_len, M, topk);
+        d_scores, en_wf ? opts->d_coh : nullptr,
+        page_keys, en_ff ? opts->page_vals : nullptr,
+        d_page_table, d_out_page_table, d_out_eff_past_len,
+        en_ff ? opts->d_ff_k : nullptr,
+        en_ff ? opts->d_ff_v : nullptr,
+        (opts != nullptr) ? opts->d_ff_bias : nullptr,
+        past_len, d_past_len, M, n_kv_heads, topk,
+        en_wf ? 1 : 0, en_ak ? 1 : 0, min_k, en_ff ? 1 : 0);
 }
 
 void launch_mg_gqa_attention_kvarn(
@@ -5611,7 +6351,10 @@ void launch_mg_gqa_attention_kvarn(
     __nv_bfloat16* out_bf16, __half* out_f16, const int32_t* d_past_len,
     const uint32_t* d_tree_mask,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    const float* d_kv_logit_bias)
+    const float* d_kv_logit_bias,
+    const float* d_ff_k,
+    const float* d_ff_v,
+    const float* d_ff_bias)
 {
     if (M <= 0) return;
     auto finish_i8_fallback = [&]() {
@@ -5630,12 +6373,14 @@ void launch_mg_gqa_attention_kvarn(
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2, true><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     nullptr, 1, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
-                    gate, out, out_bf16, out_f16, d_kv_logit_bias);
+                    gate, out, out_bf16, out_f16, d_kv_logit_bias,
+                    d_ff_k, d_ff_v, d_ff_bias);
             } else {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4, true><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     nullptr, 1, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
-                    gate, out, out_bf16, out_f16, d_kv_logit_bias);
+                    gate, out, out_bf16, out_f16, d_kv_logit_bias,
+                    d_ff_k, d_ff_v, d_ff_bias);
             }
             finish_i8_fallback();
             return;
@@ -5646,12 +6391,14 @@ void launch_mg_gqa_attention_kvarn(
             mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2, false><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                 d_partial, split_k, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
-                nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         } else {
             mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4, false><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                 d_partial, split_k, past_len, nullptr, M, n_q_heads, n_kv_heads, nullptr,
-                nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -5674,7 +6421,8 @@ void launch_mg_gqa_attention_kvarn(
                 out_i8 ? (out_i8 + q_off) : nullptr,
                 out_scale ? (out_scale + (q_off >> 5)) : nullptr,
                 out_sum ? (out_sum + (q_off >> 5)) : nullptr,
-                d_kv_logit_bias);
+                d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         }
         return;
     }
@@ -5708,12 +6456,14 @@ void launch_mg_gqa_attention_kvarn(
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask,
-                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias,
+                    d_ff_k, d_ff_v, d_ff_bias);
             } else {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask,
-                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias,
+                    d_ff_k, d_ff_v, d_ff_bias);
             }
             mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                 d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -5724,11 +6474,13 @@ void launch_mg_gqa_attention_kvarn(
         if (v_bits == 2) {
             mg_gqa_attention_d128_gqa16_kvarn_kernel<2, true><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask, d_kv_logit_bias);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask, d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         } else {
             mg_gqa_attention_d128_gqa16_kvarn_kernel<4, true><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask, d_kv_logit_bias);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask, d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -5740,11 +6492,13 @@ void launch_mg_gqa_attention_kvarn(
         if (v_bits == 2) {
             mg_gqa_attention_d128_kvarn_kernel<2, true><<<grid, 32, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         } else {
             mg_gqa_attention_d128_kvarn_kernel<4, true><<<grid, 32, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias,
+                d_ff_k, d_ff_v, d_ff_bias);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
@@ -5755,11 +6509,13 @@ void launch_mg_gqa_attention_kvarn(
     if (v_bits == 2) {
         mg_gqa_attention_d128_kvarn_kernel<2, false><<<(warps + 3) / 4, 128, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
+            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias,
+            d_ff_k, d_ff_v, d_ff_bias);
     } else {
         mg_gqa_attention_d128_kvarn_kernel<4, false><<<(warps + 3) / 4, 128, 0, stream>>>(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias);
+            out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads, nullptr, d_kv_logit_bias,
+            d_ff_k, d_ff_v, d_ff_bias);
     }
     finish_i8_fallback();
 }

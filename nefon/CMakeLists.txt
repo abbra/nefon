@@ -202,7 +202,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu tests/test_spinormind_sparse.cu
             tests/test_fixed_frame_kv.cu
             PROPERTIES LANGUAGE HIP)
     endif()
@@ -478,6 +478,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_muse_glimmer PRIVATE nefon_core)
     add_test(NAME muse_glimmer COMMAND test_muse_glimmer)
     set_tests_properties(muse_glimmer PROPERTIES LABELS "gpu")
+
+    add_executable(test_spinormind_sparse tests/test_spinormind_sparse.cu)
+    target_link_libraries(test_spinormind_sparse PRIVATE nefon_core)
+    add_test(NAME spinormind_sparse COMMAND test_spinormind_sparse)
+    set_tests_properties(spinormind_sparse PROPERTIES LABELS "gpu")
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

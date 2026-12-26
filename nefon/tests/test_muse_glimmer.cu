@@ -3148,6 +3148,313 @@ int main() {
         cudaFree(dbslots); cudaFree(dbpos); cudaFree(deff_pos);
     }
 
+    // 28. SpinorMind DoSA++ enhancements: Coherence Wavefront, Entropy-Adaptive K_dyn, Damped Far-Field Multipole + KVarN page_vals reconstruction
+    {
+        const int HQ = 32, HKV = 2, D = 128, QD = HQ * D, KVD = HKV * D;
+
+        // 28a: Coherence-Gated Wavefront Expansion pulls in coherent [21, 22] and stops at incoherent boundary 23
+        {
+            const int n_pages = 80, topk = 24, M = 1;
+            const int past_len = n_pages * 128 + 3 - M;
+            std::vector<float> hq(size_t(M) * QD, 0.0f);
+            for (int h = 0; h < HQ; ++h) hq[size_t(h) * D + 0] = 4.0f;
+
+            std::vector<__half> hpkeys(size_t(n_pages) * KVD, __float2half(0.0f));
+            std::vector<int32_t> hpt(n_pages);
+            for (int p = 0; p < n_pages; ++p) {
+                hpt[p] = p;
+                for (int hk = 0; hk < HKV; ++hk) {
+                    const size_t base = size_t(p) * KVD + size_t(hk) * D;
+                    if (p == 20) {
+                        hpkeys[base + 0] = __float2half(1.5f);
+                        hpkeys[base + 1] = __float2half(3.0f);
+                    } else if (p == 21 || p == 22) {
+                        hpkeys[base + 0] = __float2half(0.05f);
+                        hpkeys[base + 1] = __float2half(3.0f);
+                    } else if (p == 23) {
+                        hpkeys[base + 0] = __float2half(0.05f);
+                        hpkeys[base + 2] = __float2half(3.0f);
+                    } else {
+                        hpkeys[base + 0] = __float2half(0.50f);
+                        hpkeys[base + 3 + (p % 120)] = __float2half(3.0f);
+                    }
+                }
+            }
+
+            float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+            __half* dpk = nullptr;
+            int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr;
+            uint8_t* dcoh = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dpk, hpkeys.size() * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dpt, hpt.size() * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dout_pt, size_t(n_pages) * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dqf, size_t(KVD) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dsc, size_t(n_pages) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dcoh, size_t(n_pages) * sizeof(uint8_t)));
+            HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dpk, hpkeys.data(), hpkeys.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), hpt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            auto has_pid = [](const std::vector<int32_t>& v, int n, int pid) {
+                for (int i = 0; i < n; ++i) if (v[i] == pid) return true;
+                return false;
+            };
+
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                        M, HQ, HKV, topk, stream, nullptr);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<int32_t> pt_base(topk);
+            HF_CUDA_CHECK(cudaMemcpy(pt_base.data(), dout_pt, pt_base.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            if (!has_pid(pt_base, topk, 20) || has_pid(pt_base, topk, 21) || has_pid(pt_base, topk, 22)) {
+                std::fprintf(stderr, "FAIL: Test 28a baseline expected p20 kept & p21/22 pruned\n");
+                return 1;
+            }
+
+            MgDosaOptions wf_opts{};
+            wf_opts.d_coh = dcoh;
+            wf_opts.enable_wavefront = true;
+            wf_opts.wavefront_tau = 0.65f;
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                        M, HQ, HKV, topk, stream, &wf_opts);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<int32_t> pt_wf(topk);
+            HF_CUDA_CHECK(cudaMemcpy(pt_wf.data(), dout_pt, pt_wf.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            if (!has_pid(pt_wf, topk, 20) || !has_pid(pt_wf, topk, 21) || !has_pid(pt_wf, topk, 22) || has_pid(pt_wf, topk, 23)) {
+                std::fprintf(stderr, "FAIL: Test 28a wavefront expected p20/21/22 kept and incoherent p23 pruned\n");
+                return 1;
+            }
+            std::printf("[test_muse_glimmer] SpinorMind 28a Wavefront: base(p21=%d,p22=%d) -> wf(p21=%d,p22=%d,p23=%d)\n",
+                        has_pid(pt_base, topk, 21) ? 1 : 0, has_pid(pt_base, topk, 22) ? 1 : 0,
+                        has_pid(pt_wf, topk, 21) ? 1 : 0, has_pid(pt_wf, topk, 22) ? 1 : 0, has_pid(pt_wf, topk, 23) ? 1 : 0);
+
+            cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+            cudaFree(dqf); cudaFree(dsc); cudaFree(depast); cudaFree(dcoh);
+        }
+
+        // 28b: Thermodynamic Entropy-Adaptive K_dyn shrinks on sharp peaks and opens to full topk on diffuse scores
+        {
+            const int n_pages = 128, topk = 48, min_k = 12, M = 1;
+            const int past_len = n_pages * 128 + 5 - M;
+            std::vector<float> hq(size_t(M) * QD, 0.0f);
+            for (int h = 0; h < HQ; ++h) hq[size_t(h) * D + 0] = 6.0f;
+
+            std::vector<int32_t> hpt(n_pages);
+            std::vector<__half> pk_sharp(size_t(n_pages) * KVD, __float2half(0.0f));
+            std::vector<__half> pk_flat(size_t(n_pages) * KVD, __float2half(0.0f));
+            for (int p = 0; p < n_pages; ++p) {
+                hpt[p] = p;
+                for (int hk = 0; hk < HKV; ++hk) {
+                    const size_t base = size_t(p) * KVD + size_t(hk) * D;
+                    pk_sharp[base + 0] = __float2half((p == 40) ? 25.0f : 0.0f);
+                    pk_flat[base + 0]  = __float2half(1.0f + 0.001f * float(p % 7));
+                }
+            }
+
+            float *dq = nullptr, *dqf = nullptr, *dsc = nullptr;
+            __half* dpk = nullptr;
+            int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dpk, pk_sharp.size() * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dpt, hpt.size() * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dout_pt, size_t(n_pages) * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dqf, size_t(KVD) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dsc, size_t(n_pages) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), hpt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            MgDosaOptions ak_opts{};
+            ak_opts.enable_adaptive_k = true;
+            ak_opts.min_k = min_k;
+
+            HF_CUDA_CHECK(cudaMemcpy(dpk, pk_sharp.data(), pk_sharp.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                        M, HQ, HKV, topk, stream, &ak_opts);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            int32_t ep_sharp = 0;
+            HF_CUDA_CHECK(cudaMemcpy(&ep_sharp, depast, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            const int kept_sharp = (ep_sharp + M) >> 7;
+
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                        M, HQ, HKV, topk, stream, nullptr);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            int32_t ep_fixed = 0;
+            HF_CUDA_CHECK(cudaMemcpy(&ep_fixed, depast, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            const int kept_fixed = (ep_fixed + M) >> 7;
+
+            HF_CUDA_CHECK(cudaMemcpy(dpk, pk_flat.data(), pk_flat.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            launch_mg_dosa_select_pages(dq, dpk, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                        M, HQ, HKV, topk, stream, &ak_opts);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            int32_t ep_flat = 0;
+            HF_CUDA_CHECK(cudaMemcpy(&ep_flat, depast, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            const int kept_flat = (ep_flat + M) >> 7;
+
+            std::printf("[test_muse_glimmer] SpinorMind 28b Adaptive-K: sharp=%d fixed=%d flat=%d (min_k=%d topk=%d)\n",
+                        kept_sharp, kept_fixed, kept_flat, min_k, topk);
+            if (kept_sharp != min_k || kept_fixed != topk || kept_flat != topk) {
+                std::fprintf(stderr, "FAIL: Test 28b Adaptive-K mismatch (sharp=%d fixed=%d flat=%d)\n",
+                             kept_sharp, kept_fixed, kept_flat);
+                return 1;
+            }
+            cudaFree(dq); cudaFree(dpk); cudaFree(dpt); cudaFree(dout_pt);
+            cudaFree(dqf); cudaFree(dsc); cudaFree(depast);
+        }
+
+        // 28c: Damped Far-Field Multipole + KVarN page_vals reconstruction + attention parity
+        {
+            const int n_pages = 32, topk = 12, tail_tok = 7;
+            const int total_tok = n_pages * 128 + tail_tok;
+            const int M = 4;
+            const int past_len = total_tok - M;
+            const auto kl4 = kvarn::KVarNTileLayout::make(D, 4, 4);
+            const size_t tb4 = kl4.tile_bytes;
+
+            std::mt19937 rng28(2828);
+            std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+            std::vector<float> hq(size_t(M) * QD), hk(size_t(total_tok) * KVD), hv(size_t(total_tok) * KVD);
+            std::vector<float> hkn(D, 1.0f), hgate(size_t(M) * QD, 1.0f);
+            for (auto& v : hq) v = ud(rng28);
+            for (auto& v : hk) v = ud(rng28);
+            for (auto& v : hv) v = ud(rng28);
+            for (int t = 128; t < 20 * 128; ++t) {
+                for (int d = 0; d < KVD; ++d) hv[size_t(t) * KVD + size_t(d)] += 0.6f;
+            }
+            std::vector<int32_t> hpt(n_pages);
+            for (int p = 0; p < n_pages; ++p) hpt[p] = p;
+
+            float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dkn = nullptr, *dgate = nullptr, *drot = nullptr;
+            float *dout_base = nullptr, *dout_ff = nullptr, *dpart = nullptr;
+            float *dqf = nullptr, *dsc = nullptr, *dff_k = nullptr, *dff_v = nullptr, *dff_b = nullptr;
+            __half *dk_tail = nullptr, *dv_tail = nullptr, *dkv_scr = nullptr;
+            __half *dpkeys = nullptr, *dpvals = nullptr, *dpvals_rec = nullptr;
+            uint8_t *dtiles = nullptr, *dcoh = nullptr;
+            int32_t *dpt = nullptr, *dout_pt = nullptr, *depast = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dk, hk.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dv, hv.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dkn, hkn.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dgate, hgate.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&drot, 128ULL * KVD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dout_base, hq.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dout_ff, hq.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dpart, 16ULL * HQ * 32ULL * (D + 2) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dqf, size_t(KVD) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dsc, size_t(n_pages) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dff_k, size_t(KVD) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dff_v, size_t(KVD) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dff_b, sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dk_tail, 128ULL * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dv_tail, 128ULL * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dkv_scr, 2ULL * size_t(total_tok) * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dpkeys, size_t(n_pages) * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dpvals, size_t(n_pages) * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dpvals_rec, size_t(n_pages) * KVD * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dtiles, size_t(n_pages) * HKV * tb4));
+            HF_CUDA_CHECK(cudaMalloc(&dcoh, size_t(n_pages)));
+            HF_CUDA_CHECK(cudaMalloc(&dpt, size_t(n_pages) * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dout_pt, size_t(n_pages) * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMalloc(&depast, sizeof(int32_t)));
+
+            HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dkn, hkn.data(), hkn.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dgate, hgate.data(), hgate.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), hpt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            launch_mg_kv_store_kvarn(dk, dv, dkn, dk_tail, dv_tail, dkv_scr, drot, dtiles, tb4,
+                                     hpt.data(), 0, total_tok, HKV, 1e-6f, 4, stream, nullptr, dpkeys, dpvals);
+            launch_mg_kvarn_reconstruct_page_vals(dtiles, tb4, dpt, dpvals_rec, n_pages, HKV, 4, stream);
+
+            MgDosaOptions ff_opts{};
+            ff_opts.d_coh = dcoh;
+            ff_opts.page_vals = dpvals;
+            ff_opts.d_ff_k = dff_k;
+            ff_opts.d_ff_v = dff_v;
+            ff_opts.d_ff_bias = dff_b;
+            ff_opts.enable_wavefront = true;
+            ff_opts.wavefront_tau = 0.65f;
+            ff_opts.enable_adaptive_k = false;
+            ff_opts.enable_far_field = true;
+
+            launch_mg_dosa_select_pages(dq, dpkeys, dpt, dout_pt, dqf, dsc, depast, past_len, nullptr,
+                                        M, HQ, HKV, topk, stream, &ff_opts);
+            const int eff_past = (topk << 7) + (total_tok & 127) - M;
+            launch_mg_gqa_attention_kvarn(dq, dtiles, tb4, dk_tail, dv_tail, dout_pt, dout_base,
+                                          eff_past, M, HQ, HKV, 4, stream, dgate, dpart);
+            launch_mg_gqa_attention_kvarn(dq, dtiles, tb4, dk_tail, dv_tail, dout_pt, dout_ff,
+                                          eff_past, M, HQ, HKV, 4, stream, dgate, dpart,
+                                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                          nullptr, dff_k, dff_v, dff_b);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<__half> hpv(size_t(n_pages) * KVD), hpv_rec(size_t(n_pages) * KVD);
+            HF_CUDA_CHECK(cudaMemcpy(hpv.data(), dpvals, hpv.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hpv_rec.data(), dpvals_rec, hpv_rec.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            float rec_max_err = 0.0f;
+            for (size_t i = 0; i < hpv.size(); ++i) {
+                rec_max_err = std::max(rec_max_err, std::fabs(__half2float(hpv[i]) - __half2float(hpv_rec[i])));
+            }
+
+            std::vector<int32_t> hsel(topk);
+            std::vector<__half> hpk(size_t(n_pages) * KVD);
+            std::vector<float> hff_k(KVD), hff_v(KVD);
+            float hff_b = 0.0f;
+            HF_CUDA_CHECK(cudaMemcpy(hsel.data(), dout_pt, hsel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hpk.data(), dpkeys, hpk.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hff_k.data(), dff_k, hff_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hff_v.data(), dff_v, hff_v.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(&hff_b, dff_b, sizeof(float), cudaMemcpyDeviceToHost));
+
+            std::vector<uint8_t> kept_flag(n_pages, 0);
+            for (int id : hsel) if (id >= 0 && id < n_pages) kept_flag[size_t(id)] = 1;
+            int n_pruned = 0;
+            std::vector<double> ref_k(KVD, 0.0), ref_v(KVD, 0.0);
+            for (int p = 0; p < n_pages; ++p) {
+                if (kept_flag[size_t(p)]) continue;
+                ++n_pruned;
+                for (int d = 0; d < KVD; ++d) {
+                    ref_k[size_t(d)] += __half2float(hpk[size_t(p) * KVD + size_t(d)]);
+                    ref_v[size_t(d)] += __half2float(hpv[size_t(p) * KVD + size_t(d)]);
+                }
+            }
+            const float exp_bias = 0.25f * std::log(float(n_pruned * 128));
+            float ff_k_err = 0.0f, ff_v_err = 0.0f;
+            for (int d = 0; d < KVD; ++d) {
+                ff_k_err = std::max(ff_k_err, std::fabs(hff_k[size_t(d)] - float(ref_k[size_t(d)] / n_pruned)));
+                ff_v_err = std::max(ff_v_err, std::fabs(hff_v[size_t(d)] - float(ref_v[size_t(d)] / n_pruned)));
+            }
+
+            std::vector<float> obase(hq.size()), off(hq.size());
+            HF_CUDA_CHECK(cudaMemcpy(obase.data(), dout_base, obase.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(off.data(), dout_ff, off.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float attn_delta = 0.0f;
+            bool all_finite = true;
+            for (size_t i = 0; i < off.size(); ++i) {
+                if (!std::isfinite(off[i])) { all_finite = false; break; }
+                attn_delta = std::max(attn_delta, std::fabs(off[i] - obase[i]));
+            }
+            std::printf("[test_muse_glimmer] SpinorMind 28c Far-Field: pruned=%d bias=%.4f(exp=%.4f) k_err=%.2e v_err=%.2e rec_err=%.3f attn_delta=%.4f\n",
+                        n_pruned, hff_b, exp_bias, ff_k_err, ff_v_err, rec_max_err, attn_delta);
+            if (!all_finite || n_pruned != (n_pages - topk) ||
+                std::fabs(hff_b - exp_bias) > 1e-4f || ff_k_err > 1e-3f || ff_v_err > 1e-3f ||
+                rec_max_err > 0.08f || attn_delta < 1e-4f) {
+                std::fprintf(stderr, "FAIL: Test 28c Far-Field parity check failed!\n");
+                return 1;
+            }
+
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dgate); cudaFree(drot);
+            cudaFree(dout_base); cudaFree(dout_ff); cudaFree(dpart);
+            cudaFree(dqf); cudaFree(dsc); cudaFree(dff_k); cudaFree(dff_v); cudaFree(dff_b);
+            cudaFree(dk_tail); cudaFree(dv_tail); cudaFree(dkv_scr);
+            cudaFree(dpkeys); cudaFree(dpvals); cudaFree(dpvals_rec);
+            cudaFree(dtiles); cudaFree(dcoh); cudaFree(dpt); cudaFree(dout_pt); cudaFree(depast);
+        }
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

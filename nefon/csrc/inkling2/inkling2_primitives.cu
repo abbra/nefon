@@ -3488,7 +3488,8 @@ __global__ void __launch_bounds__(128) inkling2_update_k_minmax_int8_kernel(
     k_blk_max[out_off] = f32_to_bf16(mx);
 }
 
-// Select up to INK2_SPARSE_MAX_SEL (114) blocks per KV head via Quest Min-Max upper bound.
+// Select up to INK2_SPARSE_MAX_SEL (114) blocks per KV head via Quest Min-Max upper bound,
+// enhanced with SpinorMind Coherence-Gated Wavefront Expansion & Thermodynamic Entropy-Adaptive K_dyn.
 // Grid: (num_kv_heads), Block: 256 threads (8 warps).
 __global__ void __launch_bounds__(256) inkling2_sparse_select_blocks_kernel(
     const __nv_bfloat16* __restrict__ q,          // [T, H_q, 128]
@@ -3500,10 +3501,19 @@ __global__ void __launch_bounds__(256) inkling2_sparse_select_blocks_kernel(
     int start_pos,
     const int32_t* __restrict__ d_pos,
     int num_q_heads,
-    int num_kv_heads)
+    int num_kv_heads,
+    int enable_wavefront = 1,
+    float wavefront_tau = 0.65f,
+    int enable_adaptive_k = 1,
+    int min_k = 24)
 {
     __shared__ float s_q[8][128];
     __shared__ float s_scores[2048];
+    __shared__ float s_scores_orig[2048];
+    __shared__ uint8_t s_coh[2048];
+    __shared__ float s_red0[8];
+    __shared__ float s_red1[8];
+    __shared__ int s_eff_topk;
 
     const int kvh  = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -3559,18 +3569,126 @@ __global__ void __launch_bounds__(256) inkling2_sparse_select_blocks_kernel(
             float sc = warp_sum(dot) * INV_SQRT128;
             if (sc > best_g) best_g = sc;
         }
+        uint8_t coh = 0u;
+        if (enable_wavefront && mi > 0) {
+            const size_t poff = ((size_t)(blk - 1) * num_kv_heads + kvh) * 32 + lane;
+            const uint2 pmnv = kmin_u2[poff];
+            const uint2 pmxv = kmax_u2[poff];
+            const __nv_bfloat162* pmnp = reinterpret_cast<const __nv_bfloat162*>(&pmnv);
+            const __nv_bfloat162* pmxp = reinterpret_cast<const __nv_bfloat162*>(&pmxv);
+            const float c0 = 0.5f * (mn0 + mx0), c1 = 0.5f * (mn1 + mx1);
+            const float c2 = 0.5f * (mn2 + mx2), c3 = 0.5f * (mn3 + mx3);
+            const float p0 = 0.5f * (bf16_to_f32(pmnp[0].x) + bf16_to_f32(pmxp[0].x));
+            const float p1 = 0.5f * (bf16_to_f32(pmnp[0].y) + bf16_to_f32(pmxp[0].y));
+            const float p2 = 0.5f * (bf16_to_f32(pmnp[1].x) + bf16_to_f32(pmxp[1].x));
+            const float p3 = 0.5f * (bf16_to_f32(pmnp[1].y) + bf16_to_f32(pmxp[1].y));
+            const float dab = warp_sum(c0 * p0 + c1 * p1 + c2 * p2 + c3 * p3);
+            const float na  = warp_sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);
+            const float nb  = warp_sum(p0 * p0 + p1 * p1 + p2 * p2 + p3 * p3);
+            if (lane == 0) {
+                const float cos_v = dab * rsqrtf(na * nb + 1e-12f);
+                coh = (cos_v >= wavefront_tau) ? 1u : 0u;
+            }
+        }
         if (lane == 0) {
             if (kv_logit_bias) best_g += kv_logit_bias[blk * INK2_SPARSE_BLK];
+            s_scores_orig[mi] = best_g;
             s_scores[mi] = best_g;
+            s_coh[mi] = coh;
         }
     }
     __syncthreads();
 
-    // Thread 0 extracts exact top-96 middle blocks via min-heap in shared memory (0 scratch!)
+    // Find global min/max across middle blocks for wavefront range-normalization & Boltzmann entropy
+    float lmin = FLT_MAX, lmax = -FLT_MAX;
+    for (int mi = tid; mi < mid_cnt; mi += 256) {
+        const float v = s_scores_orig[mi];
+        lmin = fminf(lmin, v);
+        lmax = fmaxf(lmax, v);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmin = fminf(lmin, __shfl_xor_sync(0xFFFFFFFFu, lmin, off));
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
+    }
+    if (lane == 0) { s_red0[warp] = lmin; s_red1[warp] = lmax; }
+    __syncthreads();
+    if (tid == 0) {
+        float gmin = s_red0[0], gmax = s_red1[0];
+        for (int w = 1; w < 8; ++w) {
+            gmin = fminf(gmin, s_red0[w]);
+            gmax = fmaxf(gmax, s_red1[w]);
+        }
+        s_red0[0] = gmin;
+        s_red1[0] = gmax;
+        s_eff_topk = min(INK2_SPARSE_TOPK_BLKS, mid_cnt);
+    }
+    __syncthreads();
+
+    const float gmin = s_red0[0];
+    const float gmax = s_red1[0];
+
+    // 1. Coherence-Gated Wavefront Expansion (2-hop symmetric decay along coherent NoPE spans)
+    if (enable_wavefront && gmin < gmax) {
+        constexpr float kAlpha1 = 0.92f;
+        constexpr float kAlpha2 = 0.85f;
+        for (int mi = tid; mi < mid_cnt; mi += 256) {
+            float v = s_scores_orig[mi];
+            if (mi >= 1 && s_coh[mi] != 0u) {
+                v = fmaxf(v, gmin + kAlpha1 * (s_scores_orig[mi - 1] - gmin));
+                if (mi >= 2 && s_coh[mi - 1] != 0u) {
+                    v = fmaxf(v, gmin + kAlpha2 * (s_scores_orig[mi - 2] - gmin));
+                }
+            }
+            if (mi + 1 < mid_cnt && s_coh[mi + 1] != 0u) {
+                v = fmaxf(v, gmin + kAlpha1 * (s_scores_orig[mi + 1] - gmin));
+                if (mi + 2 < mid_cnt && s_coh[mi + 2] != 0u) {
+                    v = fmaxf(v, gmin + kAlpha2 * (s_scores_orig[mi + 2] - gmin));
+                }
+            }
+            s_scores[mi] = v;
+        }
+        __syncthreads();
+    }
+
+    // 2. Thermodynamic Entropy-Adaptive K_dyn: H = ln(Z) - W_z / Z
+    if (enable_adaptive_k && gmin < gmax) {
+        float lz = 0.0f, lwz = 0.0f;
+        for (int mi = tid; mi < mid_cnt; mi += 256) {
+            const float z = s_scores[mi] - gmax;
+            const float w = expf(z);
+            lz  += w;
+            lwz += w * z;
+        }
+        lz  = warp_sum(lz);
+        lwz = warp_sum(lwz);
+        if (lane == 0) { s_red0[warp] = lz; s_red1[warp] = lwz; }
+        __syncthreads();
+        if (tid == 0) {
+            float Z = 0.0f, WZ = 0.0f;
+            for (int w = 0; w < 8; ++w) { Z += s_red0[w]; WZ += s_red1[w]; }
+            const int max_k = min(INK2_SPARSE_TOPK_BLKS, mid_cnt);
+            int k_dyn = max_k;
+            if (Z > 1e-12f) {
+                const float H = fmaxf(0.0f, logf(Z) - (WZ / Z));
+                const float eff_support = expf(fminf(H, 12.0f));
+                const int eff_min = min(max_k, max(1, min_k));
+                k_dyn = int(ceilf(2.2f * eff_support));
+                if (k_dyn < eff_min) k_dyn = eff_min;
+                if (k_dyn > max_k) k_dyn = max_k;
+            }
+            s_eff_topk = k_dyn;
+        }
+        __syncthreads();
+    }
+
+    const int eff_topk = s_eff_topk;
+
+    // Thread 0 extracts exact top-eff_topk middle blocks via min-heap in shared memory (0 scratch!)
     __shared__ float   heap_v[INK2_SPARSE_TOPK_BLKS];
     __shared__ int32_t heap_i[INK2_SPARSE_TOPK_BLKS];
     if (tid == 0) {
-        for (int k = 0; k < INK2_SPARSE_TOPK_BLKS; ++k) {
+        for (int k = 0; k < eff_topk; ++k) {
             heap_v[k] = -FLT_MAX;
             heap_i[k] = INK2_SPARSE_SINK_BLKS + k;
         }
@@ -3582,9 +3700,9 @@ __global__ void __launch_bounds__(256) inkling2_sparse_select_blocks_kernel(
             int p = 0;
             while (true) {
                 int l = 2 * p + 1;
-                if (l >= INK2_SPARSE_TOPK_BLKS) break;
+                if (l >= eff_topk) break;
                 int r = l + 1;
-                int sm = (r < INK2_SPARSE_TOPK_BLKS && heap_v[r] < heap_v[l]) ? r : l;
+                int sm = (r < eff_topk && heap_v[r] < heap_v[l]) ? r : l;
                 if (heap_v[p] <= heap_v[sm]) break;
                 float tv = heap_v[p]; heap_v[p] = heap_v[sm]; heap_v[sm] = tv;
                 int32_t ti = heap_i[p]; heap_i[p] = heap_i[sm]; heap_i[sm] = ti;
@@ -3593,10 +3711,29 @@ __global__ void __launch_bounds__(256) inkling2_sparse_select_blocks_kernel(
         }
         int out_n = 0;
         for (int b = 0; b < INK2_SPARSE_SINK_BLKS; ++b) dst[1 + out_n++] = b;
-        for (int k = 0; k < INK2_SPARSE_TOPK_BLKS; ++k) dst[1 + out_n++] = heap_i[k];
+        for (int k = 0; k < eff_topk; ++k) dst[1 + out_n++] = heap_i[k];
         for (int b = rec_beg; b < total_blks; ++b) dst[1 + out_n++] = b;
         dst[0] = out_n;
     }
+}
+
+static inline Ink2SparseSelectOptions ink2_sparse_env_options(int def_min_k) {
+    Ink2SparseSelectOptions o{};
+    if (const char* e = std::getenv("NEFON_INK2_SPARSE_WAVEFRONT"); e && e[0]) {
+        o.enable_wavefront = (std::atoi(e) != 0);
+    }
+    if (const char* e = std::getenv("NEFON_INK2_SPARSE_WAVEFRONT_TAU"); e && e[0]) {
+        o.wavefront_tau = std::fmax(-1.0f, std::fmin(1.0f, std::strtof(e, nullptr)));
+    }
+    if (const char* e = std::getenv("NEFON_INK2_SPARSE_ADAPTIVE_K"); e && e[0]) {
+        o.enable_adaptive_k = (std::atoi(e) != 0);
+    }
+    if (const char* e = std::getenv("NEFON_INK2_SPARSE_MIN_K"); e && e[0]) {
+        o.min_k = std::max(1, std::atoi(e));
+    } else {
+        o.min_k = def_min_k;
+    }
+    return o;
 }
 
 // GQA-shared Split-KV Sparse Decode/Verify Attention over selected 64-token INT8 KV blocks
@@ -5266,6 +5403,31 @@ void launch_kv_update_k_minmax_int8(
         num_tokens, start_pos, d_pos, num_kv_heads, cache_slots);
 }
 
+void launch_inkling2_sparse_select_blocks(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_blk_min,
+    const __nv_bfloat16* k_blk_max,
+    const float* kv_logit_bias,
+    int32_t* out_blocks,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    cudaStream_t stream,
+    const Ink2SparseSelectOptions* opts)
+{
+    if (num_kv_heads <= 0 || out_blocks == nullptr) return;
+    static const Ink2SparseSelectOptions env_def = ink2_sparse_env_options(24);
+    const Ink2SparseSelectOptions o = opts ? *opts : env_def;
+    const int eff_min_k = (o.min_k > 0) ? o.min_k : 24;
+    inkling2_sparse_select_blocks_kernel<<<num_kv_heads, 256, 0, stream>>>(
+        q, k_blk_min, k_blk_max, kv_logit_bias, out_blocks,
+        num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads,
+        o.enable_wavefront ? 1 : 0, o.wavefront_tau,
+        o.enable_adaptive_k ? 1 : 0, eff_min_k);
+}
+
 void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* q,
     const int8_t* k_cache_i8,
@@ -5335,9 +5497,9 @@ void launch_inkling2_attention_int8kv(
         const int S = (max_splits > 0) ? max_splits : 8;
         const int block_threads = gqa * 32;
         if (!is_batch && sliding_window <= 0 && k_blk_min != nullptr && k_blk_max != nullptr && sparse_blk_scratch != nullptr) {
-            inkling2_sparse_select_blocks_kernel<<<num_kv_heads, 256, 0, stream>>>(
+            launch_inkling2_sparse_select_blocks(
                 q, k_blk_min, k_blk_max, kv_logit_bias, sparse_blk_scratch,
-                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads);
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, stream, nullptr);
             if (num_tokens == 1) {
                 dim3 grid(num_kv_heads, S, 1);
                 inkling2_attention_d128_gqa_split_int8kv_sparse_kernel<1><<<grid, block_threads, 0, stream>>>(
@@ -6104,7 +6266,11 @@ __global__ void __launch_bounds__(256) inkling2_kvarn_sparse_select_tiles_kernel
     int start_pos,
     const int32_t* __restrict__ d_pos,
     int num_q_heads,
-    int num_kv_heads)
+    int num_kv_heads,
+    int enable_wavefront = 1,
+    float wavefront_tau = 0.65f,
+    int enable_adaptive_k = 1,
+    int min_k = 16)
 {
     constexpr int D = 128;
     constexpr int REC_TILES = 8;
@@ -6116,6 +6282,11 @@ __global__ void __launch_bounds__(256) inkling2_kvarn_sparse_select_tiles_kernel
 
     __shared__ float s_q_rot[8][D];
     __shared__ float s_scores[MAX_MID_TILES];
+    __shared__ float s_scores_orig[MAX_MID_TILES];
+    __shared__ uint8_t s_coh[MAX_MID_TILES];
+    __shared__ float s_red0[8];
+    __shared__ float s_red1[8];
+    __shared__ int s_eff_topk;
 
     const int kvh  = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -6188,17 +6359,125 @@ __global__ void __launch_bounds__(256) inkling2_kvarn_sparse_select_tiles_kernel
             float sc = warp_sum(dot) * sr_max * INV_SQRT128;
             if (sc > best_g) best_g = sc;
         }
+        uint8_t coh = 0u;
+        if (enable_wavefront && mi > 0) {
+            // FWHT is orthogonal, so cosine similarity of Hadamard-space tile midpoints == NoPE cosine!
+            const uint8_t* ptp = kvarn_tiles + (static_cast<size_t>(tile_id - 1) * num_kv_heads + kvh) * L.tile_bytes;
+            const uint2 psc_u2 = reinterpret_cast<const uint2*>(ptp + L.k_s_col_off)[lane];
+            const uint2 pzp_u2 = reinterpret_cast<const uint2*>(ptp + L.k_zp_off)[lane];
+            const half* psc_h = reinterpret_cast<const half*>(&psc_u2);
+            const half* pzp_h = reinterpret_cast<const half*>(&pzp_u2);
+            const float c0 = 0.5f * (lo0 + hi0), c1 = 0.5f * (lo1 + hi1);
+            const float c2 = 0.5f * (lo2 + hi2), c3 = 0.5f * (lo3 + hi3);
+            const float p0 = __half2float(pzp_h[0]) + 7.5f * __half2float(psc_h[0]);
+            const float p1 = __half2float(pzp_h[1]) + 7.5f * __half2float(psc_h[1]);
+            const float p2 = __half2float(pzp_h[2]) + 7.5f * __half2float(psc_h[2]);
+            const float p3 = __half2float(pzp_h[3]) + 7.5f * __half2float(psc_h[3]);
+            const float dab = warp_sum(c0 * p0 + c1 * p1 + c2 * p2 + c3 * p3);
+            const float na  = warp_sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);
+            const float nb  = warp_sum(p0 * p0 + p1 * p1 + p2 * p2 + p3 * p3);
+            if (lane == 0) {
+                const float cos_v = dab * rsqrtf(na * nb + 1e-12f);
+                coh = (cos_v >= wavefront_tau) ? 1u : 0u;
+            }
+        }
         if (lane == 0) {
             if (kv_logit_bias) best_g += kv_logit_bias[tile_id << 7];
+            s_scores_orig[mi] = best_g;
             s_scores[mi] = best_g;
+            s_coh[mi] = coh;
         }
     }
     __syncthreads();
 
+    float lmin = FLT_MAX, lmax = -FLT_MAX;
+    for (int mi = tid; mi < mid_cnt; mi += 256) {
+        const float v = s_scores_orig[mi];
+        lmin = fminf(lmin, v);
+        lmax = fmaxf(lmax, v);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmin = fminf(lmin, __shfl_xor_sync(0xFFFFFFFFu, lmin, off));
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
+    }
+    if (lane == 0) { s_red0[warp] = lmin; s_red1[warp] = lmax; }
+    __syncthreads();
+    if (tid == 0) {
+        float gmin = s_red0[0], gmax = s_red1[0];
+        for (int w = 1; w < 8; ++w) {
+            gmin = fminf(gmin, s_red0[w]);
+            gmax = fmaxf(gmax, s_red1[w]);
+        }
+        s_red0[0] = gmin;
+        s_red1[0] = gmax;
+        s_eff_topk = min(TOPK_TILES, mid_cnt);
+    }
+    __syncthreads();
+
+    const float gmin = s_red0[0];
+    const float gmax = s_red1[0];
+
+    // 1. Coherence-Gated Wavefront Expansion
+    if (enable_wavefront && gmin < gmax) {
+        constexpr float kAlpha1 = 0.92f;
+        constexpr float kAlpha2 = 0.85f;
+        for (int mi = tid; mi < mid_cnt; mi += 256) {
+            float v = s_scores_orig[mi];
+            if (mi >= 1 && s_coh[mi] != 0u) {
+                v = fmaxf(v, gmin + kAlpha1 * (s_scores_orig[mi - 1] - gmin));
+                if (mi >= 2 && s_coh[mi - 1] != 0u) {
+                    v = fmaxf(v, gmin + kAlpha2 * (s_scores_orig[mi - 2] - gmin));
+                }
+            }
+            if (mi + 1 < mid_cnt && s_coh[mi + 1] != 0u) {
+                v = fmaxf(v, gmin + kAlpha1 * (s_scores_orig[mi + 1] - gmin));
+                if (mi + 2 < mid_cnt && s_coh[mi + 2] != 0u) {
+                    v = fmaxf(v, gmin + kAlpha2 * (s_scores_orig[mi + 2] - gmin));
+                }
+            }
+            s_scores[mi] = v;
+        }
+        __syncthreads();
+    }
+
+    // 2. Thermodynamic Entropy-Adaptive K_dyn
+    if (enable_adaptive_k && gmin < gmax) {
+        float lz = 0.0f, lwz = 0.0f;
+        for (int mi = tid; mi < mid_cnt; mi += 256) {
+            const float z = s_scores[mi] - gmax;
+            const float w = expf(z);
+            lz  += w;
+            lwz += w * z;
+        }
+        lz  = warp_sum(lz);
+        lwz = warp_sum(lwz);
+        if (lane == 0) { s_red0[warp] = lz; s_red1[warp] = lwz; }
+        __syncthreads();
+        if (tid == 0) {
+            float Z = 0.0f, WZ = 0.0f;
+            for (int w = 0; w < 8; ++w) { Z += s_red0[w]; WZ += s_red1[w]; }
+            const int max_k = min(TOPK_TILES, mid_cnt);
+            int k_dyn = max_k;
+            if (Z > 1e-12f) {
+                const float H = fmaxf(0.0f, logf(Z) - (WZ / Z));
+                const float eff_support = expf(fminf(H, 12.0f));
+                const int eff_min = min(max_k, max(1, min_k));
+                k_dyn = int(ceilf(2.2f * eff_support));
+                if (k_dyn < eff_min) k_dyn = eff_min;
+                if (k_dyn > max_k) k_dyn = max_k;
+            }
+            s_eff_topk = k_dyn;
+        }
+        __syncthreads();
+    }
+
+    const int eff_topk = s_eff_topk;
+
     __shared__ float   heap_v[TOPK_TILES];
     __shared__ int32_t heap_i[TOPK_TILES];
     if (tid == 0) {
-        for (int k = 0; k < TOPK_TILES; ++k) {
+        for (int k = 0; k < eff_topk; ++k) {
             heap_v[k] = -FLT_MAX;
             heap_i[k] = 1 + k;
         }
@@ -6210,9 +6489,9 @@ __global__ void __launch_bounds__(256) inkling2_kvarn_sparse_select_tiles_kernel
             int p = 0;
             while (true) {
                 int l = 2 * p + 1;
-                if (l >= TOPK_TILES) break;
+                if (l >= eff_topk) break;
                 int r = l + 1;
-                int sm = (r < TOPK_TILES && heap_v[r] < heap_v[l]) ? r : l;
+                int sm = (r < eff_topk && heap_v[r] < heap_v[l]) ? r : l;
                 if (heap_v[p] <= heap_v[sm]) break;
                 float tv = heap_v[p]; heap_v[p] = heap_v[sm]; heap_v[sm] = tv;
                 int32_t ti = heap_i[p]; heap_i[p] = heap_i[sm]; heap_i[sm] = ti;
@@ -6220,7 +6499,7 @@ __global__ void __launch_bounds__(256) inkling2_kvarn_sparse_select_tiles_kernel
             }
         }
         int out_n = 0;
-        for (int k = 0; k < TOPK_TILES; ++k) dst[1 + out_n++] = heap_i[k];
+        for (int k = 0; k < eff_topk; ++k) dst[1 + out_n++] = heap_i[k];
         for (int t = rec_beg; t <= max_q_tile; ++t) dst[1 + out_n++] = t;
         dst[0] = out_n;
     }
@@ -6910,6 +7189,39 @@ static inline bool inkling2_kvarn_hoist_wht_enabled(int override_val = -1) {
     return enabled;
 }
 
+void launch_inkling2_kvarn_sparse_select_tiles(
+    const __nv_bfloat16* q,
+    const uint8_t* kvarn_tiles,
+    const float* kv_logit_bias,
+    int32_t* out_tiles,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int v_bits,
+    cudaStream_t stream,
+    const Ink2SparseSelectOptions* opts)
+{
+    if (num_kv_heads <= 0 || out_tiles == nullptr) return;
+    static const Ink2SparseSelectOptions env_def = ink2_sparse_env_options(16);
+    const Ink2SparseSelectOptions o = opts ? *opts : env_def;
+    const int eff_min_k = (o.min_k > 0) ? o.min_k : 16;
+    if (v_bits == 2) {
+        inkling2_kvarn_sparse_select_tiles_kernel<2><<<num_kv_heads, 256, 0, stream>>>(
+            q, kvarn_tiles, kv_logit_bias, out_tiles,
+            num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads,
+            o.enable_wavefront ? 1 : 0, o.wavefront_tau,
+            o.enable_adaptive_k ? 1 : 0, eff_min_k);
+    } else {
+        inkling2_kvarn_sparse_select_tiles_kernel<4><<<num_kv_heads, 256, 0, stream>>>(
+            q, kvarn_tiles, kv_logit_bias, out_tiles,
+            num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads,
+            o.enable_wavefront ? 1 : 0, o.wavefront_tau,
+            o.enable_adaptive_k ? 1 : 0, eff_min_k);
+    }
+}
+
 void launch_inkling2_attention_kvarn(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k_sink,
@@ -6979,15 +7291,9 @@ void launch_inkling2_attention_kvarn(
         dim3 grid(num_kv_heads, S, num_tokens);
         const int block_threads = gqa * 32;
         if (!is_batch && sparse_tile_scratch != nullptr) {
-            if (v_bits == 2) {
-                inkling2_kvarn_sparse_select_tiles_kernel<2><<<num_kv_heads, 256, 0, stream>>>(
-                    q, kvarn_tiles, kv_logit_bias, sparse_tile_scratch,
-                    num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads);
-            } else {
-                inkling2_kvarn_sparse_select_tiles_kernel<4><<<num_kv_heads, 256, 0, stream>>>(
-                    q, kvarn_tiles, kv_logit_bias, sparse_tile_scratch,
-                    num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads);
-            }
+            launch_inkling2_kvarn_sparse_select_tiles(
+                q, kvarn_tiles, kv_logit_bias, sparse_tile_scratch,
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, v_bits, stream, nullptr);
         }
         const int32_t* eff_sparse = is_batch ? nullptr : sparse_tile_scratch;
         const float* eff_kbias = is_batch ? nullptr : kv_logit_bias;

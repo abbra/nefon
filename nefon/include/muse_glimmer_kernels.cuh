@@ -342,13 +342,27 @@ void launch_mg_gqa_attention_batched_i8(
     float* d_partial = nullptr,
     int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
 
+struct MgDosaOptions {
+    uint8_t*      d_coh             = nullptr; // [max_m, max_pages_per_slot] adjacent NoPE coherence flags
+    const __half* page_vals         = nullptr; // [num_global_pages, KVD] FP16 page mean V summaries
+    float*        d_ff_k            = nullptr; // [max_m, KVD] FP32 far-field background mean K
+    float*        d_ff_v            = nullptr; // [max_m, KVD] FP32 far-field background mean V
+    float*        d_ff_bias         = nullptr; // [max_m] FP32 damped far-field logit bias or -1e30f
+    bool          enable_wavefront  = false;
+    float         wavefront_tau     = 0.65f;
+    bool          enable_adaptive_k = false;
+    int           min_k             = 48;
+    bool          enable_far_field  = false;
+};
+
 void launch_mg_kv_store_kvarn(
     const float* k, const float* v, const float* k_norm,
     __half* k_tail, __half* v_tail, __half* kv_f16_scratch, float* rot_scratch,
     uint8_t* kvarn_tiles, size_t tile_bytes, const int32_t* h_page_table,
     int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
     const int32_t* d_past_len = nullptr,
-    __half* page_keys = nullptr);
+    __half* page_keys = nullptr,
+    __half* page_vals = nullptr);
 
 void launch_mg_kv_store_batched_kvarn(
     const float* k, const float* v, const float* k_norm,
@@ -358,7 +372,13 @@ void launch_mg_kv_store_batched_kvarn(
     int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
     const int* h_batch_slots = nullptr, const int* h_batch_pos = nullptr,
     const int32_t* const* h_slot_page_tables = nullptr,
-    __half* page_keys = nullptr);
+    __half* page_keys = nullptr,
+    __half* page_vals = nullptr);
+
+void launch_mg_kvarn_reconstruct_page_vals(
+    const uint8_t* kvarn_tiles, size_t tile_bytes,
+    const int32_t* d_page_table, __half* page_vals,
+    int n_pages, int n_kv_heads, int v_bits, cudaStream_t stream);
 
 void launch_mg_dosa_select_pages(
     const float* q, const __half* page_keys,
@@ -366,7 +386,8 @@ void launch_mg_dosa_select_pages(
     float* d_q_fold, float* d_scores, int32_t* d_out_eff_past_len,
     int past_len, const int32_t* d_past_len,
     int M, int n_q_heads, int n_kv_heads, int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MgDosaOptions* opts = nullptr);
 
 void launch_mg_dosa_select_pages_batched(
     const float* q, const __half* page_keys,
@@ -375,7 +396,8 @@ void launch_mg_dosa_select_pages_batched(
     int32_t* d_out_page_table_all, int out_pt_stride,
     float* d_q_fold_all, float* d_scores_all, int32_t* d_out_eff_pos,
     int M, int n_q_heads, int n_kv_heads, int topk, int max_pages_hint,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MgDosaOptions* opts = nullptr);
 
 void launch_mg_gqa_attention_kvarn(
     const float* q, const uint8_t* kvarn_tiles, size_t tile_bytes,
@@ -389,7 +411,10 @@ void launch_mg_gqa_attention_kvarn(
     int8_t* out_i8 = nullptr,
     float* out_scale = nullptr,
     float* out_sum = nullptr,
-    const float* d_kv_logit_bias = nullptr);
+    const float* d_kv_logit_bias = nullptr,
+    const float* d_ff_k = nullptr,
+    const float* d_ff_v = nullptr,
+    const float* d_ff_bias = nullptr);
 
 void launch_mg_gqa_attention_batched_kvarn(
     const float* q, const uint8_t* kvarn_tiles, size_t tile_bytes,
@@ -401,7 +426,10 @@ void launch_mg_gqa_attention_batched_kvarn(
     cudaStream_t stream,
     const int32_t* d_eff_pos = nullptr,
     bool pt_indexed_by_m = false,
-    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr,
+    const float* d_ff_k = nullptr,
+    const float* d_ff_v = nullptr,
+    const float* d_ff_bias = nullptr);
 
 void launch_mg_top2_rows_f32(
     const float* logits, int M, int V, int32_t* d_top2_ids,

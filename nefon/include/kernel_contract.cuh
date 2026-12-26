@@ -694,4 +694,21 @@ void launch_mtp_prefill_chunk(
     cudaStream_t stream
 );
 
+// SpinorMind-enhanced QSA top-512 selector wrapper (adaptive K_dyn + 1-hop coherent anchor expansion)
+void launch_qsa_select_top512_blocks_spinor(
+    const float* scores,
+    int32_t* sel_blocks,
+    int32_t* sel_counts,
+    int past_len,
+    int M,
+    int score_stride,
+    bool enable_adaptive_k,
+    int min_k,
+    bool enable_wavefront,
+    float wavefront_tau,
+    const half* idx_pool,
+    int vram_blocks,
+    cudaStream_t stream
+);
+
 } // namespace hf

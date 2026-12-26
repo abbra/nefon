@@ -224,6 +224,13 @@ void launch_qsa_idx_update_pool(
     cudaStream_t stream,
     __half* raw_hist = nullptr, size_t hist_stride = 0);
 
+struct Qwen4ExpQsaSpinorOptions {
+    bool  enable_adaptive_k = true;
+    int   min_k             = 128;
+    bool  enable_wavefront  = true;
+    float wavefront_tau     = 0.65f;
+};
+
 // Score blocks + select top-K blocks for sparse queries (used when past_len + M > 2051)
 void launch_qsa_idx_score_and_select(
     const float* idx_q,        // [M, 4, 128]
@@ -232,7 +239,18 @@ void launch_qsa_idx_score_and_select(
     int32_t* topk_blocks,      // [M, topk_cap] output
     int32_t* topk_counts,      // [M] output
     int past_len, int M, int score_stride, int topk_cap,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const Qwen4ExpQsaSpinorOptions* opts = nullptr);
+
+// Direct selector wrapper for GPU parity tests
+void launch_qsa_idx_select_topk_spinor(
+    const float* block_scores,
+    const __half* idx_pool,
+    int32_t* topk_blocks,
+    int32_t* topk_counts,
+    int past_len, int M, int score_stride, int topk_cap,
+    cudaStream_t stream,
+    const Qwen4ExpQsaSpinorOptions* opts = nullptr);
 
 // QSA INT8 causal attention (dense when seq <= sparse_thresh, block-sparse when > sparse_thresh)
 // Applies fused output gating: out[m, h, d] *= sigmoid(q_gate[m, h, d])

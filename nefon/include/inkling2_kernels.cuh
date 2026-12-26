@@ -666,6 +666,43 @@ void launch_kv_update_k_minmax_int8(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr);
 
+// Inkling-2 SpinorMind sparse block/tile selection options (zero extra VRAM, graph-safe)
+struct Ink2SparseSelectOptions {
+    bool  enable_wavefront  = true;
+    float wavefront_tau     = 0.65f;
+    bool  enable_adaptive_k = true;
+    int   min_k             = 0; // 0 => kernel default (24 for INT8 64-tok blocks, 16 for KVarN 128-tok tiles)
+};
+
+// Host launcher wrappers for Inkling-2 sparse block/tile selectors (also used by GPU parity tests)
+void launch_inkling2_sparse_select_blocks(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_blk_min,
+    const __nv_bfloat16* k_blk_max,
+    const float* kv_logit_bias,
+    int32_t* out_blocks,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    cudaStream_t stream,
+    const Ink2SparseSelectOptions* opts = nullptr);
+
+void launch_inkling2_kvarn_sparse_select_tiles(
+    const __nv_bfloat16* q,
+    const uint8_t* kvarn_tiles,
+    const float* kv_logit_bias,
+    int32_t* out_tiles,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int v_bits,
+    cudaStream_t stream,
+    const Ink2SparseSelectOptions* opts = nullptr);
+
 // Inkling-2 Causal Attention reading per-group-32 INT8 KV cache (head_dim == 128):
 void launch_inkling2_attention_int8kv(
     const __nv_bfloat16* q,

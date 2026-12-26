@@ -1546,7 +1546,14 @@ void qsa_select_top512_blocks_kernel(
     bool hard_mask = false,
     int ksel_cap = ModelConfig::QSA_IDX_TOPK_BLOCKS,
     const int32_t* __restrict__ d_branch_b_idx = nullptr,
-    const int32_t* __restrict__ d_batch_past_len = nullptr
+    const int32_t* __restrict__ d_batch_past_len = nullptr,
+    int enable_adaptive_k = 0,
+    int min_k = 128,
+    int enable_wavefront = 0,
+    float wavefront_tau = 0.65f,
+    const half* __restrict__ idx_pool = nullptr,
+    int vram_blocks = 0,
+    const int32_t* __restrict__ d_kv_base = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -1561,8 +1568,8 @@ void qsa_select_top512_blocks_kernel(
             ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
             : ((branch_b > 0 && m >= branch_b) ? (past_len + fork_d) : (past_len + (m + 1) * query_stride - 1)));
     const int nb_q = min((abs_pos + 1) >> 2, score_stride);
-    const int KSEL = min(ksel_cap, nb_q);
-    if (tid == 0) sel_counts[m] = KSEL;
+    const int KSEL_CAP = min(ksel_cap, nb_q);
+    if (tid == 0) sel_counts[m] = KSEL_CAP;
 
     if (nb_q <= ksel_cap) {
         for (int b = tid; b < nb_q; b += 256) sel_blocks[static_cast<size_t>(m) * 512 + b] = b;
@@ -1587,9 +1594,12 @@ void qsa_select_top512_blocks_kernel(
     // with 4 global reads instead of 30 DRAM passes when nb_q > 8192, and 4x CTA occupancy!).
     __shared__ uint32_t s_hist[2048];
     __shared__ float    s_max_red[8];
+    __shared__ float    s_ent_z[8];
+    __shared__ float    s_ent_wz[8];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_rem;
     __shared__ uint32_t s_done;
+    __shared__ int      s_eff_ksel;
 
     // Pass 1: top 11 bits [31:21] (2048 bins) + max score
     #pragma unroll
@@ -1612,7 +1622,54 @@ void qsa_select_top512_blocks_kernel(
         float mx = s_max_red[0];
         for (int i = 1; i < 8; ++i) mx = fmaxf(mx, s_max_red[i]);
         s_max_red[0] = mx;
+        s_eff_ksel = KSEL_CAP;
+    }
+    __syncthreads();
 
+    // SpinorMind Thermodynamic Entropy-Adaptive K_dyn (uses per-head 0.25 scale for 4-head QSA indexer)
+    if (enable_adaptive_k != 0) {
+        const float mx_val = s_max_red[0];
+        float lz = 0.0f, lwz = 0.0f;
+        for (int b = tid; b < nb_q; b += 256) {
+            const float v = __ldg(g_row + b);
+            if (!hard_mask || v > -500.0f) {
+                const float z = (v - mx_val) * 0.25f;
+                const float w = expf(z);
+                lz  += w;
+                lwz += w * z;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            lz  += __shfl_down_sync(0xFFFFFFFFu, lz, off);
+            lwz += __shfl_down_sync(0xFFFFFFFFu, lwz, off);
+        }
+        if ((tid & 31) == 0) {
+            s_ent_z[tid >> 5]  = lz;
+            s_ent_wz[tid >> 5] = lwz;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float Z = 0.0f, WZ = 0.0f;
+            for (int w = 0; w < 8; ++w) { Z += s_ent_z[w]; WZ += s_ent_wz[w]; }
+            int k_dyn = KSEL_CAP;
+            if (Z > 1e-12f) {
+                const float H = fmaxf(0.0f, logf(Z) - (WZ / Z));
+                const float eff_support = expf(fminf(H, 12.0f));
+                const int eff_min = min(KSEL_CAP, max(16, min_k));
+                k_dyn = int(ceilf(2.2f * eff_support));
+                if (k_dyn < eff_min) k_dyn = eff_min;
+                if (k_dyn > KSEL_CAP) k_dyn = KSEL_CAP;
+            }
+            s_eff_ksel = k_dyn;
+            sel_counts[m] = k_dyn;
+        }
+        __syncthreads();
+    }
+
+    const int KSEL = s_eff_ksel;
+
+    if (tid == 0) {
         uint32_t acc = 0u;
         uint32_t bkt = 0u;
         for (int i = 2047; i >= 0; --i) {
@@ -1845,9 +1902,105 @@ void qsa_select_top512_blocks_kernel(
             if (s_base >= static_cast<uint32_t>(KSEL)) break;
         }
     }
+    int cur_cnt = static_cast<int>(min(s_base, static_cast<uint32_t>(KSEL)));
     if (hard_mask && tid == 0) {
-        sel_counts[m] = static_cast<int>(min(s_base, static_cast<uint32_t>(KSEL)));
+        sel_counts[m] = cur_cnt;
     }
+
+    // SpinorMind 1-Hop Coherence-Gated Anchor Expansion on NoPE idx_pool:
+    // Checks ONLY the selected anchor blocks' immediate b-1 / b+1 neighbors (<= 512 blocks, O(KSEL) not O(nb_q)!),
+    // recovering split tokens/identifiers when adaptive K_dyn left headroom below KSEL_CAP.
+    if (enable_wavefront != 0 && idx_pool != nullptr && vram_blocks > 0 && cur_cnt > 0 && cur_cnt < KSEL_CAP) {
+        __shared__ int32_t s_sel[512];
+        __shared__ int32_t s_add[512];
+        __shared__ uint32_t s_add_cnt;
+        for (int i = tid; i < cur_cnt; i += 256) s_sel[i] = dst[i];
+        if (tid == 0) s_add_cnt = 0u;
+        __syncthreads();
+
+        const int kv_base_blk = (d_kv_base != nullptr) ? (d_kv_base[m] >> 2) : 0;
+        for (int i = warp; i < cur_cnt; i += 8) {
+            const int b = s_sel[i];
+            const int phys_b = kv_base_blk + b;
+            if (phys_b < 0 || phys_b >= vram_blocks) continue;
+            const uint2 cur_u2 = reinterpret_cast<const uint2*>(idx_pool + static_cast<size_t>(phys_b) * 128ULL)[lane];
+            const half* cur_h = reinterpret_cast<const half*>(&cur_u2);
+            const float c0 = __half2float(cur_h[0]), c1 = __half2float(cur_h[1]);
+            const float c2 = __half2float(cur_h[2]), c3 = __half2float(cur_h[3]);
+            float na = c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) na += __shfl_xor_sync(0xFFFFFFFFu, na, off);
+
+            #pragma unroll
+            for (int dir = -1; dir <= 1; dir += 2) {
+                const int cand = b + dir;
+                const int phys_c = kv_base_blk + cand;
+                if (cand < 0 || cand >= nb_q || phys_c < 0 || phys_c >= vram_blocks) continue;
+                if (hard_mask && __ldg(row + cand) <= -500.0f) continue;
+                bool dup = false;
+                for (int k = lane; k < cur_cnt; k += 32) {
+                    if (s_sel[k] == cand) dup = true;
+                }
+                if (__any_sync(0xFFFFFFFFu, dup)) continue;
+                const uint2 nb_u2 = reinterpret_cast<const uint2*>(idx_pool + static_cast<size_t>(phys_c) * 128ULL)[lane];
+                const half* nb_h = reinterpret_cast<const half*>(&nb_u2);
+                const float p0 = __half2float(nb_h[0]), p1 = __half2float(nb_h[1]);
+                const float p2 = __half2float(nb_h[2]), p3 = __half2float(nb_h[3]);
+                float dab = c0 * p0 + c1 * p1 + c2 * p2 + c3 * p3;
+                float nb  = p0 * p0 + p1 * p1 + p2 * p2 + p3 * p3;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dab += __shfl_xor_sync(0xFFFFFFFFu, dab, off);
+                    nb  += __shfl_xor_sync(0xFFFFFFFFu, nb, off);
+                }
+                if (lane == 0) {
+                    const float cos_v = dab * rsqrtf(na * nb + 1e-12f);
+                    if (cos_v >= wavefront_tau) {
+                        const uint32_t slot = atomicAdd(&s_add_cnt, 1u);
+                        if (slot < 512u) s_add[slot] = cand;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            const int n_add = static_cast<int>(min(s_add_cnt, 512u));
+            int out_cnt = cur_cnt;
+            for (int j = 0; j < n_add && out_cnt < KSEL_CAP; ++j) {
+                const int cand = s_add[j];
+                bool seen = false;
+                for (int k = 0; k < out_cnt; ++k) {
+                    if (s_sel[k] == cand) { seen = true; break; }
+                }
+                if (!seen) {
+                    s_sel[out_cnt] = cand;
+                    dst[out_cnt] = cand;
+                    ++out_cnt;
+                }
+            }
+            sel_counts[m] = out_cnt;
+        }
+    }
+}
+
+struct QsaSpinorEnvConfig {
+    int   enable_adaptive_k = 1;
+    int   min_k             = 128;
+    int   enable_wavefront  = 1;
+    float wavefront_tau     = 0.65f;
+};
+
+static inline const QsaSpinorEnvConfig& qsa_spinor_env_cfg() {
+    static const QsaSpinorEnvConfig cfg = []() {
+        QsaSpinorEnvConfig c{};
+        if (const char* e = std::getenv("NEFON_QSA_ADAPTIVE_K"); e && e[0]) c.enable_adaptive_k = (std::atoi(e) != 0) ? 1 : 0;
+        if (const char* e = std::getenv("NEFON_QSA_MIN_K"); e && e[0]) c.min_k = std::clamp(std::atoi(e), 16, 512);
+        if (const char* e = std::getenv("NEFON_QSA_WAVEFRONT"); e && e[0]) c.enable_wavefront = (std::atoi(e) != 0) ? 1 : 0;
+        if (const char* e = std::getenv("NEFON_QSA_WAVEFRONT_TAU"); e && e[0]) c.wavefront_tau = std::clamp(std::strtof(e, nullptr), -1.0f, 1.0f);
+        return c;
+    }();
+    return cfg;
 }
 
 // ============================================================================
@@ -6617,10 +6770,13 @@ void launch_qsa_forward(
                 auto* scores_b = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
                 qsa_indexer_score_blocks_batch_warp_kernel<<<dim3(32, M), 256, 0, stream>>>(
                     idx_q_f32, idx_pool_l, scores_b, batch_desc->d_past_len, batch_desc->d_kv_base, M, score_stride);
+                const auto& scfg = qsa_spinor_env_cfg();
                 qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
                     scores_b, sel_blks_b, sel_cnts_b, 0, nullptr, M, score_stride, 1,
                     nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
-                    ModelConfig::QSA_IDX_TOPK_BLOCKS, nullptr, batch_desc->d_past_len);
+                    ModelConfig::QSA_IDX_TOPK_BLOCKS, nullptr, batch_desc->d_past_len,
+                    scfg.enable_adaptive_k, scfg.min_k, scfg.enable_wavefront, scfg.wavefront_tau,
+                    idx_pool_l, vram_blocks, batch_desc->d_kv_base);
             }
 
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
@@ -6675,10 +6831,13 @@ void launch_qsa_forward(
             auto* scores_b   = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
             qsa_indexer_score_blocks_batch_warp_kernel<<<dim3(32, M), 256, 0, stream>>>(
                 idx_q_f32, idx_pool_l, scores_b, batch_desc->d_past_len, batch_desc->d_kv_base, M, score_stride);
+            const auto& scfg = qsa_spinor_env_cfg();
             qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
                 scores_b, sel_blks_b, sel_cnts_b, 0, nullptr, M, score_stride, 1,
                 nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
-                ModelConfig::QSA_IDX_TOPK_BLOCKS, nullptr, batch_desc->d_past_len);
+                ModelConfig::QSA_IDX_TOPK_BLOCKS, nullptr, batch_desc->d_past_len,
+                scfg.enable_adaptive_k, scfg.min_k, scfg.enable_wavefront, scfg.wavefront_tau,
+                idx_pool_l, vram_blocks, batch_desc->d_kv_base);
 
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
             const size_t n_slots = static_cast<size_t>(M) * 16 * S_SPLITS;
@@ -6938,10 +7097,13 @@ void launch_qsa_forward(
                     idx_q_f32, idx_pool_l, scores, past_len, M, score_stride, vram_blocks,
                     kv.slot_logical_pos, kv.ring_sink, kv.ring_len);
             }
+            const auto& scfg_r = qsa_spinor_env_cfg();
             qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
                 scores, sel_blks, sel_cnts, past_len, d_past_len, M, score_stride, 1,
                 nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
-                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx);
+                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx, nullptr,
+                scfg_r.enable_adaptive_k, scfg_r.min_k, scfg_r.enable_wavefront, scfg_r.wavefront_tau,
+                idx_pool_l, vram_blocks, nullptr);
         } else if ((M > QSA_MAX_DEC_M || coarse_8x) && cublas != nullptr && d_past_len == nullptr && score_stride > 0) {
             // Bounded-memory tiled Tensor-Core scoring + Top-512 selection (works across VRAM + Tier-2 up to 2M+ ctx!)
             const int total_q = M * 4 * 128;
@@ -7225,11 +7387,14 @@ void launch_qsa_forward(
                     eff_pen_dec, eff_scl_dec);
             }
             static const bool diag_hard_mask_d = (std::getenv("HF_DIAG_HARD_MASK") != nullptr);
+            const auto& scfg_d = qsa_spinor_env_cfg();
             qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
                 scores, sel_blks, sel_cnts, past_len, d_past_len, M, score_stride, 1,
                 nullptr, 0, 0, nullptr, 0,
                 kv.d_exact_blk_mask, kv.d_unexact_blk_hits, kv.d_lazy_max_blk, diag_hard_mask_d || v4_mask_dec,
-                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx);
+                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx, nullptr,
+                scfg_d.enable_adaptive_k, scfg_d.min_k, scfg_d.enable_wavefront, scfg_d.wavefront_tau,
+                idx_pool_l, vram_blocks, nullptr);
             static const int diag_pf_mode_d = []() {
                 const char* s = std::getenv("HF_DIAG_POST_FILTER");
                 return s ? std::atoi(s) : 0;
@@ -7751,6 +7916,31 @@ void launch_qsa_select_top512_blocks(
 ) {
     qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
         scores, sel_blocks, sel_counts, past_len, nullptr, M, score_stride);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_qsa_select_top512_blocks_spinor(
+    const float* scores,
+    int32_t* sel_blocks,
+    int32_t* sel_counts,
+    int past_len,
+    int M,
+    int score_stride,
+    bool enable_adaptive_k,
+    int min_k,
+    bool enable_wavefront,
+    float wavefront_tau,
+    const half* idx_pool,
+    int vram_blocks,
+    cudaStream_t stream
+) {
+    qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
+        scores, sel_blocks, sel_counts, past_len, nullptr, M, score_stride, 1,
+        nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
+        ModelConfig::QSA_IDX_TOPK_BLOCKS, nullptr, nullptr,
+        enable_adaptive_k ? 1 : 0, min_k,
+        enable_wavefront ? 1 : 0, wavefront_tau,
+        idx_pool, vram_blocks, nullptr);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
