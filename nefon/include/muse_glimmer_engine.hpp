@@ -130,6 +130,7 @@ public:
     int num_global_pages() const { return num_global_pages_; }
     int free_global_pages() const { return static_cast<int>(free_global_pages_.size()); }
     int total_kv_capacity_tokens() const;
+    int used_kv_tokens() const;
     int estimate_prefill_kv_tokens(int num_tokens) const;
     bool can_allocate_tokens(int total_tokens) const;
     void reset_slot(int slot);

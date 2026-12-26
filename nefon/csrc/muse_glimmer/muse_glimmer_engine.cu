@@ -964,6 +964,18 @@ int MuseGlimmerEngine::total_kv_capacity_tokens() const {
     return num_global_pages_ * MG_KV_PAGE_SIZE;
 }
 
+int MuseGlimmerEngine::used_kv_tokens() const {
+    if (fixed_frame_global_) {
+        int used = 0;
+        for (size_t s = 0; s < slot_pos_.size(); ++s) {
+            used += std::max(0, slot_pos_[s]);
+        }
+        return std::min(used, total_kv_capacity_tokens());
+    }
+    const int used_pages = std::max(0, num_global_pages_ - static_cast<int>(free_global_pages_.size()));
+    return used_pages * MG_KV_PAGE_SIZE;
+}
+
 bool MuseGlimmerEngine::can_allocate_tokens(int total_tokens) const {
     if (total_tokens <= 0 || fixed_frame_global_) return true;
     const int needed_pages = (total_tokens + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;

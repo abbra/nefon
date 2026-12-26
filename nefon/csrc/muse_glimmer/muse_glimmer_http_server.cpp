@@ -557,6 +557,7 @@ void MuseGlimmerHttpServer::batch_loop() {
             active_busy_.store(false, std::memory_order_relaxed);
             active_phase_.store(0, std::memory_order_relaxed);
             active_output_tokens_.store(0, std::memory_order_relaxed);
+            active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
             std::lock_guard<std::mutex> slk(stats_mtx_);
             active_snap_.busy = false;
             active_snap_.phase = 0;
@@ -573,7 +574,8 @@ void MuseGlimmerHttpServer::batch_loop() {
         active_prompt_tokens_.store(lead_in, std::memory_order_relaxed);
         active_prefix_hit_.store(lead_hit, std::memory_order_relaxed);
         active_output_tokens_.store(lead_out, std::memory_order_relaxed);
-        active_seq_len_.store(engine_.slot_pos(lead_s), std::memory_order_relaxed);
+        active_seq_len_.store(df2_pos_of(lead_s), std::memory_order_relaxed);
+        active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
         active_phase_.store(lead_phase, std::memory_order_relaxed);
         active_busy_.store(true, std::memory_order_relaxed);
         last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
@@ -864,7 +866,8 @@ void MuseGlimmerHttpServer::batch_loop() {
         if (active_req_id_.load(std::memory_order_relaxed) == as.req->rid) {
             active_output_tokens_.store(as.req->res.gen_ids.size(), std::memory_order_relaxed);
         }
-        active_seq_len_.store(engine_.slot_pos(s), std::memory_order_relaxed);
+        active_seq_len_.store(df2_pos_of(s), std::memory_order_relaxed);
+        active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
         as.generated_text += tok_.decode_one(tok, false);
         for (const auto& st : p.stop_sequences) {
             if (!st.empty() && as.generated_text.size() >= st.size() &&
@@ -1587,7 +1590,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                     finish_slot(prefill_slot_idx, "abort", "", true);
                 } else {
                     as.prefill_offset = photon_head;
-                    active_seq_len_.store(engine_.slot_pos(prefill_slot_idx), std::memory_order_relaxed);
+                    active_seq_len_.store(df2_pos_of(prefill_slot_idx), std::memory_order_relaxed);
+                    active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
                     if (!is_full) {
                         as.prefill_aligned_ckpt = 0;
                         if (engine_.use_kvarn_global()) {
@@ -1686,6 +1690,7 @@ void MuseGlimmerHttpServer::batch_loop() {
             as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
             as.prefill_offset += take;
             active_seq_len_.store(df2_pos_of(prefill_slot_idx), std::memory_order_relaxed);
+            active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
             if (as.prefill_rehydrate_at > 0 && as.prefill_offset == as.prefill_rehydrate_at && !is_last) {
                 index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
                 maybe_rehydrate_fixed_frame_slot(engine_, tok_, prefill_slot_idx, pids);
@@ -3104,6 +3109,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         dflash_->save_checkpoint(df2_ckpt_pos);
     }
     engine_.save_prefill_checkpoint();
+    active_seq_len_.store(engine_.fixed_frame_enabled()
+                              ? static_cast<int>(engine_.slot_logical_pos(0))
+                              : engine_.cur_pos(),
+                          std::memory_order_relaxed);
+    active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
     active_start_ = t1;
     active_phase_.store(2);
     {
@@ -3159,6 +3169,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         }
         res.gen_ids.push_back(tok);
         active_output_tokens_.store(res.gen_ids.size());
+        active_seq_len_.store(engine_.fixed_frame_enabled()
+                                  ? static_cast<int>(engine_.slot_logical_pos(0))
+                                  : engine_.cur_pos(),
+                              std::memory_order_relaxed);
+        active_kv_used_tokens_.store(engine_.used_kv_tokens(), std::memory_order_relaxed);
         generated_text += tok_.decode_one(tok, false);
         for (const auto& s : params.stop_sequences) {
             if (!s.empty() && generated_text.size() >= s.size() &&
@@ -3780,10 +3795,13 @@ void MuseGlimmerHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
-            {"kv_cache", engine_.use_kvarn_global() ? "kvarn-k4v4" : (engine_.kv_cache_int8() ? "int8" : "fp16")},
+            {"kv_cache", engine_.fixed_frame_enabled()
+                             ? "fixed-frame"
+                             : (engine_.use_kvarn_global() ? "kvarn-k4v4" : (engine_.kv_cache_int8() ? "int8" : "fp16"))},
             {"max_seq_len", engine_.max_seq_len()},
             {"max_batch_slots", engine_.max_batch_slots()},
             {"global_kv_tokens", engine_.total_kv_capacity_tokens()},
+            {"global_kv_used_tokens", active_kv_used_tokens_.load(std::memory_order_relaxed)},
             {"drafter", (dflash_ && dflash_->is_initialized()) ? "dflash2" : "none"},
             {"photon_enabled", engine_.photon_enabled()},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
@@ -3826,7 +3844,9 @@ void MuseGlimmerHttpServer::run() {
             {"context", {
                 {"seq_len", (active_seq_len_.load(std::memory_order_relaxed) >= 0)
                                 ? active_seq_len_.load(std::memory_order_relaxed)
-                                : engine_.cur_pos()},
+                                : (engine_.fixed_frame_enabled()
+                                       ? static_cast<int>(engine_.slot_logical_pos(0))
+                                       : engine_.cur_pos())},
                 {"max_context", engine_.max_seq_len()}
             }},
             {"host_prefix_cache", {

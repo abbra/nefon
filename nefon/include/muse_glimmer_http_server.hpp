@@ -210,6 +210,7 @@ private:
     std::atomic<size_t> active_prefix_hit_{0};
     std::atomic<size_t> active_output_tokens_{0};
     std::atomic<int> active_seq_len_{-1};
+    std::atomic<int> active_kv_used_tokens_{0};
     std::chrono::steady_clock::time_point active_start_{};
 };
 

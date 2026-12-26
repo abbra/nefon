@@ -2057,8 +2057,10 @@ async function pollStats(){
 
     if(d.global_kv_tokens > 0){
       document.getElementById('row-kvpool').style.display = 'flex';
-      const kpPct = Math.min(100, 100 * (c.seq_len||0) / d.global_kv_tokens);
-      document.getElementById('r-kvpool').textContent = fmtNum(c.seq_len||0) + ' / ' + fmtNum(d.global_kv_tokens) + ' tok (' + kpPct.toFixed(1) + '%)';
+      const kvUsed = (d.global_kv_used_tokens !== undefined && d.global_kv_used_tokens !== null)
+        ? d.global_kv_used_tokens : (c.seq_len||0);
+      const kpPct = Math.min(100, 100 * kvUsed / d.global_kv_tokens);
+      document.getElementById('r-kvpool').textContent = fmtNum(kvUsed) + ' / ' + fmtNum(d.global_kv_tokens) + ' tok (' + kpPct.toFixed(1) + '%)';
       document.getElementById('bar-kvpool').style.width = kpPct.toFixed(1) + '%';
     } else {
       document.getElementById('row-kvpool').style.display = 'none';
