@@ -150,6 +150,45 @@ int main() {
         check(schemas.empty(), "plain non-tool prompt returns empty schema list");
     }
 
+    // 6. Muse-Glimmer `// Function schemas` format placed after a long (>2K tok) system prompt
+    {
+        std::vector<std::string> vocab;
+        std::vector<int64_t> toks;
+        auto push_str = [&](const std::string& s) {
+            for (size_t i = 0; i < s.size(); i += 8) {
+                toks.push_back(static_cast<int64_t>(vocab.size()));
+                vocab.push_back(s.substr(i, 8));
+            }
+        };
+        push_str("System instructions header ");
+        for (int i = 0; i < 700; ++i) push_str("policy guideline clause "); // >2100 tokens
+        push_str("\n// Function schemas\n");
+        const int bash_tok_start = static_cast<int>(toks.size());
+        push_str("bash(\"Run a shell command in the workspace\"): {\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}\n");
+        const int bash_tok_end = static_cast<int>(toks.size());
+        push_str("read(\"Read a file from disk\"): {\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}\n");
+        push_str("edit(\"Edit an existing file\"): {\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}\n");
+        push_str("Here are examples of how to call functions\n");
+        for (int i = 0; i < 300; ++i) push_str("long conversation history message ");
+        push_str("User: please run a shell command using bash to check git status.");
+
+        std::string full_text;
+        for (const auto& piece : vocab) full_text += piece;
+        const auto schemas = hf::extract_tool_schemas_from_text(full_text);
+        check(schemas.size() == 3 && schemas[0].name == "bash" && schemas[1].name == "read" && schemas[2].name == "edit",
+              "parses Muse-Glimmer `// Function schemas` entries atomically");
+
+        const auto ranges = hf::build_atomic_tool_pin_ranges_from_tokens(
+            toks.data(), static_cast<int>(toks.size()),
+            [&](int64_t id) -> std::string { return vocab[static_cast<size_t>(id)]; },
+            /*front_exact_tokens=*/512, /*max_schemas=*/32, /*max_pin_tokens=*/4096);
+        bool covers_bash = false;
+        for (const auto& iv : ranges) {
+            if (iv.first <= bash_tok_start && iv.second >= bash_tok_end) covers_bash = true;
+        }
+        check(covers_bash, "Muse-Glimmer `// Function schemas` past 2K tokens is detected and pinned atomically");
+    }
+
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

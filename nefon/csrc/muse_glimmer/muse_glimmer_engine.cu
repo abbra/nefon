@@ -397,6 +397,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     }
     slot_pos_.assign(size_t(max_batch_slots_), 0);
     slot_logical_pos_.assign(size_t(max_batch_slots_), 0);
+    slot_swa_pos_.assign(size_t(max_batch_slots_), 0);
     slot_history_.assign(size_t(max_batch_slots_), {});
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
     slot_photon_compressed_end_.assign(size_t(max_batch_slots_), 0);
@@ -1074,6 +1075,7 @@ void MuseGlimmerEngine::reset() {
     for (auto& ck : slot_swa_ckpt_) { ck.pos = 0; ck.raw_pos = 0; ck.buf.clear(); }
     std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
     std::fill(slot_logical_pos_.begin(), slot_logical_pos_.end(), 0);
+    std::fill(slot_swa_pos_.begin(), slot_swa_pos_.end(), 0);
     for (auto& h : slot_history_) h.clear();
     std::fill(slot_photon_l02_pos_.begin(), slot_photon_l02_pos_.end(), 0);
     std::fill(slot_photon_compressed_end_.begin(), slot_photon_compressed_end_.end(), 0);
@@ -1253,6 +1255,7 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     }
     slot_pos_[size_t(slot)] = 0;
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = 0;
+    if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] = 0;
     slot_history_[size_t(slot)].clear();
     slot_photon_l02_pos_[size_t(slot)] = 0;
     if (size_t(slot) < slot_photon_compressed_end_.size()) slot_photon_compressed_end_[size_t(slot)] = 0;
@@ -1479,8 +1482,8 @@ void MuseGlimmerEngine::save_slot_prefill_checkpoint(int slot) {
         save_prefill_checkpoint();
         return;
     }
-    const int pos = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
-                        ? static_cast<int>(slot_logical_pos_[size_t(slot)])
+    const int pos = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
+                        ? static_cast<int>(slot_swa_pos_[size_t(slot)])
                         : slot_pos_[size_t(slot)];
     const int raw_pos = static_cast<int>(slot_history_[size_t(slot)].size());
     auto& ck = slot_swa_ckpt_[size_t(slot)];
@@ -1499,8 +1502,8 @@ void MuseGlimmerEngine::save_slot_prefill_checkpoint(int slot) {
 
 void MuseGlimmerEngine::save_prefill_checkpoint() {
     if (!initialized_) return;
-    const int pos = (fixed_frame_global_ && !slot_logical_pos_.empty())
-                        ? static_cast<int>(slot_logical_pos_[0])
+    const int pos = (fixed_frame_global_ && !slot_swa_pos_.empty())
+                        ? static_cast<int>(slot_swa_pos_[0])
                         : cur_pos_;
     const int raw_pos = static_cast<int>(history_ids_.size());
     if (pos < 128) {
@@ -1554,8 +1557,8 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
     }
     const int slack = swa_slack();
     const int ck_slack = swa_ckpt_slack();
-    const int cur_swa = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
-                            ? static_cast<int>(slot_logical_pos_[size_t(slot)])
+    const int cur_swa = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
+                            ? static_cast<int>(slot_swa_pos_[size_t(slot)])
                             : cur;
     const int new_swa = cur_swa - trim;
     bool ok = (new_swa == cur_swa || cur_swa <= swa_cap_ || (cur_swa - new_swa) <= slack);
@@ -1608,6 +1611,9 @@ bool MuseGlimmerEngine::try_reuse_prefix_slot(int slot, int new_raw_pos) {
         }
         if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
             slot_logical_pos_[size_t(slot)] = new_raw_pos;
+            if (size_t(slot) < slot_swa_pos_.size()) {
+                slot_swa_pos_[size_t(slot)] = std::max<int64_t>(new_pos, slot_swa_pos_[size_t(slot)] - trim);
+            }
             return true;
         }
         const size_t keep_pages = size_t((new_pos + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE);
@@ -1692,8 +1698,8 @@ bool MuseGlimmerEngine::can_reuse_prefix_slot(int slot, int new_raw_pos) const {
     }
     const int slack = swa_slack();
     const int ck_slack = swa_ckpt_slack();
-    const int cur_swa = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
-                            ? static_cast<int>(slot_logical_pos_[size_t(slot)])
+    const int cur_swa = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
+                            ? static_cast<int>(slot_swa_pos_[size_t(slot)])
                             : cur;
     const int new_swa = cur_swa - trim;
     if (new_swa == cur_swa || cur_swa <= swa_cap_ || (cur_swa - new_swa) <= slack) return true;
@@ -2734,6 +2740,9 @@ void MuseGlimmerEngine::rewind_slot_to(int slot, int new_pos) {
     if (fixed_frame_global_ && trim > 0 && size_t(slot) < slot_logical_pos_.size()) {
         slot_logical_pos_[size_t(slot)] = std::max<int64_t>(new_pos, slot_logical_pos_[size_t(slot)] - trim);
     }
+    if (fixed_frame_global_ && trim > 0 && size_t(slot) < slot_swa_pos_.size()) {
+        slot_swa_pos_[size_t(slot)] = std::max<int64_t>(new_pos, slot_swa_pos_[size_t(slot)] - trim);
+    }
     if (trim > 0 && size_t(slot) < slot_history_.size() && slot_history_[size_t(slot)].size() >= size_t(trim)) {
         slot_history_[size_t(slot)].resize(slot_history_[size_t(slot)].size() - size_t(trim));
     }
@@ -2789,8 +2798,8 @@ void MuseGlimmerEngine::commit_tree_slots(
     const size_t swa_slot_stride = size_t(swa_cap_) * size_t(KVD);
     const size_t swa_layer_stride = size_t(max_batch_slots_) * swa_slot_stride;
     const int cur_phys = (slot == 0) ? cur_pos_ : slot_pos_[size_t(slot)];
-    const int swa_base_pos = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
-        ? static_cast<int>(slot_logical_pos_[size_t(slot)] - static_cast<int64_t>(cur_phys - base_pos))
+    const int swa_base_pos = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
+        ? static_cast<int>(slot_swa_pos_[size_t(slot)] - static_cast<int64_t>(cur_phys - base_pos))
         : base_pos;
     launch_mg_compact_tree_kv_f16(
         d_swa_k_cache_ + size_t(slot) * swa_slot_stride,
@@ -2863,8 +2872,8 @@ int32_t MuseGlimmerEngine::forward_chunk(
     const int past_len = is_batched ? 0 : ((max_batch_slots_ == 1) ? cur_pos_ : slot_pos_[size_t(slot_id)]);
     const int swa_past_len = is_batched
         ? 0
-        : ((fixed_frame_global_ && size_t(slot_id) < slot_logical_pos_.size())
-               ? static_cast<int>(slot_logical_pos_[size_t(slot_id)])
+        : ((fixed_frame_global_ && size_t(slot_id) < slot_swa_pos_.size())
+               ? static_cast<int>(slot_swa_pos_[size_t(slot_id)])
                : past_len);
     const int32_t* d_swa_past_len = (d_past_len != nullptr)
         ? (fixed_frame_global_ ? d_swa_cur_pos_ : d_past_len)
@@ -2908,8 +2917,8 @@ int32_t MuseGlimmerEngine::forward_chunk(
             }
             bslots[static_cast<size_t>(m)] = s;
             bpos[static_cast<size_t>(m)]   = slot_pos_[size_t(s)];
-            swa_bpos[static_cast<size_t>(m)] = (fixed_frame_global_ && size_t(s) < slot_logical_pos_.size())
-                ? static_cast<int32_t>(slot_logical_pos_[size_t(s)])
+            swa_bpos[static_cast<size_t>(m)] = (fixed_frame_global_ && size_t(s) < slot_swa_pos_.size())
+                ? static_cast<int32_t>(slot_swa_pos_[size_t(s)])
                 : slot_pos_[size_t(s)];
             cur_batch_slots_[m]            = s;
             cur_batch_pos_[m]              = slot_pos_[size_t(s)];
@@ -3946,8 +3955,8 @@ void MuseGlimmerEngine::verify_block_impl(
             tok32[i] = static_cast<int32_t>(t);
         }
         const int32_t past = cur_slot_pos;
-        const int32_t swa_past = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
-            ? static_cast<int32_t>(slot_logical_pos_[size_t(slot)])
+        const int32_t swa_past = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
+            ? static_cast<int32_t>(slot_swa_pos_[size_t(slot)])
             : past;
         ensure_slot_pages(slot, past + B);
         HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, tok32, size_t(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -3989,6 +3998,9 @@ void MuseGlimmerEngine::verify_block_impl(
         if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
             slot_logical_pos_[size_t(slot)] += B;
         }
+        if (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size()) {
+            slot_swa_pos_[size_t(slot)] += B;
+        }
         if (slot == 0) cur_pos_ = slot_pos_[0];
         return;
     }
@@ -3997,6 +4009,9 @@ void MuseGlimmerEngine::verify_block_impl(
     forward_chunk(h_tokens, B, false, nullptr, d_taps_out, kTapLayers, d_taps_out ? 5 : 0, slot);
     if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
         slot_logical_pos_[size_t(slot)] += B;
+    }
+    if (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size()) {
+        slot_swa_pos_[size_t(slot)] += B;
     }
     verify_tree_active_ = false;
     run_out_proj(B >= 4 && B <= 16);
@@ -4089,7 +4104,7 @@ bool MuseGlimmerEngine::will_photon_compress(const int64_t* h_tokens, int num_to
         }
     }
     const int C = (photon_compress_ >= 2) ? photon_compress_
-                : (high_entropy ? 4 : ((num_tokens >= 24576) ? (fixed_frame_global_ ? 16 : 32) : 8));
+                : (fixed_frame_global_ ? 4 : ((num_tokens >= 24576) ? 32 : 8));
     const int h_cfg = std::min(photon_head_tokens_, 512);
     const int t_cfg = std::max(photon_tail_tokens_, std::min(2048, std::max(256, num_tokens / 4)));
     const int head = std::min(h_cfg, num_tokens);
@@ -4134,9 +4149,9 @@ int32_t MuseGlimmerEngine::prefill_slot(
         }
 
         const int C = (photon_compress_ >= 2) ? photon_compress_
-                    : (high_entropy ? 4
+                    : (fixed_frame_global_ ? 4
                     : (dense_large ? ((num_tokens >= 49152) ? 16 : 8)
-                                   : ((num_tokens >= 24576) ? (fixed_frame_global_ ? 16 : 32) : 8)));
+                                   : ((num_tokens >= 24576) ? 32 : 8)));
         const int cap_head = dense_large ? 1024 : 512;
         const int min_ff_tail = (fixed_frame_global_ && (query_tail == nullptr || query_tail_len < 1024)) ? 1024 : 256;
         const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(min_ff_tail, num_tokens / 4));
@@ -4249,10 +4264,13 @@ int32_t MuseGlimmerEngine::prefill_slot(
                 }
                 if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size()) &&
                     !slot_pinned_exact_ranges_[static_cast<size_t>(slot)].empty()) {
+                    const int raw_base_pin = static_cast<int>(slot_history_[size_t(slot)].size());
+                    const int mid_raw_b = raw_base_pin + head;
+                    const int mid_raw_e = mid_raw_b + mid_aligned;
                     for (const auto& iv : slot_pinned_exact_ranges_[static_cast<size_t>(slot)]) {
-                        if (iv.second <= head || iv.first >= head + mid_aligned) continue;
-                        const int w0 = std::max(0, (iv.first - head) / C);
-                        const int w1 = std::min(n_win, (iv.second - head + C - 1) / C);
+                        if (iv.second <= mid_raw_b || iv.first >= mid_raw_e) continue;
+                        const int w0 = std::max(0, (iv.first - mid_raw_b) / C);
+                        const int w1 = std::min(n_win, (iv.second - mid_raw_b + C - 1) / C);
                         for (int w = w0; w < w1; ++w) {
                             is_salient[static_cast<size_t>(w)] = 1;
                         }
@@ -4299,14 +4317,17 @@ int32_t MuseGlimmerEngine::prefill_slot(
                         if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
                             slot_logical_pos_[size_t(slot)] += c;
                         }
+                        if (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size()) {
+                            slot_swa_pos_[size_t(slot)] += c;
+                        }
                         off += c;
                     }
                     return tok_out;
                 };
 
                 auto sync_l02_pos = [&]() {
-                    slot_photon_l02_pos_[size_t(slot)] = (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size())
-                        ? static_cast<int>(slot_logical_pos_[size_t(slot)])
+                    slot_photon_l02_pos_[size_t(slot)] = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
+                        ? static_cast<int>(slot_swa_pos_[size_t(slot)])
                         : slot_pos_[size_t(slot)];
                 };
 
@@ -4423,6 +4444,7 @@ int32_t MuseGlimmerEngine::prefill_slot(
             last_tok = forward_chunk(h_tokens + offset, chunk, is_last, is_last ? h_logits_out : nullptr,
                                      nullptr, nullptr, 0, slot, nullptr);
             slot_logical_pos_[size_t(slot)] += chunk;
+            if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] += chunk;
             offset += chunk;
             if (!is_last && cancel_check_ && cancel_check_()) {
                 return 0;
@@ -4497,6 +4519,9 @@ int32_t MuseGlimmerEngine::prefill_slot_chunk(
                                  slot, nullptr);
         if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
             slot_logical_pos_[size_t(slot)] += c;
+        }
+        if (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size()) {
+            slot_swa_pos_[size_t(slot)] += c;
         }
         if (d_taps_out && on_subchunk) {
             on_subchunk(static_cast<int>(lpast), c, d_taps_out);
@@ -4612,8 +4637,8 @@ void MuseGlimmerEngine::batched_decode_step_impl(
             tok32[m]  = static_cast<int32_t>(t);
             bslots[m] = s;
             bpos[m]   = slot_pos_[size_t(s)];
-            swa_bpos[m] = (fixed_frame_global_ && size_t(s) < slot_logical_pos_.size())
-                ? static_cast<int32_t>(slot_logical_pos_[size_t(s)])
+            swa_bpos[m] = (fixed_frame_global_ && size_t(s) < slot_swa_pos_.size())
+                ? static_cast<int32_t>(slot_swa_pos_[size_t(s)])
                 : slot_pos_[size_t(s)];
             if (!suppress_history_) {
                 slot_history_[size_t(s)].push_back(t);
@@ -4661,6 +4686,9 @@ void MuseGlimmerEngine::batched_decode_step_impl(
             if (fixed_frame_global_ && size_t(s) < slot_logical_pos_.size()) {
                 slot_logical_pos_[size_t(s)] += 1;
             }
+            if (fixed_frame_global_ && size_t(s) < slot_swa_pos_.size()) {
+                slot_swa_pos_[size_t(s)] += 1;
+            }
             if (s == 0) cur_pos_ = slot_pos_[0];
         }
         HF_CUDA_CHECK(cudaGraphLaunch(g_exec, stream_));
@@ -4685,6 +4713,7 @@ void MuseGlimmerEngine::batched_decode_step_impl(
         for (int m = 0; m < B; ++m) {
             const int s = h_slots[m];
             if (size_t(s) < slot_logical_pos_.size()) slot_logical_pos_[size_t(s)] += 1;
+            if (size_t(s) < slot_swa_pos_.size()) slot_swa_pos_[size_t(s)] += 1;
         }
     }
     run_batched_out_proj();
@@ -4771,8 +4800,8 @@ void MuseGlimmerEngine::batched_verify_step(
         tok32[m]  = static_cast<int32_t>(t);
         bslots[m] = s;
         bpos[m]   = p;
-        swa_bpos[m] = (fixed_frame_global_ && size_t(s) < slot_logical_pos_.size())
-            ? static_cast<int32_t>(slot_logical_pos_[size_t(s)] + static_cast<int64_t>(p - slot_pos_[size_t(s)]))
+        swa_bpos[m] = (fixed_frame_global_ && size_t(s) < slot_swa_pos_.size())
+            ? static_cast<int32_t>(slot_swa_pos_[size_t(s)] + static_cast<int64_t>(p - slot_pos_[size_t(s)]))
             : p;
         ensure_slot_pages(s, p + 1);
     }
@@ -4881,6 +4910,9 @@ void MuseGlimmerEngine::commit_slot_tokens(int slot, const int64_t* tokens, int 
     slot_pos_[size_t(slot)] += count;
     if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
         slot_logical_pos_[size_t(slot)] += count;
+    }
+    if (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size()) {
+        slot_swa_pos_[size_t(slot)] += count;
     }
     if (slot == 0) cur_pos_ = slot_pos_[0];
 }
@@ -5135,12 +5167,15 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
 
     for (int l = 1; l < cfg_.num_layers; ++l) {
         const bool l_swa = layers_[size_t(l)].is_swa;
-        const int l_past = (l_swa && fixed_frame_global_ && size_t(slot_id) < slot_logical_pos_.size())
-            ? static_cast<int>(slot_logical_pos_[size_t(slot_id)])
+        const int l_past = (l_swa && fixed_frame_global_ && size_t(slot_id) < slot_swa_pos_.size())
+            ? static_cast<int>(slot_swa_pos_[size_t(slot_id)])
             : slot_pos_[size_t(slot_id)];
         run_layer(l, M_out, l_past);
     }
     slot_pos_[size_t(slot_id)] += M_out;
+    if (fixed_frame_global_ && size_t(slot_id) < slot_swa_pos_.size()) {
+        slot_swa_pos_[size_t(slot_id)] += M_out;
+    }
     if (fixed_frame_global_ && size_t(slot_id) < slot_logical_pos_.size()) {
         slot_logical_pos_[size_t(slot_id)] += static_cast<int64_t>(M_out) * static_cast<int64_t>(C);
     }
@@ -5185,6 +5220,9 @@ int32_t MuseGlimmerEngine::prefill_with_taps(
                                  d_taps_buf, kTapLayers, 5);
         if (fixed_frame_global_ && !slot_logical_pos_.empty()) {
             slot_logical_pos_[0] += chunk;
+        }
+        if (fixed_frame_global_ && !slot_swa_pos_.empty()) {
+            slot_swa_pos_[0] += chunk;
         }
         if (on_chunk) {
             on_chunk(static_cast<int>(lpast), chunk, d_taps_buf);
@@ -5270,6 +5308,7 @@ void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(int slot, const int64_t* 
     // position-invariant).
     const int saved_pos = slot_pos_[size_t(slot)];
     const int64_t saved_lpos = (size_t(slot) < slot_logical_pos_.size()) ? slot_logical_pos_[size_t(slot)] : 0;
+    const int64_t saved_spos = (size_t(slot) < slot_swa_pos_.size()) ? slot_swa_pos_[size_t(slot)] : 0;
     struct SuppressGuard {
         bool& f;
         explicit SuppressGuard(bool& flag) : f(flag) { f = true; }
@@ -5278,6 +5317,7 @@ void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(int slot, const int64_t* 
 
     slot_pos_[size_t(slot)] = fixed_frame_cfg_.recalled_start();
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = 0;
+    if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] = 0;
     if (slot == 0) cur_pos_ = slot_pos_[0];
     ensure_slot_pages(slot, fixed_frame_cfg_.recalled_start() + cap);
     if (d_global_kv_logit_bias_) {
@@ -5291,9 +5331,13 @@ void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(int slot, const int64_t* 
         if (size_t(slot) < slot_logical_pos_.size()) {
             slot_logical_pos_[size_t(slot)] += c;
         }
+        if (size_t(slot) < slot_swa_pos_.size()) {
+            slot_swa_pos_[size_t(slot)] += c;
+        }
     }
     slot_pos_[size_t(slot)] = std::max(saved_pos, fixed_frame_cfg_.recalled_start() + cap);
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = saved_lpos;
+    if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] = saved_spos;
     if (slot == 0) cur_pos_ = slot_pos_[0];
     swa_slot_copy(slot, /*to_host=*/false, saved_swa);
 }
@@ -5306,6 +5350,9 @@ int32_t MuseGlimmerEngine::decode_step(int64_t token_id, float* h_logits_out) {
     const int32_t tok = forward_chunk(&token_id, 1, true, h_logits_out);
     if (fixed_frame_global_ && !slot_logical_pos_.empty()) {
         slot_logical_pos_[0] += 1;
+    }
+    if (fixed_frame_global_ && !slot_swa_pos_.empty()) {
+        slot_swa_pos_[0] += 1;
     }
     return tok;
 }

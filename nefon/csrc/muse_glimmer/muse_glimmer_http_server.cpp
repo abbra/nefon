@@ -81,7 +81,8 @@ void maybe_rehydrate_fixed_frame_slot(
         for (int i = off; i < end; ++i) {
             ptext += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
         }
-        if (off == 0 && ptext.find("<tool") != std::string::npos) {
+        if ((off == 0 && ptext.find("<tool") != std::string::npos) ||
+            (off < 8192 && ptext.find("// Function schemas") != std::string::npos)) {
             store.ingest_segment(ptext, ptoks, off, step);
         } else {
             store.add_passage(std::move(ptext), std::move(ptoks), off);
@@ -1653,8 +1654,10 @@ void MuseGlimmerHttpServer::batch_loop() {
             const bool allow_multi_photon = (std::getenv("NEFON_NO_MULTI_SLOT_PHOTON") == nullptr);
             const size_t photon_head = can_df2_slot(prefill_slot_idx) ? as.prefill_tap_start : pids.size();
             const size_t photon_delta = (photon_head > as.prefill_offset) ? (photon_head - as.prefill_offset) : 0;
+            // Never run a blocking multi-second monolithic prefill_slot() while another slot is
+            // actively decoding (that stalls active decoders down to ~1-13 t/s and triggers client aborts).
             const bool slot_photon_ok = allow_multi_photon
-                ? (decoding_count == 0 || photon_delta >= 16384)
+                ? (decoding_count == 0)
                 : (prefill_slot_idx == 0 && active_count == 1);
             const bool offset_ok_for_photon = (as.prefill_offset == 0) || engine_.fixed_frame_enabled();
             if (slot_photon_ok &&
@@ -1664,6 +1667,16 @@ void MuseGlimmerHttpServer::batch_loop() {
                 const bool greedy = (r->params->temperature <= 0.0f);
                 const bool is_full = (photon_head == pids.size());
                 const bool was_cold = (as.prefill_offset == 0);
+                if (was_cold && hf::atomic_tool_schema_enabled() && pids.size() >= 4096) {
+                    engine_.add_slot_pinned_exact_ranges(
+                        prefill_slot_idx,
+                        hf::build_atomic_tool_pin_ranges_from_tokens(
+                            pids.data(), static_cast<int>(pids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); },
+                            /*front_exact_tokens=*/512,
+                            /*max_schemas=*/32,
+                            /*max_pin_tokens=*/4096));
+                }
                 engine_.set_cancel_check(r->should_abort);
                 const auto t0 = std::chrono::steady_clock::now();
                 int32_t tok = engine_.prefill_slot(

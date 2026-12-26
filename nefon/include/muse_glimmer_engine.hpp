@@ -373,6 +373,7 @@ private:
     hf::fixed_frame::FixedFrameConfig fixed_frame_cfg_ = hf::fixed_frame::FixedFrameConfig::muse_glimmer_default();
     float* d_ff_gist_mass_ = nullptr; // [max_batch_slots, n_glob, num_kv_heads, gist_cap]
     std::vector<int64_t> slot_logical_pos_;
+    std::vector<int64_t> slot_swa_pos_;
     int last_prefill_compressed_from_ = -1;
     hf::kvarn::KVarNMode kvarn_mode_ = hf::kvarn::KVarNMode::OFF;
     hf::kvarn::KVarNTileLayout kvarn_layout_{};

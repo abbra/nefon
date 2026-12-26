@@ -268,12 +268,47 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
         (head.find("<tool_") != std::string_view::npos) ||
         (head.find("<functions") != std::string_view::npos) ||
         (head.find("<available_tools") != std::string_view::npos) ||
+        (head.find("// Function schemas") != std::string_view::npos) ||
         (head.find("\"inputSchema\"") != std::string_view::npos) ||
         (head.find("\"input_schema\"") != std::string_view::npos) ||
         (head.find("\"parametersJsonSchema\"") != std::string_view::npos) ||
         (head.find("\"function_declarations\"") != std::string_view::npos) ||
         (head.find("\"parameters\"") != std::string_view::npos);
     if (!maybe_tools) return out;
+
+    // 0. Scan Muse-Glimmer `// Function schemas` blocks (`name("desc"): {...}` lines).
+    bool found_wrapper = false;
+    if (const size_t fs_pos = head.find("// Function schemas"); fs_pos != std::string_view::npos) {
+        size_t line_s = head.find('\n', fs_pos);
+        size_t sec_end = head.find("\n\nHere are examples of how to call functions", fs_pos);
+        if (sec_end == std::string_view::npos) sec_end = head.size();
+        while (line_s != std::string_view::npos && line_s + 1 < sec_end) {
+            ++line_s;
+            size_t line_e = head.find('\n', line_s);
+            if (line_e == std::string_view::npos || line_e > sec_end) line_e = sec_end;
+            const std::string_view line = head.substr(line_s, line_e - line_s);
+            if (line.empty()) {
+                line_s = line_e;
+                continue;
+            }
+            const size_t lp = line.find('(');
+            const size_t brace = line.find('{', lp == std::string_view::npos ? 0 : lp);
+            if (lp != std::string_view::npos && lp > 0 && lp <= 96 && brace != std::string_view::npos) {
+                std::string_view nm = line.substr(0, lp);
+                while (!nm.empty() && (nm.front() == ' ' || nm.front() == '\t')) nm.remove_prefix(1);
+                while (!nm.empty() && (nm.back() == ' ' || nm.back() == '\t')) nm.remove_suffix(1);
+                if (!nm.empty() && nm.find(' ') == std::string_view::npos) {
+                    ToolSchemaEntry entry;
+                    entry.name = std::string(nm);
+                    entry.byte_begin = line_s;
+                    entry.byte_end = line_e;
+                    out.push_back(std::move(entry));
+                    found_wrapper = true;
+                }
+            }
+            line_s = line_e;
+        }
+    }
 
     // 1. Scan recognized XML container wrappers first so we keep exact wrapper boundaries.
     static constexpr const char* kWrappers[][2] = {
@@ -283,7 +318,6 @@ inline std::vector<ToolSchemaEntry> extract_tool_schemas_from_text(
         {"<available_tools>", "</available_tools>"},
         {"<tool_declarations>", "</tool_declarations>"},
     };
-    bool found_wrapper = false;
     for (const auto& pair : kWrappers) {
         const std::string_view otag = pair[0];
         const std::string_view ctag = pair[1];
@@ -511,7 +545,7 @@ inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges_from_tokens
     if (!atomic_tool_schema_enabled() || !prompt_ids || total_tokens <= front_exact_tokens + 256) {
         return {};
     }
-    const int probe_lim = std::min(total_tokens, 2048);
+    const int probe_lim = std::min(total_tokens, 6144);
     std::string head_text;
     head_text.reserve(static_cast<size_t>(probe_lim) * 5);
     std::vector<size_t> cum_bytes;
@@ -527,6 +561,7 @@ inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges_from_tokens
         (head_text.find("<tool_") != std::string::npos) ||
         (head_text.find("<functions") != std::string::npos) ||
         (head_text.find("<available_tools") != std::string::npos) ||
+        (head_text.find("// Function schemas") != std::string::npos) ||
         (head_text.find("\"inputSchema\"") != std::string::npos) ||
         (head_text.find("\"input_schema\"") != std::string::npos) ||
         (head_text.find("\"parametersJsonSchema\"") != std::string::npos) ||
@@ -536,14 +571,16 @@ inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges_from_tokens
 
     const int scan_lim = std::min(total_tokens, max_scan_tokens);
     static constexpr const char* kCloseTags[] = {
-        "</tools>", "</tool_definitions>", "</functions>", "</available_tools>", "</tool_declarations>"
+        "</tools>", "</tool_definitions>", "</functions>", "</available_tools>", "</tool_declarations>",
+        "Here are examples of how to call functions"
     };
     bool has_open_xml =
         (head_text.find("<tools>") != std::string::npos) ||
         (head_text.find("<tool_definitions>") != std::string::npos) ||
         (head_text.find("<functions>") != std::string::npos) ||
         (head_text.find("<available_tools>") != std::string::npos) ||
-        (head_text.find("<tool_declarations>") != std::string::npos);
+        (head_text.find("<tool_declarations>") != std::string::npos) ||
+        (head_text.find("// Function schemas") != std::string::npos);
     auto has_close_xml = [&]() {
         for (const char* ct : kCloseTags) {
             if (head_text.find(ct) != std::string::npos) return true;
