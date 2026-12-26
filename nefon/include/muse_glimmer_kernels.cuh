@@ -46,16 +46,18 @@ void launch_mg_rmsnorm_i8(
     float* out_sum,
     int M, int H, float eps,
     cudaStream_t stream,
-    float out_scale_mult = 1.0f);
+    float out_scale_mult = 1.0f,
+    bool per128 = false);
 
-// FP32 -> Q8_32 quantization (H % 32 == 0)
+// FP32 -> Q8_32 (or Q8_128 when per128=true) quantization (H % 32 == 0)
 void launch_mg_f32_to_i8(
     const float* x,
     int8_t* out_i8,
     float* out_scale,
     float* out_sum,
     int M, int H,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool per128 = false);
 
 // residual[m, d] += x[m, d] * rsqrt(mean(x[m, :]^2) + eps) * w[d]
 void launch_mg_rmsnorm_res_add(
@@ -80,7 +82,7 @@ void launch_mg_rmsnorm_res_add_norm(
 void launch_mg_rmsnorm_res_add_norm_i8(
     float* residual, const float* x, const float* w_post, const float* w_next,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream);
+    int M, int H, float eps, cudaStream_t stream, bool per128 = false);
 
 void launch_mg_rmsnorm_res_add_norm_bf16(
     float* residual, const float* x, const float* w_post, const float* w_next,
@@ -145,7 +147,8 @@ void launch_mg_gqa_attention(
     int8_t* out_i8 = nullptr,
     float* out_scale = nullptr,
     float* out_sum = nullptr,
-    const float* d_kv_logit_bias = nullptr);
+    const float* d_kv_logit_bias = nullptr,
+    bool out_i8_per128 = false);
 
 // Fill physical KV logit bias slots [start_pos, start_pos + count) with `value`.
 // When `d_page_table != nullptr`, writes physical index `(d_page_table[p >> 7] << 7) + (p & 127)`.
@@ -389,7 +392,8 @@ void launch_mg_gqa_attention_kvarn(
     int8_t* out_i8 = nullptr,
     float* out_scale = nullptr,
     float* out_sum = nullptr,
-    const float* d_kv_logit_bias = nullptr);
+    const float* d_kv_logit_bias = nullptr,
+    bool out_i8_per128 = false);
 
 void launch_mg_gqa_attention_batched_kvarn(
     const float* q, const uint8_t* kvarn_tiles, size_t tile_bytes,
@@ -401,7 +405,8 @@ void launch_mg_gqa_attention_batched_kvarn(
     cudaStream_t stream,
     const int32_t* d_eff_pos = nullptr,
     bool pt_indexed_by_m = false,
-    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr);
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr,
+    bool out_i8_per128 = false);
 
 void launch_mg_top2_rows_f32(
     const float* logits, int M, int V, int32_t* d_top2_ids,

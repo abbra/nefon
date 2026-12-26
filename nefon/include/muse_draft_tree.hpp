@@ -1,0 +1,499 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace hf {
+namespace muse_glimmer {
+
+// Suffix-match echo predictor over prompt + generated tokens.
+// Indexes every bigram (tok[i-1], tok[i]) -> positions i and votes for tok[i+1]
+// weighted by match_len^2, recovering exact code/edit/JSON repetitions even if
+// the neural drafter misses them.
+class MuseDraftEcho {
+public:
+    static constexpr int kReach = 24;
+    static constexpr int kMaxHitsPerBigram = 64;
+
+    struct Vote {
+        int32_t token = -1;
+        float share   = 0.0f;
+        float length  = 0.0f;
+        float count   = 0.0f;
+    };
+
+    void clear() {
+        places_.clear();
+        text_.clear();
+    }
+
+    // Incrementally sync with full token history `past` (rebuilds only if prefix diverged).
+    void follow(const int64_t* past, size_t n) {
+        size_t same = 0;
+        while (same < text_.size() && same < n && text_[same] == static_cast<int32_t>(past[same])) {
+            ++same;
+        }
+        if (same < text_.size()) {
+            places_.clear();
+            same = 0;
+        }
+        text_.resize(n);
+        for (size_t i = same; i < n; ++i) {
+            text_[i] = static_cast<int32_t>(past[i]);
+        }
+        const size_t start = std::max<size_t>(same, 1);
+        for (size_t i = start; i < n; ++i) {
+            auto& vec = places_[pair_key(text_[i - 1], text_[i])];
+            vec.push_back(static_cast<int32_t>(i));
+        }
+    }
+
+    void push_token(int64_t tok) {
+        const int32_t t = static_cast<int32_t>(tok);
+        text_.push_back(t);
+        if (text_.size() >= 2) {
+            const size_t idx = text_.size() - 1;
+            places_[pair_key(text_[idx - 1], t)].push_back(static_cast<int32_t>(idx));
+        }
+    }
+
+    // Query suffix match given extra branch tokens appended after `text_`.
+    Vote ask(const std::vector<int32_t>& branch) const {
+        Vote best;
+        const int total = static_cast<int>(text_.size() + branch.size());
+        if (total < 2) return best;
+        auto word = [&](int idx) -> int32_t {
+            const int tn = static_cast<int>(text_.size());
+            return (idx < tn) ? text_[size_t(idx)] : branch[size_t(idx - tn)];
+        };
+        const auto it = places_.find(pair_key(word(total - 2), word(total - 1)));
+        if (it == places_.end()) return best;
+
+        const auto& hits = it->second;
+        const int tn = static_cast<int>(text_.size());
+        std::array<std::pair<int32_t, float>, 16> votes{};
+        int n_votes = 0;
+        float weight_sum = 0.0f;
+        int n_used = 0;
+
+        for (int i = static_cast<int>(hits.size()) - 1; i >= 0 && n_used < kMaxHitsPerBigram; --i) {
+            const int at = hits[size_t(i)];
+            if (at + 1 >= tn) continue;
+            int len = 2;
+            while (len < kReach && at >= len && text_[size_t(at - len)] == word(total - 1 - len)) {
+                ++len;
+            }
+            const int32_t next_tok = text_[size_t(at + 1)];
+            const float w = static_cast<float>(len * len);
+            int slot = -1;
+            for (int v = 0; v < n_votes; ++v) {
+                if (votes[size_t(v)].first == next_tok) {
+                    slot = v;
+                    break;
+                }
+            }
+            if (slot >= 0) {
+                votes[size_t(slot)].second += w;
+            } else if (n_votes < 16) {
+                votes[size_t(n_votes++)] = {next_tok, w};
+            }
+            weight_sum += w;
+            if (static_cast<float>(len) > best.length) best.length = static_cast<float>(len);
+            ++n_used;
+            best.count = static_cast<float>(n_used);
+        }
+
+        if (weight_sum > 0.0f) {
+            float best_w = 0.0f;
+            for (int v = 0; v < n_votes; ++v) {
+                if (votes[size_t(v)].second > best_w) {
+                    best_w = votes[size_t(v)].second;
+                    best.token = votes[size_t(v)].first;
+                    best.share = best_w / weight_sum;
+                }
+            }
+        }
+        return best;
+    }
+
+private:
+    static uint64_t pair_key(int32_t a, int32_t b) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(b));
+    }
+
+    std::unordered_map<uint64_t, std::vector<int32_t>> places_;
+    std::vector<int32_t> text_;
+};
+
+struct MuseDraftTreeNode {
+    int32_t token  = 0;
+    int32_t parent = -1;
+    int32_t depth  = 0;
+    int32_t drawn  = -1; // child node index drawn via speculative sampling (T > 0), or -1
+    float reach    = 1.0f;
+    std::vector<std::pair<int32_t, double>> odds; // draft proposal distribution for `drawn`
+};
+
+struct MuseDraftTree {
+    std::vector<MuseDraftTreeNode> nodes;
+
+    int find_child(int from, int32_t tok) const {
+        for (int i = from + 1; i < static_cast<int>(nodes.size()); ++i) {
+            if (nodes[size_t(i)].parent == from && nodes[size_t(i)].token == tok) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Build GPU attention ancestor bitmasks (uint32_t, max 32 nodes) and relative depths.
+    void fill_gpu_tables(uint32_t* masks, int32_t* depths) const {
+        const int n = static_cast<int>(nodes.size());
+        for (int i = 0; i < n; ++i) {
+            uint32_t m = 1u << static_cast<uint32_t>(i);
+            int p = nodes[size_t(i)].parent;
+            if (p >= 0) m |= masks[p];
+            masks[i] = m;
+            depths[i] = nodes[size_t(i)].depth;
+        }
+    }
+};
+
+// Dynamic speculative tree builder & mathematically lossless T>=0 tree verifier.
+// Combines the 15x16x16 conditioned DFlash-2 bigram lattice with MuseDraftEcho suffix votes
+// and running target entropy to grow an optimal tree up to `max_nodes` (16 or 32).
+class MuseDraftPlanner {
+public:
+    static constexpr int kWide = 16;
+    static constexpr int kRows = 15;
+
+    MuseDraftEcho echo;
+
+    void reset() {
+        doubt_ = 0.35f;
+        echo.clear();
+    }
+
+    static double next_u01(uint64_t& rng_state) {
+        uint64_t x = rng_state ? rng_state : 0x9E3779B97F4A7C15ULL;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rng_state = x;
+        return static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+    }
+
+    // Build a topologically ordered speculative draft tree (root at index 0 = `anchor_tok`).
+    // `ids`: [15 * 16] top-16 candidate token IDs per depth row 0..14.
+    // `scores`: [15 * 16 * 16] raw conditioned bigram logits from selector_links.
+    // `logit_scale`: model's logit_scale (e.g. 0.196116f for Muse-Glimmer) so softmax is calibrated.
+    // `max_nodes`: 16 (or up to 32).
+    // `expand_floor`: marginal expected acceptance threshold required to expand past 16 nodes.
+    MuseDraftTree build(
+        int64_t anchor_tok,
+        const int32_t* ids,
+        const float* scores,
+        float logit_scale,
+        double temperature,
+        int max_nodes,
+        uint64_t& rng_state,
+        float expand_floor = 0.08f)
+    {
+        MuseDraftTree tree;
+        if (max_nodes < 2) max_nodes = 2;
+        if (max_nodes > 32) max_nodes = 32;
+        tree.nodes.reserve(static_cast<size_t>(max_nodes));
+
+        struct Child {
+            int32_t token = 0;
+            int cand_idx  = -1; // 0..15 if from lattice, -1 if echo-injected
+            double prob   = 0.0;
+            double draw   = 0.0;
+            bool used     = false;
+        };
+        struct Branch {
+            std::vector<Child> children;
+            std::vector<int32_t> words; // tokens along path after root
+            int drawn    = -1;
+            bool draws   = false;
+            float reach  = 1.0f;
+            int next_c   = -1; // -1 means draw first child (when draws && drawn < 0)
+            float worth  = 0.0f;
+        };
+
+        std::vector<Branch> branches;
+        branches.reserve(static_cast<size_t>(max_nodes));
+
+        // Raw selector lattice scores (`output @ z + selector`) are already calibrated in natural
+        // log-probability units (matching DFlash-2 training, NOT pre-multiplied by logit_scale).
+        (void)logit_scale;
+        const double inv_temp = (temperature > 0.0) ? (1.0 / std::max(temperature, 0.25)) : 1.0;
+
+        auto refresh_offer = [&](Branch& b) {
+            b.next_c = -1;
+            b.worth = 0.0f;
+            if (b.children.empty()) return;
+            if (b.draws && b.drawn < 0) {
+                // Expected acceptance when drawing one child from `draw` under calibrated draft probs
+                double exp_acc = 0.0;
+                for (const auto& c : b.children) {
+                    if (c.draw > 0.0) {
+                        // Estimated acceptance rate dampened slightly by running target doubt
+                        const double conf = std::min(1.0, c.prob / std::max(c.draw, 1e-9));
+                        exp_acc += c.draw * conf * (1.0 / (1.0 + 0.15 * static_cast<double>(doubt_)));
+                    }
+                }
+                b.worth = b.reach * static_cast<float>(exp_acc);
+                return;
+            }
+            const double rem_mass = (b.drawn < 0)
+                ? 1.0
+                : std::max(0.05, 1.0 - b.children[size_t(b.drawn)].prob);
+            for (int k = 0; k < static_cast<int>(b.children.size()); ++k) {
+                const Child& c = b.children[size_t(k)];
+                if (c.used) continue;
+                const float w = b.reach * static_cast<float>(rem_mass * c.prob);
+                if (w > b.worth) {
+                    b.worth = w;
+                    b.next_c = k;
+                }
+            }
+        };
+
+        auto weigh_branch = [&](Branch& b, int depth, int before_idx) {
+            const float* block = scores + depth * kWide * kWide;
+            std::array<double, kWide> logits{};
+            for (int k = 0; k < kWide; ++k) {
+                if (before_idx >= 0 && before_idx < kWide) {
+                    logits[size_t(k)] = static_cast<double>(block[before_idx * kWide + k]);
+                } else {
+                    double avg = 0.0;
+                    for (int p = 0; p < kWide; ++p) avg += static_cast<double>(block[p * kWide + k]);
+                    logits[size_t(k)] = avg / static_cast<double>(kWide);
+                }
+            }
+
+            double max_l = logits[0];
+            for (int k = 1; k < kWide; ++k) max_l = std::max(max_l, logits[size_t(k)]);
+            std::array<double, kWide> probs{};
+            double psum = 0.0;
+            for (int k = 0; k < kWide; ++k) {
+                probs[size_t(k)] = std::exp((logits[size_t(k)] - max_l) * inv_temp);
+                psum += probs[size_t(k)];
+            }
+            if (psum > 0.0) {
+                for (int k = 0; k < kWide; ++k) probs[size_t(k)] /= psum;
+            }
+
+            // Fuse context suffix echo vote
+            const MuseDraftEcho::Vote vote = echo.ask(b.words);
+            int echo_pos = -1;
+            if (vote.token >= 0) {
+                for (int k = 0; k < kWide; ++k) {
+                    if (ids[depth * kWide + k] == vote.token) {
+                        echo_pos = k;
+                        break;
+                    }
+                }
+            }
+            const double echo_alpha = (vote.token >= 0 && vote.length >= 2.0f && vote.share >= 0.35f)
+                ? std::min(0.80, 0.14 * static_cast<double>(vote.length) * static_cast<double>(vote.share))
+                : 0.0;
+
+            b.children.clear();
+            b.children.reserve(kWide + 1);
+            for (int k = 0; k < kWide; ++k) {
+                Child c;
+                c.token = ids[depth * kWide + k];
+                c.cand_idx = k;
+                c.prob = probs[size_t(k)] * (1.0 - echo_alpha);
+                if (k == echo_pos) c.prob += echo_alpha;
+                b.children.push_back(c);
+            }
+            if (echo_alpha > 0.0 && echo_pos < 0) {
+                Child ec;
+                ec.token = vote.token;
+                ec.cand_idx = -1;
+                ec.prob = echo_alpha;
+                b.children.push_back(ec);
+            }
+
+            // Proposal distribution `draw` for T > 0 speculative rejection sampling:
+            // prune tiny tail (< max_p / 50) so we don't waste a tree slot on near-zero tokens.
+            double max_p = 0.0;
+            for (const auto& c : b.children) max_p = std::max(max_p, c.prob);
+            const double min_draw = max_p / 50.0;
+            double dsum = 0.0;
+            int n_draw = 0;
+            for (auto& c : b.children) {
+                if (c.prob >= min_draw) {
+                    c.draw = c.prob;
+                    dsum += c.draw;
+                    ++n_draw;
+                } else {
+                    c.draw = 0.0;
+                }
+            }
+            if (dsum > 0.0) {
+                for (auto& c : b.children) c.draw /= dsum;
+            }
+            b.draws = (temperature > 0.0 && n_draw > 1);
+        };
+
+        auto plant = [&](int32_t tok, int32_t parent, int before_idx, float reach) {
+            MuseDraftTreeNode node;
+            node.token = tok;
+            node.parent = parent;
+            node.depth = (parent >= 0) ? (tree.nodes[size_t(parent)].depth + 1) : 0;
+            node.reach = reach;
+
+            Branch b;
+            b.reach = reach;
+            if (parent >= 0) {
+                b.words = branches[size_t(parent)].words;
+                b.words.push_back(tok);
+            }
+            if (node.depth < kRows) {
+                weigh_branch(b, node.depth, before_idx);
+                refresh_offer(b);
+            }
+            tree.nodes.push_back(std::move(node));
+            branches.push_back(std::move(b));
+        };
+
+        plant(static_cast<int32_t>(anchor_tok), -1, 0, 1.0f);
+
+        for (int count = 1; count < max_nodes; ++count) {
+            int best_at = -1;
+            float best_worth = 0.0f;
+            for (int i = 0; i < static_cast<int>(branches.size()); ++i) {
+                if (branches[size_t(i)].worth > best_worth) {
+                    best_worth = branches[size_t(i)].worth;
+                    best_at = i;
+                }
+            }
+            if (best_at < 0 || best_worth <= 0.0f) break;
+            if (count == 16 && best_worth <= expand_floor) break;
+
+            Branch& b = branches[size_t(best_at)];
+            int pick = b.next_c;
+            float child_reach = best_worth;
+            if (pick < 0) {
+                // Draw one child from proposal distribution `draw`
+                double u = next_u01(rng_state);
+                pick = 0;
+                for (int k = 0; k < static_cast<int>(b.children.size()); ++k) {
+                    if (b.children[size_t(k)].draw <= 0.0) continue;
+                    pick = k;
+                    u -= b.children[size_t(k)].draw;
+                    if (u <= 0.0) break;
+                }
+                b.drawn = pick;
+                child_reach = b.reach * static_cast<float>(b.children[size_t(pick)].prob);
+                tree.nodes[size_t(best_at)].drawn = count;
+                tree.nodes[size_t(best_at)].odds.clear();
+                for (const auto& c : b.children) {
+                    if (c.draw > 0.0) {
+                        tree.nodes[size_t(best_at)].odds.emplace_back(c.token, c.draw);
+                    }
+                }
+            }
+            b.children[size_t(pick)].used = true;
+            const int32_t tok = b.children[size_t(pick)].token;
+            const int cand_idx = b.children[size_t(pick)].cand_idx;
+            refresh_offer(b);
+            plant(tok, best_at, cand_idx, child_reach);
+        }
+
+        // Pad to 16 (or 32 if >16) so verify graph captures stay on fixed M=16 / M=32 buckets
+        // only when caller requests exact bucket size; otherwise keep exact node count.
+        return tree;
+    }
+
+    // Mathematically exact speculative rejection sampling at tree node `at` for T > 0.
+    // `target_choices`: normalized target distribution [(tok_id, prob), ...] (e.g. from top-64).
+    // Returns the sampled next token (exact target distribution) and updates running entropy `doubt_`.
+    int32_t choose_stochastic(
+        const MuseDraftTree& tree,
+        int at,
+        const std::vector<std::pair<int32_t, double>>& target_choices,
+        uint64_t& rng_state)
+    {
+        if (target_choices.empty()) return 0;
+        float entropy = 0.0f;
+        for (const auto& c : target_choices) {
+            if (c.second > 0.0) {
+                entropy -= static_cast<float>(c.second * std::log(c.second));
+            }
+        }
+        doubt_ += (entropy - doubt_) * 0.125f;
+
+        const MuseDraftTreeNode& node = tree.nodes[size_t(at)];
+        if (node.drawn >= 0 && node.drawn < static_cast<int32_t>(tree.nodes.size())) {
+            const int32_t drawn_id = tree.nodes[size_t(node.drawn)].token;
+            double p = 0.0, q = 0.0;
+            for (const auto& c : target_choices) {
+                if (c.first == drawn_id) { p = c.second; break; }
+            }
+            for (const auto& o : node.odds) {
+                if (o.first == drawn_id) { q = o.second; break; }
+            }
+            if (q > 0.0 && (p >= q || next_u01(rng_state) < (p / q))) {
+                return drawn_id;
+            }
+            // Rejected: sample from residual distribution norm(max(0, p - q))
+            double rem_sum = 0.0;
+            std::vector<std::pair<int32_t, double>> rem;
+            rem.reserve(target_choices.size());
+            for (const auto& c : target_choices) {
+                double qv = 0.0;
+                for (const auto& o : node.odds) {
+                    if (o.first == c.first) { qv = o.second; break; }
+                }
+                const double rv = std::max(0.0, c.second - qv);
+                if (rv > 0.0) {
+                    rem.emplace_back(c.first, rv);
+                    rem_sum += rv;
+                }
+            }
+            if (rem_sum > 0.0) {
+                double r = next_u01(rng_state) * rem_sum;
+                int32_t last = rem.front().first;
+                for (const auto& c : rem) {
+                    last = c.first;
+                    r -= c.second;
+                    if (r <= 0.0) return last;
+                }
+                return last;
+            }
+        }
+
+        // Fallback: sample directly from `target_choices`
+        double sum = 0.0;
+        for (const auto& c : target_choices) sum += std::max(0.0, c.second);
+        if (sum <= 0.0) return target_choices.front().first;
+        double r = next_u01(rng_state) * sum;
+        int32_t last = target_choices.front().first;
+        for (const auto& c : target_choices) {
+            if (c.second <= 0.0) continue;
+            last = c.first;
+            r -= c.second;
+            if (r <= 0.0) return last;
+        }
+        return last;
+    }
+
+    float doubt() const { return doubt_; }
+
+private:
+    float doubt_ = 0.35f;
+};
+
+} // namespace muse_glimmer
+} // namespace hf

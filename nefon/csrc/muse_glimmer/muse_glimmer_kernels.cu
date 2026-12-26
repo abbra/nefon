@@ -154,7 +154,8 @@ void mg_rmsnorm_f16_kernel(
 
 __device__ __forceinline__ void mg_store_attn_res4(
     float4 res, float* out, __nv_bfloat16* out_bf16, __half* out_f16, size_t off, int lane,
-    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr)
+    int8_t* out_i8 = nullptr, float* out_scale = nullptr, float* out_sum = nullptr,
+    bool per128 = false)
 {
     if (out_i8 != nullptr && out_scale != nullptr) {
         // 32-lane warp holds D=128 (4 contiguous floats per lane):
@@ -163,6 +164,10 @@ __device__ __forceinline__ void mg_store_attn_res4(
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+        if (per128) {
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 16));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
+        }
         const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
         const float inv_xs = 1.0f / xs;
         const int q0 = max(-127, min(127, __float2int_rn(res.x * inv_xs)));
@@ -211,7 +216,7 @@ void mg_rmsnorm_i8_kernel(
     int8_t* __restrict__ out_i8,
     float* __restrict__ out_scale,
     float* __restrict__ out_sum,
-    int M, int H, float eps, float out_scale_mult)
+    int M, int H, float eps, float out_scale_mult, bool per128 = false)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -232,6 +237,46 @@ void mg_rmsnorm_i8_kernel(
     __shared__ float s_red[256];
     const float tot = block_reduce_sum_256(sq, s_red);
     const float inv = rsqrtf(tot / float(H) + eps) * out_scale_mult;
+
+    if (per128 && (H & 127) == 0) {
+        const int ng128 = H >> 7;
+        for (int g128 = warp; g128 < ng128; g128 += 8) {
+            const int d0 = g128 * 128 + lane * 4;
+            const float4 x4 = *reinterpret_cast<const float4*>(xr + d0);
+            float v0, v1, v2, v3;
+            if (w != nullptr) {
+                const float4 w4 = *reinterpret_cast<const float4*>(w + d0);
+                v0 = x4.x * inv * w4.x; v1 = x4.y * inv * w4.y;
+                v2 = x4.z * inv * w4.z; v3 = x4.w * inv * w4.w;
+            } else {
+                v0 = x4.x * inv; v1 = x4.y * inv; v2 = x4.z * inv; v3 = x4.w * inv;
+            }
+            float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            mx = warp_reduce_max32(mx);
+            mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
+            const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+            const float inv_xs = 1.0f / xs;
+            const int q0 = max(-127, min(127, __float2int_rn(v0 * inv_xs)));
+            const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_xs)));
+            const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_xs)));
+            const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_xs)));
+            const uint32_t packed = uint32_t(uint8_t(int8_t(q0))) |
+                                    (uint32_t(uint8_t(int8_t(q1))) << 8) |
+                                    (uint32_t(uint8_t(int8_t(q2))) << 16) |
+                                    (uint32_t(uint8_t(int8_t(q3))) << 24);
+            reinterpret_cast<uint32_t*>(yr + g128 * 128)[lane] = packed;
+            int qsum = q0 + q1 + q2 + q3;
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+            if ((lane & 7) == 0) {
+                const int sg = g128 * 4 + (lane >> 3);
+                sr[sg] = xs;
+                sumr[sg] = float(qsum) * xs;
+            }
+        }
+        return;
+    }
 
     for (int g = warp; g < ng; g += 8) {
         const int d = g * 32 + lane;
@@ -1381,21 +1426,67 @@ void launch_mg_rmsnorm(
     mg_rmsnorm_kernel<<<M, 256, 0, stream>>>(x, w, out, M, H, eps);
 }
 
+__global__ __launch_bounds__(256)
+void mg_f32_to_i8_per128_kernel(
+    const float* __restrict__ x,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    float* __restrict__ out_sum,
+    int M, int H)
+{
+    const int m = int(blockIdx.y);
+    const int g128 = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int ng128 = H >> 7;
+    if (m >= M || g128 >= ng128) return;
+    const int lane = int(threadIdx.x) & 31;
+    const int d0 = g128 * 128 + lane * 4;
+    const float4 x4 = *reinterpret_cast<const float4*>(x + size_t(m) * size_t(H) + size_t(d0));
+    float mx = fmaxf(fmaxf(fabsf(x4.x), fabsf(x4.y)), fmaxf(fabsf(x4.z), fabsf(x4.w)));
+    mx = warp_reduce_max32(mx);
+    mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
+    const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+    const float inv_xs = 1.0f / xs;
+    const int q0 = max(-127, min(127, __float2int_rn(x4.x * inv_xs)));
+    const int q1 = max(-127, min(127, __float2int_rn(x4.y * inv_xs)));
+    const int q2 = max(-127, min(127, __float2int_rn(x4.z * inv_xs)));
+    const int q3 = max(-127, min(127, __float2int_rn(x4.w * inv_xs)));
+    const uint32_t packed = uint32_t(uint8_t(int8_t(q0))) |
+                            (uint32_t(uint8_t(int8_t(q1))) << 8) |
+                            (uint32_t(uint8_t(int8_t(q2))) << 16) |
+                            (uint32_t(uint8_t(int8_t(q3))) << 24);
+    reinterpret_cast<uint32_t*>(out_i8 + size_t(m) * size_t(H) + size_t(g128 * 128))[lane] = packed;
+    int qsum = q0 + q1 + q2 + q3;
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+    if ((lane & 7) == 0) {
+        const size_t sg = size_t(m) * size_t(H >> 5) + size_t(g128 * 4 + (lane >> 3));
+        out_scale[sg] = xs;
+        out_sum[sg] = float(qsum) * xs;
+    }
+}
+
 void launch_mg_rmsnorm_i8(
     const float* x, const float* w,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream, float out_scale_mult)
+    int M, int H, float eps, cudaStream_t stream, float out_scale_mult, bool per128)
 {
     if (M <= 0) return;
-    mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps, out_scale_mult);
+    mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps, out_scale_mult, per128);
 }
 
 void launch_mg_f32_to_i8(
     const float* x,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, cudaStream_t stream)
+    int M, int H, cudaStream_t stream, bool per128)
 {
     if (M <= 0 || H <= 0) return;
+    if (per128 && (H & 127) == 0) {
+        const int ng128 = H >> 7;
+        dim3 grid((ng128 + 7) / 8, M);
+        mg_f32_to_i8_per128_kernel<<<grid, 256, 0, stream>>>(x, out_i8, out_scale, out_sum, M, H);
+        return;
+    }
     const int ng = H >> 5;
     dim3 grid((ng + 7) / 8, M);
     mg_f32_to_i8_kernel<<<grid, 256, 0, stream>>>(x, out_i8, out_scale, out_sum, M, H);
@@ -1437,10 +1528,10 @@ void launch_mg_rmsnorm_res_add_norm(
 void launch_mg_rmsnorm_res_add_norm_i8(
     float* residual, const float* x, const float* w_post, const float* w_next,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream)
+    int M, int H, float eps, cudaStream_t stream, bool per128)
 {
     hf::fused_norm::launch_rmsnorm_res_add_norm_i8(
-        residual, x, w_post, w_next, out_i8, out_scale, out_sum, M, H, eps, stream);
+        residual, x, w_post, w_next, out_i8, out_scale, out_sum, M, H, eps, stream, per128);
 }
 
 void launch_mg_rmsnorm_res_add_norm_bf16(
@@ -2087,6 +2178,13 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     }
 }
 
+static __device__ __forceinline__ int mg_compute_active_sk(int total_tiles, int split_k) {
+    int a = total_tiles;
+    if (a < 1) a = 1;
+    if (a > split_k) a = split_k;
+    return a;
+}
+
 __global__ __launch_bounds__(32)
 void mg_gqa_attention_d128_m_combine_kernel(
     const float* __restrict__ d_partial,
@@ -2097,15 +2195,44 @@ void mg_gqa_attention_d128_m_combine_kernel(
     __half* __restrict__ out_f16 = nullptr,
     int8_t* __restrict__ out_i8 = nullptr,
     float* __restrict__ out_scale = nullptr,
-    float* __restrict__ out_sum = nullptr)
+    float* __restrict__ out_sum = nullptr,
+    int active_mode = 0,
+    int past_len_arg = 0,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    int M_arg = 0,
+    int sliding_window = 0,
+    const int32_t* __restrict__ d_tree_depth = nullptr,
+    bool out_i8_per128 = false)
 {
     const int m    = int(blockIdx.x);
     const int qh   = int(blockIdx.y);
     const int lane = int(threadIdx.x);
     const size_t base = (size_t(m) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k);
 
+    int eff_sk = split_k;
+    if (active_mode == 1) {
+        const int past_len = d_past_len ? *d_past_len : past_len_arg;
+        const int m_base = m & ~7;
+        const int blk_q_max = min(M_arg - 1, m_base + 7) + past_len;
+        const int blk_k_min_pos = d_tree_depth ? past_len : (past_len + m_base);
+        const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
+                                    ? (blk_k_min_pos + 1 - sliding_window) : 0;
+        const int blk_k_end = blk_q_max + 1;
+        const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 15) >> 4) : 0;
+        eff_sk = mg_compute_active_sk(total_tiles, split_k);
+    } else if (active_mode == 2) {
+        const int past_len = d_past_len ? *d_past_len : past_len_arg;
+        const int m_base = m & ~7;
+        const int total_tokens = past_len + M_arg;
+        const int total_full_pages = total_tokens >> 7;
+        const int blk_q_max = min(M_arg - 1, m_base + 7) + past_len;
+        const int quant_end = min(blk_q_max + 1, total_full_pages * hf::kvarn::KVARN_GROUP);
+        const int total_tiles = (quant_end > 0) ? ((quant_end + 15) >> 4) : 0;
+        eff_sk = mg_compute_active_sk(total_tiles, split_k);
+    }
+
     float m_glob = -1e30f;
-    for (int sp = 0; sp < split_k; ++sp) {
+    for (int sp = 0; sp < eff_sk; ++sp) {
         const float* p = d_partial + (base + size_t(sp)) * 130;
         const float l_sp = p[129];
         if (l_sp > 0.0f) m_glob = fmaxf(m_glob, p[128]);
@@ -2113,7 +2240,7 @@ void mg_gqa_attention_d128_m_combine_kernel(
 
     float l_tot = 0.0f;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int sp = 0; sp < split_k; ++sp) {
+    for (int sp = 0; sp < eff_sk; ++sp) {
         const float* p = d_partial + (base + size_t(sp)) * 130;
         const float l_sp = p[129];
         if (l_sp > 0.0f) {
@@ -2136,7 +2263,7 @@ void mg_gqa_attention_d128_m_combine_kernel(
         res.z *= 1.0f / (1.0f + __expf(-g4.z));
         res.w *= 1.0f / (1.0f + __expf(-g4.w));
     }
-    mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane, out_i8, out_scale, out_sum);
+    mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane, out_i8, out_scale, out_sum, out_i8_per128);
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
@@ -2160,7 +2287,8 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     float* __restrict__ out = nullptr,
     __nv_bfloat16* __restrict__ out_bf16 = nullptr,
     __half* __restrict__ out_f16 = nullptr,
-    const float* __restrict__ d_kv_logit_bias = nullptr)
+    const float* __restrict__ d_kv_logit_bias = nullptr,
+    int active_sk_en = 0)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2171,6 +2299,18 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     const int sp     = int(blockIdx.z);
     if (m_base >= M || kvh >= n_kv_heads) return;
 
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int blk_q_max = min(M - 1, m_base + 7) + past_len;
+    const int blk_k_min_pos = d_tree_depth ? past_len : (past_len + m_base);
+    const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
+                                ? (blk_k_min_pos + 1 - sliding_window) : 0;
+    const int blk_k_end = blk_q_max + 1;
+    const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 15) >> 4) : 0;
+    const int eff_sk = active_sk_en ? mg_compute_active_sk(total_tiles, split_k) : split_k;
+    if (sp >= eff_sk) return;
+    const int t0 = (sp * total_tiles) / eff_sk;
+    const int t1 = ((sp + 1) * total_tiles) / eff_sk;
+
     const int tid  = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -2178,7 +2318,6 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     const int hi   = lane >> 4;
     const int m    = m_base + warp;
     const bool valid_m = (m < M);
-    const int past_len = d_past_len ? *d_past_len : past_len_arg;
 
     constexpr float kScale = 0.08838834764831844f;
     wmma_bf16x16_t q_bf16[8];
@@ -2215,15 +2354,6 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
         l_sum[i] = 0.0f;
         o_acc[i] = {0, 0, 0, 0, 0, 0, 0, 0};
     }
-
-    const int blk_q_max = min(M - 1, m_base + 7) + past_len;
-    const int blk_k_min_pos = d_tree_depth ? past_len : (past_len + m_base);
-    const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
-                                ? (blk_k_min_pos + 1 - sliding_window) : 0;
-    const int blk_k_end = blk_q_max + 1;
-    const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 15) >> 4) : 0;
-    const int t0 = (sp * total_tiles) / split_k;
-    const int t1 = ((sp + 1) * total_tiles) / split_k;
 
     __shared__ __nv_bfloat16 s_K[16][136];
     __shared__ __nv_bfloat16 s_V[128][24];
@@ -2402,7 +2532,8 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     float* __restrict__ out = nullptr,
     __nv_bfloat16* __restrict__ out_bf16 = nullptr,
     __half* __restrict__ out_f16 = nullptr,
-    const float* __restrict__ d_kv_logit_bias = nullptr)
+    const float* __restrict__ d_kv_logit_bias = nullptr,
+    int active_sk_en = 0)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2417,6 +2548,18 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     const int sp     = int(blockIdx.z);
     if (m_base >= M || kvh >= n_kv_heads) return;
 
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int total_tokens = past_len + M;
+    const int total_full_pages = total_tokens >> 7;
+    const int tail_tokens = total_tokens & 127;
+    const int blk_q_max = min(M - 1, m_base + 7) + past_len;
+    const int quant_end = min(blk_q_max + 1, total_full_pages * G);
+    const int total_tiles = (quant_end > 0) ? ((quant_end + 15) >> 4) : 0;
+    const int eff_sk = active_sk_en ? mg_compute_active_sk(total_tiles, split_k) : split_k;
+    if (sp >= eff_sk) return;
+    const int t0 = (sp * total_tiles) / eff_sk;
+    const int t1 = ((sp + 1) * total_tiles) / eff_sk;
+
     const int tid  = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -2424,7 +2567,6 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     const int hi   = lane >> 4;
     const int m    = m_base + warp;
     const bool valid_m = (m < M);
-    const int past_len = d_past_len ? *d_past_len : past_len_arg;
 
     constexpr float kScale = 0.08838834764831844f;
 
@@ -2440,43 +2582,6 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
         return __builtin_bit_cast(wmma_bf16x16_t, v);
     };
 
-    wmma_bf16x16_t q_bf16[8];
-    for (int mr = 0; mr < 8; ++mr) {
-        if (m_base + mr < M) {
-            for (int p = 0; p < 2; ++p) {
-                const int hr = warp * 2 + p;
-                const int qh = kvh * 16 + hr;
-                const float* qp = q + (size_t(m_base + mr) * size_t(n_q_heads) + size_t(qh)) * 128;
-                float qr[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) qr[i] = qp[lane * 4 + i] * kScale;
-                hf::kvarn::fwht_warp<D>(qr, lane);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) s_O_m[hr][lane * 4 + i] = qr[i];
-            }
-        }
-        __syncthreads();
-        if (warp == mr && valid_m) {
-            #pragma unroll
-            for (int kc = 0; kc < 8; ++kc) {
-                wmma_u32x8_t qv;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float f0 = s_O_m[l16][kc * 16 + j * 4 + 0];
-                    const float f1 = s_O_m[l16][kc * 16 + j * 4 + 1];
-                    const float f2 = s_O_m[l16][kc * 16 + j * 4 + 2];
-                    const float f3 = s_O_m[l16][kc * 16 + j * 4 + 3];
-                    const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(f0), __float2bfloat16(f1));
-                    const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(f2), __float2bfloat16(f3));
-                    qv[j * 2 + 0] = *reinterpret_cast<const uint32_t*>(&b0);
-                    qv[j * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b1);
-                }
-                q_bf16[kc] = __builtin_bit_cast(wmma_bf16x16_t, qv);
-            }
-        }
-        __syncthreads();
-    }
-
     const int q_pos = valid_m ? (past_len + m) : -1;
     const uint32_t tree_mask_m = (valid_m && d_tree_mask) ? d_tree_mask[m] : 0u;
     float m_max[8];
@@ -2489,14 +2594,45 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
         o_acc[i] = {0, 0, 0, 0, 0, 0, 0, 0};
     }
 
-    const int total_tokens = past_len + M;
-    const int total_full_pages = total_tokens >> 7;
-    const int tail_tokens = total_tokens & 127;
-    const int blk_q_max = min(M - 1, m_base + 7) + past_len;
-    const int quant_end = min(blk_q_max + 1, total_full_pages * G);
-    const int total_tiles = (quant_end > 0) ? ((quant_end + 15) >> 4) : 0;
-    const int t0 = (sp * total_tiles) / split_k;
-    const int t1 = ((sp + 1) * total_tiles) / split_k;
+    wmma_bf16x16_t q_bf16[8];
+    if (t0 < t1) {
+        for (int mr = 0; mr < 8; ++mr) {
+            if (m_base + mr < M) {
+                for (int p = 0; p < 2; ++p) {
+                    const int hr = warp * 2 + p;
+                    const int qh = kvh * 16 + hr;
+                    const float* qp = q + (size_t(m_base + mr) * size_t(n_q_heads) + size_t(qh)) * 128;
+                    float qr[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) qr[i] = qp[lane * 4 + i] * kScale;
+                    hf::kvarn::fwht_warp<D>(qr, lane);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) s_O_m[hr][lane * 4 + i] = qr[i];
+                }
+            }
+            __syncthreads();
+            if (warp == mr && valid_m) {
+                #pragma unroll
+                for (int kc = 0; kc < 8; ++kc) {
+                    wmma_u32x8_t qv;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float f0 = s_O_m[l16][kc * 16 + j * 4 + 0];
+                        const float f1 = s_O_m[l16][kc * 16 + j * 4 + 1];
+                        const float f2 = s_O_m[l16][kc * 16 + j * 4 + 2];
+                        const float f3 = s_O_m[l16][kc * 16 + j * 4 + 3];
+                        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(f0), __float2bfloat16(f1));
+                        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(f2), __float2bfloat16(f3));
+                        qv[j * 2 + 0] = *reinterpret_cast<const uint32_t*>(&b0);
+                        qv[j * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b1);
+                    }
+                    q_bf16[kc] = __builtin_bit_cast(wmma_bf16x16_t, qv);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
     const size_t tile_stride = size_t(n_kv_heads) * tile_bytes;
 
     for (int kt = t0; kt < t1; ++kt) {
@@ -2598,37 +2734,39 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     }
 
     // Inverse-FWHT o_acc from Hadamard space to unrotated space
-    for (int mr = 0; mr < 8; ++mr) {
-        if (warp == mr && valid_m) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int hr = 2 * i + hi;
+    if (t0 < t1) {
+        for (int mr = 0; mr < 8; ++mr) {
+            if (warp == mr && valid_m) {
                 #pragma unroll
-                for (int dc = 0; dc < 8; ++dc) s_O_m[hr][dc * 16 + l16] = o_acc[dc][i];
+                for (int i = 0; i < 8; ++i) {
+                    const int hr = 2 * i + hi;
+                    #pragma unroll
+                    for (int dc = 0; dc < 8; ++dc) s_O_m[hr][dc * 16 + l16] = o_acc[dc][i];
+                }
             }
-        }
-        __syncthreads();
-        if (m_base + mr < M) {
-            for (int p = 0; p < 2; ++p) {
-                const int hr = warp * 2 + p;
-                float ov[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) ov[i] = s_O_m[hr][lane * 4 + i];
-                hf::kvarn::fwht_warp<D>(ov, lane);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) s_O_m[hr][lane * 4 + i] = ov[i];
+            __syncthreads();
+            if (m_base + mr < M) {
+                for (int p = 0; p < 2; ++p) {
+                    const int hr = warp * 2 + p;
+                    float ov[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) ov[i] = s_O_m[hr][lane * 4 + i];
+                    hf::kvarn::fwht_warp<D>(ov, lane);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) s_O_m[hr][lane * 4 + i] = ov[i];
+                }
             }
-        }
-        __syncthreads();
-        if (warp == mr && valid_m) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int hr = 2 * i + hi;
+            __syncthreads();
+            if (warp == mr && valid_m) {
                 #pragma unroll
-                for (int dc = 0; dc < 8; ++dc) o_acc[dc][i] = s_O_m[hr][dc * 16 + l16];
+                for (int i = 0; i < 8; ++i) {
+                    const int hr = 2 * i + hi;
+                    #pragma unroll
+                    for (int dc = 0; dc < 8; ++dc) o_acc[dc][i] = s_O_m[hr][dc * 16 + l16];
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (sp == 0 && tail_tokens > 0 && blk_q_max >= total_full_pages * G) {
@@ -2852,13 +2990,15 @@ void launch_mg_gqa_attention_i8(
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                 if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
                     const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
+                    const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? 1 : 0;
                     dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                     mg_gqa_attention_d128_gqa16_wmma_m8_kernel<true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, k_scale, v_scale, d_partial, split_k, past_len, d_past_len,
                         M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
-                        d_tree_mask, d_tree_depth);
+                        d_tree_mask, d_tree_depth, nullptr, nullptr, nullptr, nullptr, nullptr, use_ask);
                     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                        d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
+                        d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
+                        use_ask, past_len, d_past_len, M, sliding_window, d_tree_depth);
                     return;
                 }
 #endif
@@ -2927,12 +3067,13 @@ void launch_mg_gqa_attention(
     const int32_t* d_page_table, __half* out_f16,
     const uint32_t* d_tree_mask, const int32_t* d_tree_depth,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    const float* d_kv_logit_bias)
+    const float* d_kv_logit_bias,
+    bool out_i8_per128)
 {
     if (M <= 0) return;
     auto finish_i8_fallback = [&]() {
         if (out_i8 != nullptr && out_scale != nullptr && out != nullptr) {
-            launch_mg_f32_to_i8(out, out_i8, out_scale, out_sum, M, n_q_heads * head_dim, stream);
+            launch_mg_f32_to_i8(out, out_i8, out_scale, out_sum, M, n_q_heads * head_dim, stream, out_i8_per128);
         }
     };
     if (head_dim == 128) {
@@ -3006,13 +3147,15 @@ void launch_mg_gqa_attention(
                         const int split_k = (d_past_len != nullptr)
                             ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : swa_wide_sk)
                             : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? swa_wide_sk : 16));
+                        const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? 1 : 0;
                         dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                         mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false><<<grid, 256, 0, stream>>>(
                             q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, d_past_len,
                             M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
-                            d_tree_mask, d_tree_depth, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                            d_tree_mask, d_tree_depth, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias, use_ask);
                         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                            d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
+                            d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
+                            use_ask, past_len, d_past_len, M, sliding_window, d_tree_depth, out_i8_per128);
                         return;
                     }
 #endif
@@ -5543,7 +5686,8 @@ void launch_mg_gqa_attention_batched_kvarn(
     cudaStream_t stream,
     const int32_t* d_eff_pos,
     bool pt_indexed_by_m,
-    int8_t* out_i8, float* out_scale, float* out_sum)
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    bool out_i8_per128)
 {
     if (M <= 0 || d_partial == nullptr) return;
     const int split_k = (M <= 8) ? 16 : 8;
@@ -5563,7 +5707,8 @@ void launch_mg_gqa_attention_batched_kvarn(
                 d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-            d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum);
+            d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum,
+            0, 0, nullptr, 0, 0, nullptr, out_i8_per128);
         return;
     }
 #endif
@@ -5579,7 +5724,8 @@ void launch_mg_gqa_attention_batched_kvarn(
             d_eff_pos, pt_indexed_by_m ? 1 : 0, d_partial, split_k, n_q_heads, n_kv_heads);
     }
     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-        d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum);
+        d_partial, gate, out, nullptr, n_q_heads, split_k, nullptr, out_i8, out_scale, out_sum,
+        0, 0, nullptr, 0, 0, nullptr, out_i8_per128);
 }
 
 void launch_mg_dosa_select_pages(
@@ -5611,12 +5757,13 @@ void launch_mg_gqa_attention_kvarn(
     __nv_bfloat16* out_bf16, __half* out_f16, const int32_t* d_past_len,
     const uint32_t* d_tree_mask,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    const float* d_kv_logit_bias)
+    const float* d_kv_logit_bias,
+    bool out_i8_per128)
 {
     if (M <= 0) return;
     auto finish_i8_fallback = [&]() {
         if (out_i8 != nullptr && out_scale != nullptr && out != nullptr) {
-            launch_mg_f32_to_i8(out, out_i8, out_scale, out_sum, M, n_q_heads * 128, stream);
+            launch_mg_f32_to_i8(out, out_i8, out_scale, out_sum, M, n_q_heads * 128, stream, out_i8_per128);
         }
     };
     const int total_full_pages = (past_len + M) >> 7;
@@ -5703,20 +5850,22 @@ void launch_mg_gqa_attention_kvarn(
             : (d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8)));
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
+            const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? 1 : 0;
             dim3 grid((M + 7) / 8, n_kv_heads, split_k);
             if (v_bits == 2) {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask,
-                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias, use_ask);
             } else {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
                     d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask,
-                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                    nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias, use_ask);
             }
             mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
+                d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
+                use_ask ? 2 : 0, past_len, d_past_len, M, 0, nullptr, out_i8_per128);
             return;
         }
 #endif

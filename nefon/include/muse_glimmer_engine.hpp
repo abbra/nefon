@@ -114,8 +114,9 @@ public:
         float* d_taps_out = nullptr,
         int slot = 0);
 
-    // 4-depth speculative tree verification support (B=16, any solo slot).
+    // Dynamic speculative tree verification support (B=16..32, any solo slot).
     void set_tree_mode(bool enabled);
+    void set_dynamic_tree(const uint32_t* masks, const int32_t* depths, int n_nodes);
     bool tree_mode() const { return tree_mode_; }
     void commit_tree_slots(
         int base_pos, const int* slots, int k_acc,
@@ -185,10 +186,12 @@ public:
     uint32_t embed_type() const { return w_embd_.type; }
     bool embed_is_q4k_t16() const { return w_embd_.is_q4k_t16; }
     bool embed_is_q4k_t16_kmaj() const { return w_embd_.is_q4k_t16_kmaj; }
+    bool embed_is_q4k_uniform() const { return w_embd_.is_q4k_uniform; }
     const void* output_ptr() const { return w_output_.ptr; }
     uint32_t output_type() const { return w_output_.type; }
     bool output_is_q4k_t16() const { return w_output_.is_q4k_t16; }
     bool output_is_q4k_t16_kmaj() const { return w_output_.is_q4k_t16_kmaj; }
+    bool output_is_q4k_uniform() const { return w_output_.is_q4k_uniform; }
     bool output_is_iq_t32() const { return w_output_.is_iq_t32; }
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
@@ -287,6 +290,7 @@ private:
         bool is_exl3  = false;
         bool is_q4k_t16 = false;
         bool is_q4k_t16_kmaj = false;
+        bool is_q4k_uniform = false;
         bool is_iq_t32  = false;
     };
 
