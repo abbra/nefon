@@ -4333,17 +4333,21 @@ int32_t MuseGlimmerEngine::prefill_slot(
     if (fixed_frame_global_) {
         int32_t last_tok = 0;
         const int fcap = fixed_frame_cfg_.frame_cap();
-        const int max_step = std::max(1, std::min(dense_chunk_, fixed_frame_cfg_.bridge_cap));
+        const int max_ff_step = std::min(
+            dense_chunk_,
+            std::max(fixed_frame_cfg_.bridge_cap, (fcap - fixed_frame_cfg_.tail_start()) / 2));
         int offset = 0;
         while (offset < num_tokens) {
-            if (slot_pos_[size_t(slot)] >= fcap) {
-                compact_fixed_frame_slot(slot, 1);
+            const int rem = num_tokens - offset;
+            const int step_cap = (rem > fixed_frame_cfg_.window_cap)
+                ? max_ff_step
+                : std::min(dense_chunk_, std::max(1, fixed_frame_cfg_.bridge_cap));
+            int chunk = std::min(rem, step_cap);
+            if (slot_pos_[size_t(slot)] + chunk > fcap) {
+                compact_fixed_frame_slot(slot, chunk);
             }
             const int free_room = std::max(1, fcap - slot_pos_[size_t(slot)]);
-            int chunk = std::min({dense_chunk_, num_tokens - offset, free_room});
-            if (slot_pos_[size_t(slot)] >= fixed_frame_cfg_.tail_start()) {
-                chunk = std::min(chunk, max_step);
-            }
+            chunk = std::min(chunk, free_room);
             const bool is_last = (offset + chunk == num_tokens);
             last_tok = forward_chunk(h_tokens + offset, chunk, is_last, is_last ? h_logits_out : nullptr,
                                      nullptr, nullptr, 0, slot, nullptr);
@@ -4399,14 +4403,18 @@ int32_t MuseGlimmerEngine::prefill_slot_chunk(
         int c = std::min(dense_chunk_, chunk_len - offset);
         if (fixed_frame_global_) {
             const int fcap = fixed_frame_cfg_.frame_cap();
-            if (slot_pos_[size_t(slot)] >= fcap) {
-                compact_fixed_frame_slot(slot, 1);
+            const int max_ff_step = std::min(
+                dense_chunk_,
+                std::max(fixed_frame_cfg_.bridge_cap, (fcap - fixed_frame_cfg_.tail_start()) / 2));
+            const int step_cap = (!is_last || (chunk_len - offset) > fixed_frame_cfg_.window_cap)
+                ? max_ff_step
+                : std::min(dense_chunk_, std::max(1, fixed_frame_cfg_.bridge_cap));
+            int want = std::min(c, step_cap);
+            if (slot_pos_[size_t(slot)] + want > fcap) {
+                compact_fixed_frame_slot(slot, want);
             }
             const int free_room = std::max(1, fcap - slot_pos_[size_t(slot)]);
-            c = std::min(c, free_room);
-            if (slot_pos_[size_t(slot)] >= fixed_frame_cfg_.tail_start()) {
-                c = std::min(c, std::max(1, fixed_frame_cfg_.bridge_cap));
-            }
+            c = std::min(want, free_room);
         }
         const bool sub_last = is_last && (offset + c == chunk_len);
         const int past = slot_pos_[size_t(slot)];
@@ -5076,14 +5084,18 @@ int32_t MuseGlimmerEngine::prefill_with_taps(
         int chunk = std::min(dense_chunk_, num_tokens - offset);
         if (fixed_frame_global_) {
             const int fcap = fixed_frame_cfg_.frame_cap();
-            if (cur_pos_ >= fcap) {
-                compact_fixed_frame_slot(0, 1);
+            const int max_ff_step = std::min(
+                dense_chunk_,
+                std::max(fixed_frame_cfg_.bridge_cap, (fcap - fixed_frame_cfg_.tail_start()) / 2));
+            const int step_cap = ((num_tokens - offset) > fixed_frame_cfg_.window_cap)
+                ? max_ff_step
+                : std::min(dense_chunk_, std::max(1, fixed_frame_cfg_.bridge_cap));
+            int want = std::min(chunk, step_cap);
+            if (cur_pos_ + want > fcap) {
+                compact_fixed_frame_slot(0, want);
             }
             const int free_room = std::max(1, fcap - cur_pos_);
-            chunk = std::min(chunk, free_room);
-            if (cur_pos_ >= fixed_frame_cfg_.tail_start()) {
-                chunk = std::min(chunk, std::max(1, fixed_frame_cfg_.bridge_cap));
-            }
+            chunk = std::min(want, free_room);
         }
         const bool is_last = (offset + chunk == num_tokens);
         const int past = cur_pos_;
@@ -5118,7 +5130,8 @@ void MuseGlimmerEngine::compact_fixed_frame_slot(int slot, int min_free_needed) 
     const int avail = cur_p - fixed_frame_cfg_.tail_start();
     if (avail <= 0) return;
 
-    const int eff_bridge = std::min(avail, std::max(fixed_frame_cfg_.bridge_cap, min_free_needed));
+    const int deficit = cur_p + min_free_needed - fcap;
+    const int eff_bridge = std::min(avail, std::max(fixed_frame_cfg_.bridge_cap, deficit));
     const int n_glob = std::max(1, cfg_.num_global_layers);
     const size_t global_pool_tokens = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
     const int slot_base_tok = slot * max_pages_per_slot_ * MG_KV_PAGE_SIZE;
