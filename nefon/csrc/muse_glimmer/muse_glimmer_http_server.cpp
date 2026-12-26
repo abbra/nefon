@@ -248,11 +248,27 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
     const int frame_overhead = static_cast<int>(std::max(sys_hdr.size(), conv_hdr.size()) + ref_ftr.size());
     const int body_cap = std::max(32, warm_cap - frame_overhead);
 
+    const int sys_end = find_muse_system_eot_pos(tok, prompt_ids);
+    // Restrict Bloom warm recall to evicted CONVERSATION turns `[sys_end, hit_lcp)` so
+    // generic words never pull unrelated system-prompt rules or cross-session memories
+    // into `[recalled]` where NoPE global attention could confuse them with the active task.
+    std::vector<std::pair<int, int>> conv_ranges;
+    conv_ranges.reserve(bloom.compressed_ranges().size());
+    for (const auto& iv : bloom.compressed_ranges()) {
+        const int b = std::max(iv.first, sys_end);
+        if (iv.second > b) {
+            conv_ranges.emplace_back(b, iv.second);
+        }
+    }
+    if (conv_ranges.empty()) {
+        return false;
+    }
+
     auto spans = hf::verify_and_locate_compressed_symbol_spans(
         prompt_ids.data(),
         static_cast<int>(hit_lcp),
         [&](int64_t id) { return tok.decode_one(id, false); },
-        bloom.compressed_ranges(),
+        conv_ranges,
         new_syms,
         /*halo_tokens=*/48,
         /*max_total_tokens=*/body_cap);
@@ -261,14 +277,7 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
         return false;
     }
 
-    const int sys_end = find_muse_system_eot_pos(tok, prompt_ids);
-    bool any_from_sys = false;
-    for (const auto& iv : spans) {
-        if (sys_end > 0 && iv.first < sys_end) {
-            any_from_sys = true;
-            break;
-        }
-    }
+    const bool any_from_sys = false;
     std::string recent_files_line;
     if (static_cast<int>(hit_lcp) > sys_end) {
         const int evict_end = std::max(sys_end, static_cast<int>(hit_lcp) - cfg.window_cap);

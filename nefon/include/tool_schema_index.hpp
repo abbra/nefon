@@ -533,26 +533,28 @@ inline std::vector<std::pair<int, int>> build_atomic_tool_pin_ranges(
 // Format a compact system-framed Muse-Glimmer tool-calling recall block suitable for permanent
 // pinning in the Fixed-Frame `[recalled]` band so every declared tool name, parameter signature,
 // and `<atem:function_calls>` protocol remains verbatim even past 100K+ tokens.
+// IMPORTANT: strictly preserves Muse-Glimmer's native `name(): {"type":"object","properties":{...}}`
+// schema syntax and `<atem:function_calls>` invocation example so the model never mimics invented syntax.
 inline std::string format_muse_glimmer_tool_recall_block(
     const std::vector<ToolSchemaEntry>& schemas,
     std::string_view source_text,
     size_t max_chars = 2400)
 {
-    if (schemas.empty() || max_chars < 256) return {};
+    if (schemas.empty() || max_chars < 320) return {};
     std::string out;
     out.reserve(std::min(max_chars + 128, size_t(4096)));
     out += "<|start|>system<|message|>In this environment you have access to a set of tools.\n"
-           "Invoke a function with:\n"
-           "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+           "Invoke a function by writing a \"<atem:function_calls>\" block:\n"
+           "to=" + schemas[0].name + "\n\n"
+           "<atem:function_calls>\n<atem:invoke name=\"" + schemas[0].name + "\">\n"
            "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
-           "</atem:invoke>\n</atem:function_calls>\n"
+           "</atem:invoke>\n</atem:function_calls>\n\n"
            "// Function schemas\n";
 
     std::string footer = "\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., " +
                          schemas[0].name + ")\", \"user\".<|eot|>";
     const size_t body_budget = (max_chars > footer.size() + 64) ? (max_chars - footer.size()) : max_chars;
 
-    // First pass: extract compact `name(params)` or full schema lines if total fits easily.
     size_t raw_total = 0;
     for (const auto& s : schemas) {
         if (s.byte_end > s.byte_begin && s.byte_end <= source_text.size()) {
@@ -561,13 +563,12 @@ inline std::string format_muse_glimmer_tool_recall_block(
     }
     const bool use_raw = (out.size() + raw_total <= body_budget);
 
-    auto extract_param_names = [](std::string_view entry_sv) -> std::string {
+    auto extract_param_names = [](std::string_view entry_sv) -> std::vector<std::string> {
+        std::vector<std::string> res;
         const size_t ppos = entry_sv.find("\"properties\"");
-        if (ppos == std::string_view::npos) return {};
+        if (ppos == std::string_view::npos) return res;
         const size_t ob = entry_sv.find('{', ppos);
-        if (ob == std::string_view::npos) return {};
-        // Walk top-level keys inside `"properties": { ... }`
-        std::string res;
+        if (ob == std::string_view::npos) return res;
         int depth = 0;
         bool in_str = false;
         bool esc = false;
@@ -597,8 +598,7 @@ inline std::string format_muse_glimmer_tool_recall_block(
                 size_t after = ke + 1;
                 while (after < entry_sv.size() && (entry_sv[after] == ' ' || entry_sv[after] == '\t')) ++after;
                 if (after < entry_sv.size() && entry_sv[after] == ':' && ke > ks) {
-                    if (!res.empty()) res += ", ";
-                    res.append(entry_sv.data() + ks, ke - ks);
+                    res.emplace_back(entry_sv.data() + ks, ke - ks);
                 }
                 i = ke;
             }
@@ -615,15 +615,16 @@ inline std::string format_muse_glimmer_tool_recall_block(
             std::string_view sv = (s.byte_end > s.byte_begin && s.byte_end <= source_text.size())
                 ? source_text.substr(s.byte_begin, s.byte_end - s.byte_begin)
                 : std::string_view{};
-            const std::string pnames = extract_param_names(sv);
-            line = s.name;
-            if (!pnames.empty()) {
-                line += "({";
-                line += pnames;
-                line += "})\n";
-            } else {
-                line += "({})\n";
+            const auto pnames = extract_param_names(sv);
+            // Native Muse-Glimmer JSONSchema signature: `name(): {"type":"object","properties":{"p":{}}}`
+            line = s.name + "(): {\"type\":\"object\",\"properties\":{";
+            for (size_t pi = 0; pi < pnames.size(); ++pi) {
+                if (pi > 0) line += ',';
+                line += '"';
+                line += pnames[pi];
+                line += "\":{}";
             }
+            line += "}}\n";
         }
         if (out.size() + line.size() > body_budget) break;
         out += line;
