@@ -131,6 +131,41 @@ void test_compressed_range_coalescing_and_verification() {
     CHECK(fp_spans.empty());
 }
 
+void test_file_paths_and_recency_priority() {
+    const std::string text =
+        "Edited src/world/bamboo_scene.py, app.py, main.rs, and https://example.com/foo.html "
+        "with version 1.2.3 and scalar 0.5f.";
+    const auto syms = extract_whole_symbols(text);
+    std::unordered_set<std::string> set(syms.begin(), syms.end());
+    CHECK(set.count("src/world/bamboo_scene.py") == 1);
+    CHECK(set.count("bamboo_scene.py") == 1);
+    CHECK(set.count("app.py") == 1);
+    CHECK(set.count("main.rs") == 1);
+
+    const auto paths = extract_recent_file_paths(text, 8);
+    CHECK(paths.size() == 3);
+    CHECK(paths[0] == "src/world/bamboo_scene.py");
+    CHECK(paths[1] == "app.py");
+    CHECK(paths[2] == "main.rs");
+
+    // Verify newest-first priority when the same filename appears early and late under a tight budget
+    WholeSymbolBloom bloom;
+    bloom.add_compressed_range(0, 512);
+    bloom.add_compressed_range(2000, 2512);
+    const int N = 3000;
+    std::vector<int64_t> toks(static_cast<size_t>(N));
+    for (int i = 0; i < N; ++i) toks[static_cast<size_t>(i)] = i;
+    auto decode_one = [](int64_t id) -> std::string {
+        if (id == 100) return " bamboo_scene.py ";
+        if (id == 2250) return " bamboo_scene.py ";
+        return " filler";
+    };
+    auto spans = verify_and_locate_compressed_symbol_spans(
+        toks.data(), N, decode_one, bloom.compressed_ranges(), {"bamboo_scene.py"}, 32, 256);
+    CHECK(spans.size() == 1);
+    CHECK(spans[0].first >= 2000 && spans[0].second <= 2512);
+}
+
 void test_runtime_toggle() {
     unsetenv("NEFON_NO_BLOOM_SPILL");
     CHECK(bloom_spill_guard_enabled());
@@ -147,6 +182,7 @@ int main() {
     test_bloom_recall_and_low_fpr();
     test_kept_exact_exclusion_and_saturation_fuse();
     test_compressed_range_coalescing_and_verification();
+    test_file_paths_and_recency_priority();
     test_runtime_toggle();
     if (g_failures > 0) {
         std::fprintf(stderr, "test_whole_symbol_bloom: %d failure(s)\n", g_failures);

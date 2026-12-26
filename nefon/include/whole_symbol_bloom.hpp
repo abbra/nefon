@@ -105,8 +105,9 @@ inline std::string normalize_whole_symbol(std::string_view raw) {
 }
 
 // Extract whole salient symbols (identifiers, snake_case/camelCase/kebab-case names,
-// hex/UUIDs, numeric literals >= 4 chars, and non-stopword domain words >= 5 chars)
-// from UTF-8/ASCII text. Never emits overlapping n-grams.
+// file paths/names like `src/foo/bar.cpp` or `app.py` plus their basenames, hex/UUIDs,
+// numeric literals >= 4 chars, and non-stopword domain words >= 5 chars) from UTF-8/ASCII
+// text. Never emits overlapping n-grams.
 inline std::vector<std::string> extract_whole_symbols(std::string_view text, size_t max_symbols = 512) {
     std::vector<std::string> out;
     if (text.empty() || max_symbols == 0) return out;
@@ -119,6 +120,9 @@ inline std::vector<std::string> extract_whole_symbols(std::string_view text, siz
     auto is_sym_char = [&](unsigned char c) noexcept {
         return is_alnum(c) || c == '_' || c == '-';
     };
+    auto is_path_sep = [](unsigned char c) noexcept {
+        return c == '/' || c == '.';
+    };
 
     const size_t n = text.size();
     size_t i = 0;
@@ -128,32 +132,122 @@ inline std::vector<std::string> extract_whole_symbols(std::string_view text, siz
         const size_t start = i;
         bool has_digit = false;
         bool has_sep = false;
+        bool has_path = false;
+        bool has_slash = false;
         bool has_upper_after_lower = false;
         bool prev_lower = false;
-        while (i < n && is_sym_char(static_cast<unsigned char>(text[i]))) {
-            unsigned char c = static_cast<unsigned char>(text[i]);
-            if (c >= '0' && c <= '9') has_digit = true;
-            if (c == '_' || c == '-') has_sep = true;
-            if (prev_lower && c >= 'A' && c <= 'Z') has_upper_after_lower = true;
-            prev_lower = (c >= 'a' && c <= 'z');
-            ++i;
+        while (i < n) {
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            if (is_sym_char(c)) {
+                if (c >= '0' && c <= '9') has_digit = true;
+                if (c == '_' || c == '-') has_sep = true;
+                if (prev_lower && c >= 'A' && c <= 'Z') has_upper_after_lower = true;
+                prev_lower = (c >= 'a' && c <= 'z');
+                ++i;
+            } else if (is_path_sep(c) && i + 1 < n && is_sym_char(static_cast<unsigned char>(text[i + 1]))) {
+                has_path = true;
+                if (c == '/') has_slash = true;
+                prev_lower = false;
+                ++i;
+            } else {
+                break;
+            }
         }
         size_t end = i;
         while (end > start && !is_alnum(static_cast<unsigned char>(text[end - 1]))) --end;
         const size_t len = end - start;
-        if (len < 4 || len > 96) continue;
+        if (len < 4 || len > 128) continue;
 
-        const bool structured = has_sep || has_digit || has_upper_after_lower;
+        const bool structured = has_sep || has_digit || has_upper_after_lower || has_path;
         if (!structured && len < 5) continue;
 
         std::string norm = normalize_whole_symbol(text.substr(start, len));
         if (!structured && bloom_detail::is_common_stopword(norm)) continue;
 
         if (seen.insert(norm).second) {
-            out.push_back(std::move(norm));
+            out.push_back(norm);
+        }
+        // For slash-separated file paths (e.g. `src/world/bamboo.py`), also emit the basename
+        // (`bamboo.py`) so queries referencing either the full path or basename match cleanly.
+        if (has_slash && out.size() < max_symbols) {
+            const size_t sl = norm.rfind('/');
+            if (sl != std::string::npos && sl + 1 < norm.size()) {
+                std::string base = norm.substr(sl + 1);
+                if (base.size() >= 4 && seen.insert(base).second) {
+                    out.push_back(std::move(base));
+                }
+            }
         }
     }
     return out;
+}
+
+// Extract distinct file paths/filenames (preserving original case, ordered most-recent-last)
+// suitable for compact active-workspace file ledgers in Fixed-Frame `[recalled]`.
+inline std::vector<std::string> extract_recent_file_paths(std::string_view text, size_t max_paths = 16) {
+    std::vector<std::string> ordered;
+    if (text.empty() || max_paths == 0) return ordered;
+    auto is_alnum = [](unsigned char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    auto is_body = [&](unsigned char c) noexcept {
+        return is_alnum(c) || c == '_' || c == '-' || c == '/' || c == '.';
+    };
+    auto is_alpha = [](unsigned char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+
+    const size_t n = text.size();
+    std::vector<std::string> all_hits;
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c0 = static_cast<unsigned char>(text[i]);
+        if (!(is_alnum(c0) || c0 == '.' || c0 == '/')) { ++i; continue; }
+        const size_t start = i;
+        while (i < n && is_body(static_cast<unsigned char>(text[i]))) ++i;
+        size_t end = i;
+        while (end > start && !is_alnum(static_cast<unsigned char>(text[end - 1]))) --end;
+        if (end <= start + 3 || end - start > 120) continue;
+        std::string_view tok = text.substr(start, end - start);
+        // Reject URLs (`http://`, `https://`, `//host/...`) and pure version numbers (`1.2.3`).
+        if ((start >= 1 && text[start - 1] == ':') ||
+            (start >= 3 && text.substr(start - 3, 3) == "://") ||
+            tok.find("//") != std::string_view::npos) continue;
+        if (tok.find("..") != std::string_view::npos && tok.find('/') == std::string_view::npos) continue;
+        const size_t dot = tok.rfind('.');
+        const size_t sl = tok.rfind('/');
+        if (dot == std::string_view::npos || dot == 0 || dot + 1 >= tok.size()) continue;
+        if (sl != std::string_view::npos && dot < sl) continue; // dot only in dir name, no file extension
+        const size_t ext_len = tok.size() - (dot + 1);
+        if (ext_len < 1 || ext_len > 8) continue;
+        bool ext_has_alpha = false;
+        bool ext_all_alnum = true;
+        for (size_t k = dot + 1; k < tok.size(); ++k) {
+            const unsigned char ec = static_cast<unsigned char>(tok[k]);
+            if (is_alpha(ec)) ext_has_alpha = true;
+            if (!is_alnum(ec)) ext_all_alnum = false;
+        }
+        if (!ext_has_alpha || !ext_all_alnum) continue;
+        // Require at least one alpha before the dot (excludes `0.5f`, `1.0e5`)
+        bool stem_has_alpha = false;
+        for (size_t k = (sl == std::string_view::npos ? 0 : sl + 1); k < dot; ++k) {
+            if (is_alpha(static_cast<unsigned char>(tok[k]))) { stem_has_alpha = true; break; }
+        }
+        if (!stem_has_alpha) continue;
+        all_hits.emplace_back(tok);
+    }
+
+    // Deduplicate from most-recent backward so the latest paths always survive.
+    std::unordered_set<std::string> seen;
+    for (size_t ri = all_hits.size(); ri > 0 && ordered.size() < max_paths; --ri) {
+        const std::string& p = all_hits[ri - 1];
+        std::string key = normalize_whole_symbol(p);
+        if (seen.insert(key).second) {
+            ordered.push_back(p);
+        }
+    }
+    std::reverse(ordered.begin(), ordered.end());
+    return ordered;
 }
 
 // Fixed-size O(1) whole-symbol Bloom filter + saturation fuse + coalesced compressed spans.
@@ -345,11 +439,16 @@ inline std::vector<std::pair<int, int>> verify_and_locate_compressed_symbol_span
     if (needles.empty()) return raw_hits;
 
     constexpr int kScanStep = 256;
-    for (const auto& r : compressed_ranges) {
+    // Scan newest compressed ranges/chunks first so recent conversation hits (e.g. filenames
+    // or edits from a few turns ago) always take priority over older system-prompt mentions
+    // when `max_total_tokens` is tight.
+    int acc_tokens = 0;
+    for (size_t ri = compressed_ranges.size(); ri > 0 && acc_tokens < max_total_tokens; --ri) {
+        const auto& r = compressed_ranges[ri - 1];
         const int r0 = std::clamp(r.first, 0, num_tokens);
         const int r1 = std::clamp(r.second, r0, num_tokens);
-        for (int off = r0; off < r1; off += kScanStep) {
-            const int end = std::min(r1, off + kScanStep);
+        for (int end = r1; end > r0 && acc_tokens < max_total_tokens; end -= kScanStep) {
+            const int off = std::max(r0, end - kScanStep);
             // Overlap slightly across scan boundaries so identifiers straddling a 256-tok edge aren't split.
             const int ext_end = std::min(r1, end + 8);
             std::string chunk_text;
@@ -373,31 +472,37 @@ inline std::vector<std::pair<int, int>> verify_and_locate_compressed_symbol_span
                 const int hb = std::max(r0, off - halo_tokens);
                 const int he = std::min(r1, end + halo_tokens);
                 raw_hits.emplace_back(hb, he);
+                acc_tokens += (he - hb);
             }
         }
     }
 
     if (raw_hits.empty()) return raw_hits;
-    std::sort(raw_hits.begin(), raw_hits.end());
 
-    // Coalesce overlapping/adjacent intervals and respect max_total_tokens.
-    std::vector<std::pair<int, int>> merged;
+    // Select spans in recency order (raw_hits is already newest-first!) up to `max_total_tokens`,
+    // then sort & coalesce the selected intervals in ascending token order.
+    std::vector<std::pair<int, int>> selected;
     int budget = max_total_tokens;
     for (const auto& iv : raw_hits) {
+        if (budget <= 0) break;
+        int len = iv.second - iv.first;
+        if (len <= 0) continue;
+        if (len > budget) {
+            selected.emplace_back(iv.second - budget, iv.second);
+            budget = 0;
+        } else {
+            selected.push_back(iv);
+            budget -= len;
+        }
+    }
+    std::sort(selected.begin(), selected.end());
+
+    std::vector<std::pair<int, int>> merged;
+    for (const auto& iv : selected) {
         if (merged.empty() || iv.first > merged.back().second) {
-            int len = iv.second - iv.first;
-            if (budget <= 0) break;
-            if (len > budget) len = budget;
-            if (len > 0) {
-                merged.emplace_back(iv.first, iv.first + len);
-                budget -= len;
-            }
+            merged.push_back(iv);
         } else if (iv.second > merged.back().second) {
-            int extra = iv.second - merged.back().second;
-            if (budget <= 0) break;
-            if (extra > budget) extra = budget;
-            merged.back().second += extra;
-            budget -= extra;
+            merged.back().second = iv.second;
         }
     }
     return merged;

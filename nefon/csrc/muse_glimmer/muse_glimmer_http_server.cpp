@@ -37,9 +37,65 @@ bool const_time_eq_str(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+// Locate the token index right after the first `<|eot|>` closing the system message
+// (returns 0 if no system `<|eot|>` is found within the first 49,152 tokens).
+template <typename TokT>
+int find_muse_system_eot_pos(const TokT& tok, const std::vector<int64_t>& prompt_ids) {
+    const int lim = std::min(static_cast<int>(prompt_ids.size()), 49152);
+    const int64_t eot_id = tok.eot_token_id();
+    if (eot_id >= 0) {
+        for (int i = 0; i < lim; ++i) {
+            if (prompt_ids[static_cast<size_t>(i)] == eot_id) {
+                return i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Pin a compact, system-framed tool declaration block into Sub-band 1 `[0, tool_len)` of the
+// Fixed-Frame `[recalled]` band so declared tool names, parameter signatures, `<atem:function_calls>`
+// syntax, and `# Valid recipients` stay verbatim across arbitrarily long multi-turn sessions.
+template <typename TokT>
+int pin_fixed_frame_tool_schemas(
+    MuseGlimmerEngine& engine,
+    const TokT& tok,
+    int slot,
+    const std::vector<int64_t>& prompt_ids)
+{
+    if (!engine.fixed_frame_enabled()) return 0;
+    const auto& cfg = engine.fixed_frame_config();
+    if (cfg.recalled_cap < 128 || engine.slot_pos(slot) < cfg.recalled_start()) return 0;
+
+    const int sys_end = find_muse_system_eot_pos(tok, prompt_ids);
+    const int scan_end = (sys_end > 0) ? sys_end : std::min(static_cast<int>(prompt_ids.size()), 49152);
+    if (scan_end <= 0) return 0;
+
+    std::string sys_text;
+    sys_text.reserve(static_cast<size_t>(scan_end) * 4);
+    for (int i = 0; i < scan_end; ++i) {
+        sys_text += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+    }
+    const auto schemas = hf::extract_tool_schemas_from_text(sys_text, sys_text.size());
+    if (schemas.empty()) return 0;
+
+    const int max_tool_toks = std::min(std::max(128, (cfg.recalled_cap * 3) / 5), 640);
+    const std::string block = hf::format_muse_glimmer_tool_recall_block(
+        schemas, sys_text, static_cast<size_t>(max_tool_toks) * 4);
+    if (block.empty()) return 0;
+
+    std::vector<int64_t> tool_toks = tok.encode(block, true);
+    if (tool_toks.empty()) return 0;
+    const int tool_len = std::min(static_cast<int>(tool_toks.size()), max_tool_toks);
+    engine.rehydrate_fixed_frame_recalled(
+        slot, tool_toks.data(), tool_len, /*recalled_offset=*/0, /*mask_unused_tail=*/true);
+    return tool_len;
+}
+
 // Per-turn orbital span rehydration for opt-in Fixed-Frame Global KV mode.
-// Reuses Phase 1 BM25+MMR and Phase 2 atomic `<tools>` indexing to refresh the
-// `[recalled]` band with verbatim passages before final query decoding.
+// Pins Sub-band 1 `[0, tool_len)` with the system-framed tool schemas and refreshes Sub-band 2
+// `[tool_len, recalled_cap)` with verbatim evicted conversation passages (never bare system-prompt
+// chunks that NoPE global attention could confuse with the active user prompt).
 template <typename TokT>
 void maybe_rehydrate_fixed_frame_slot(
     MuseGlimmerEngine& engine,
@@ -47,13 +103,51 @@ void maybe_rehydrate_fixed_frame_slot(
     int slot,
     const std::vector<int64_t>& prompt_ids,
     const std::vector<std::string>* bloom_boost_symbols = nullptr,
-    std::unordered_set<std::string>* out_rehydrated_syms = nullptr)
+    std::unordered_set<std::string>* out_rehydrated_syms = nullptr,
+    int* io_pinned_tool_len = nullptr)
 {
     if (!engine.fixed_frame_enabled()) return;
     const auto& cfg = engine.fixed_frame_config();
     if (cfg.recalled_cap <= 0 || prompt_ids.size() <= static_cast<size_t>(cfg.frame_cap())) return;
 
+    int tool_len = (io_pinned_tool_len != nullptr) ? *io_pinned_tool_len : 0;
+    if (tool_len <= 0) {
+        tool_len = pin_fixed_frame_tool_schemas(engine, tok, slot, prompt_ids);
+        if (io_pinned_tool_len != nullptr) *io_pinned_tool_len = tool_len;
+    }
+    const int dyn_cap = cfg.recalled_cap - tool_len;
+    if (dyn_cap < 64) return;
+
     const int n_tok = static_cast<int>(prompt_ids.size());
+    const int sys_end = find_muse_system_eot_pos(tok, prompt_ids);
+    const int64_t exclude_after = std::max<int64_t>(0, static_cast<int64_t>(n_tok) - cfg.window_cap);
+    if (sys_end >= exclude_after) {
+        // Only the system prompt precedes the active exact window; tools are already pinned in Sub-band 1
+        // and any unused tail is masked out. Do not dump raw system instructions into Sub-band 2.
+        return;
+    }
+
+    // Collect compact recent workspace file paths from the evicted conversation tail (last ~8K evicted tokens)
+    // so filenames stay verbatim even when the user refers to them indirectly ("edit that script").
+    std::string recent_files_line;
+    {
+        const int scan_from = std::max(sys_end, static_cast<int>(exclude_after) - 8192);
+        std::string conv_tail;
+        conv_tail.reserve(static_cast<size_t>(std::max(0, static_cast<int>(exclude_after) - scan_from)) * 4);
+        for (int i = scan_from; i < static_cast<int>(exclude_after); ++i) {
+            conv_tail += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+        }
+        const auto paths = hf::extract_recent_file_paths(conv_tail, 16);
+        if (!paths.empty()) {
+            recent_files_line = "[Recent workspace files: ";
+            for (size_t pi = 0; pi < paths.size(); ++pi) {
+                if (pi > 0) recent_files_line += ", ";
+                recent_files_line += paths[pi];
+            }
+            recent_files_line += "]\n";
+        }
+    }
+
     const int tail_len = std::min(512, std::max(64, cfg.window_cap / 2));
     const int query_start = std::max(0, n_tok - tail_len);
     std::string query_text;
@@ -70,10 +164,9 @@ void maybe_rehydrate_fixed_frame_slot(
         }
     }
 
-    const int64_t exclude_after = std::max<int64_t>(0, static_cast<int64_t>(n_tok) - cfg.window_cap);
     hf::OrbitalMemoryStore store;
     const int step = 192;
-    for (int off = 0; off < exclude_after; off += step) {
+    for (int off = sys_end; off < exclude_after; off += step) {
         const int end = std::min(static_cast<int>(exclude_after), off + step);
         std::string ptext;
         ptext.reserve(static_cast<size_t>(end - off) * 4);
@@ -81,21 +174,28 @@ void maybe_rehydrate_fixed_frame_slot(
         for (int i = off; i < end; ++i) {
             ptext += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
         }
-        if ((off == 0 && ptext.find("<tool") != std::string::npos) ||
-            (off < 8192 && ptext.find("// Function schemas") != std::string::npos)) {
-            store.ingest_segment(ptext, ptoks, off, step);
-        } else {
-            store.add_passage(std::move(ptext), std::move(ptoks), off);
-        }
+        store.add_passage(std::move(ptext), std::move(ptoks), off);
     }
-    auto plan = store.rehydrate_for_query(query_text, cfg.recalled_cap, exclude_after, query_toks);
-    if (plan.total_tokens > 0) {
-        engine.rehydrate_fixed_frame_recalled(slot, plan.tokens.data(), plan.total_tokens);
+    auto plan = store.rehydrate_for_query(query_text, dyn_cap - 48, exclude_after, query_toks);
+    if (plan.total_tokens > 0 || !recent_files_line.empty()) {
+        const std::vector<int64_t> hdr = tok.encode(
+            "<|start|>system<|message|>" + recent_files_line + "[Recalled earlier conversation]\n", true);
+        const std::vector<int64_t> ftr = tok.encode("\n<|eot|>", true);
+        std::vector<int64_t> wrapped;
+        wrapped.reserve(static_cast<size_t>(dyn_cap));
+        wrapped.insert(wrapped.end(), hdr.begin(), hdr.end());
+        const int max_body = std::max(0, dyn_cap - static_cast<int>(hdr.size() + ftr.size()));
+        const int take_body = std::min(plan.total_tokens, max_body);
+        wrapped.insert(wrapped.end(), plan.tokens.begin(), plan.tokens.begin() + take_body);
+        wrapped.insert(wrapped.end(), ftr.begin(), ftr.end());
+        engine.rehydrate_fixed_frame_recalled(
+            slot, wrapped.data(), static_cast<int>(wrapped.size()),
+            /*recalled_offset=*/tool_len, /*mask_unused_tail=*/true);
         if (out_rehydrated_syms != nullptr) {
             out_rehydrated_syms->clear();
             std::string rtext;
-            rtext.reserve(plan.tokens.size() * 4);
-            for (int64_t tid : plan.tokens) rtext += tok.decode_one(tid, false);
+            rtext.reserve(static_cast<size_t>(take_body) * 4);
+            for (int i = 0; i < take_body; ++i) rtext += tok.decode_one(plan.tokens[static_cast<size_t>(i)], false);
             for (auto& sym : hf::extract_whole_symbols(rtext, 512)) {
                 out_rehydrated_syms->insert(std::move(sym));
             }
@@ -104,9 +204,10 @@ void maybe_rehydrate_fixed_frame_slot(
 }
 
 // Fast targeted warm-turn Bloom rehydration for fixed-frame mode:
-// skips redundant rehydration when all matched evicted symbols are already present
-// verbatim in the slot's `[recalled]` band, and otherwise rehydrates only the exact
-// verified spans around newly referenced evicted symbols (filtering Bloom FPs).
+// preserves Sub-band 1 `[0, pinned_tool_len)` untouched, wraps newly matched evicted spans
+// in explicit `<|start|>system<|message|>...<|eot|>` reference framing inside Sub-band 2
+// `[pinned_tool_len, recalled_cap)` so NoPE global attention never mistakes recalled text
+// for a user prompt, and masks unused `[recalled]` tail slots.
 template <typename TokT>
 bool maybe_rehydrate_fixed_frame_bloom_spans(
     MuseGlimmerEngine& engine,
@@ -116,11 +217,13 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
     size_t hit_lcp,
     const std::vector<std::string>& esc_syms,
     std::unordered_set<std::string>& rehydrated_syms,
-    std::atomic<uint64_t>& fp_cnt)
+    std::atomic<uint64_t>& fp_cnt,
+    int pinned_tool_len)
 {
     if (!engine.fixed_frame_enabled() || esc_syms.empty()) return false;
     const auto& cfg = engine.fixed_frame_config();
-    if (cfg.recalled_cap <= 0) return false;
+    const int dyn_cap = cfg.recalled_cap - std::clamp(pinned_tool_len, 0, cfg.recalled_cap);
+    if (dyn_cap < 64) return false;
 
     std::vector<std::string> new_syms;
     new_syms.reserve(esc_syms.size());
@@ -134,11 +237,17 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
         return false;
     }
 
-    int warm_cap = std::min(cfg.recalled_cap, 384);
+    int warm_cap = std::min(dyn_cap, 384);
     if (const char* ew = std::getenv("NEFON_BLOOM_WARM_REHYDRATE_CAP"); ew && ew[0] != '\0') {
-        warm_cap = std::clamp(std::atoi(ew), 64, cfg.recalled_cap);
+        warm_cap = std::clamp(std::atoi(ew), 64, dyn_cap);
     }
     const auto& bloom = engine.slot_bloom_spill(slot);
+    const std::vector<int64_t> sys_hdr = tok.encode("<|start|>system<|message|>[System reference excerpt]\n", true);
+    const std::vector<int64_t> conv_hdr = tok.encode("<|start|>system<|message|>[Recalled earlier context]\n", true);
+    const std::vector<int64_t> ref_ftr = tok.encode("\n<|eot|>", true);
+    const int frame_overhead = static_cast<int>(std::max(sys_hdr.size(), conv_hdr.size()) + ref_ftr.size());
+    const int body_cap = std::max(32, warm_cap - frame_overhead);
+
     auto spans = hf::verify_and_locate_compressed_symbol_spans(
         prompt_ids.data(),
         static_cast<int>(hit_lcp),
@@ -146,25 +255,63 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
         bloom.compressed_ranges(),
         new_syms,
         /*halo_tokens=*/48,
-        /*max_total_tokens=*/warm_cap);
+        /*max_total_tokens=*/body_cap);
     if (spans.empty()) {
         fp_cnt.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
+    const int sys_end = find_muse_system_eot_pos(tok, prompt_ids);
+    bool any_from_sys = false;
+    for (const auto& iv : spans) {
+        if (sys_end > 0 && iv.first < sys_end) {
+            any_from_sys = true;
+            break;
+        }
+    }
+    std::string recent_files_line;
+    if (static_cast<int>(hit_lcp) > sys_end) {
+        const int evict_end = std::max(sys_end, static_cast<int>(hit_lcp) - cfg.window_cap);
+        if (evict_end > sys_end) {
+            const int scan_from = std::max(sys_end, evict_end - 8192);
+            std::string conv_tail;
+            conv_tail.reserve(static_cast<size_t>(evict_end - scan_from) * 4);
+            for (int i = scan_from; i < evict_end; ++i) {
+                conv_tail += tok.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+            }
+            const auto paths = hf::extract_recent_file_paths(conv_tail, 12);
+            if (!paths.empty()) {
+                recent_files_line = "[Recent workspace files: ";
+                for (size_t pi = 0; pi < paths.size(); ++pi) {
+                    if (pi > 0) recent_files_line += ", ";
+                    recent_files_line += paths[pi];
+                }
+                recent_files_line += "]\n";
+            }
+        }
+    }
+    const std::vector<int64_t> hdr = recent_files_line.empty()
+        ? (any_from_sys ? sys_hdr : conv_hdr)
+        : tok.encode("<|start|>system<|message|>" + recent_files_line +
+                     (any_from_sys ? "[System reference excerpt]\n" : "[Recalled earlier context]\n"), true);
     std::vector<int64_t> rehyd_toks;
     rehyd_toks.reserve(static_cast<size_t>(warm_cap));
+    rehyd_toks.insert(rehyd_toks.end(), hdr.begin(), hdr.end());
+    const int max_end = std::max(static_cast<int>(hdr.size()), warm_cap - static_cast<int>(ref_ftr.size()));
     for (const auto& iv : spans) {
         const int b = std::clamp(iv.first, 0, static_cast<int>(prompt_ids.size()));
         const int e = std::clamp(iv.second, b, static_cast<int>(prompt_ids.size()));
-        for (int i = b; i < e && static_cast<int>(rehyd_toks.size()) < warm_cap; ++i) {
+        for (int i = b; i < e && static_cast<int>(rehyd_toks.size()) < max_end; ++i) {
             rehyd_toks.push_back(prompt_ids[static_cast<size_t>(i)]);
         }
-        if (static_cast<int>(rehyd_toks.size()) >= warm_cap) break;
+        if (static_cast<int>(rehyd_toks.size()) >= max_end) break;
     }
-    if (rehyd_toks.empty()) return false;
+    if (rehyd_toks.size() <= hdr.size()) return false;
+    rehyd_toks.insert(rehyd_toks.end(), ref_ftr.begin(), ref_ftr.end());
 
-    engine.rehydrate_fixed_frame_recalled(slot, rehyd_toks.data(), static_cast<int>(rehyd_toks.size()));
+    engine.rehydrate_fixed_frame_recalled(
+        slot, rehyd_toks.data(), static_cast<int>(rehyd_toks.size()),
+        /*recalled_offset=*/pinned_tool_len, /*mask_unused_tail=*/true);
     if (rehydrated_syms.size() > 1024) rehydrated_syms.clear();
     std::string rtext;
     rtext.reserve(rehyd_toks.size() * 4);
@@ -618,6 +765,7 @@ void MuseGlimmerHttpServer::batch_loop() {
     const int df2_max_slots = has_df2_global ? dflash_->max_slots() : 0;
     std::vector<bool> slot_df2_synced(static_cast<size_t>(max_slots), false);
     std::vector<std::unordered_set<std::string>> slot_rehydrated_syms(static_cast<size_t>(max_slots));
+    std::vector<int> slot_pinned_tool_len(static_cast<size_t>(max_slots), 0);
     auto can_df2_slot = [&](int s) -> bool {
         return has_df2_global && allow_elastic && s >= 0 && s < df2_max_slots;
     };
@@ -1010,6 +1158,8 @@ void MuseGlimmerHttpServer::batch_loop() {
         if (victim < 0) return false;
         stash_slot_with_df2(victim, protect_snap_id);
         engine_.reset_slot(victim);
+        slot_rehydrated_syms[static_cast<size_t>(victim)].clear();
+        slot_pinned_tool_len[static_cast<size_t>(victim)] = 0;
         if (can_df2_slot(victim)) {
             dflash_->reset_slot(victim);
             slot_df2_synced[static_cast<size_t>(victim)] = false;
@@ -1118,6 +1268,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                 if (best_other_s > 0) {
                     (void)engine_.stash_slot_prefix(best_other_s);
                     engine_.reset_slot(best_other_s);
+                    slot_rehydrated_syms[static_cast<size_t>(best_other_s)].clear();
+                    slot_pinned_tool_len[static_cast<size_t>(best_other_s)] = 0;
                 }
                 const int solo_need_toks = (best_other_s > 0)
                     ? (static_cast<int>(r->prompt_ids->size()) + 64)
@@ -1362,6 +1514,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                             }
                         } else {
                             engine_.reset_slot(chosen_s);
+                            slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
+                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
                             if (df2_ok) dflash_->reset_slot(chosen_s);
                         }
                     } else if (gpu_direct_hit && engine_.try_reuse_prefix_slot(chosen_s, static_cast<int>(best_gpu_lcp))) {
@@ -1410,6 +1564,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 }
                             } else {
                                 engine_.reset_slot(chosen_s);
+                                slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
+                                slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
                                 if (want_df2_restore) {
                                     dflash_->reset_slot(chosen_s);
                                     slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
@@ -1418,11 +1574,18 @@ void MuseGlimmerHttpServer::batch_loop() {
                         } else {
                             engine_.reset_slot(chosen_s);
                             slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
+                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
                             if (df2_ok) {
                                 dflash_->reset_slot(chosen_s);
                                 slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
                             }
                         }
+                    }
+                    if (hit_lcp > 0 && engine_.fixed_frame_enabled() &&
+                        slot_pinned_tool_len[static_cast<size_t>(chosen_s)] == 0 &&
+                        engine_.slot_pos(chosen_s) >= engine_.fixed_frame_config().recalled_start()) {
+                        slot_pinned_tool_len[static_cast<size_t>(chosen_s)] =
+                            pin_fixed_frame_tool_schemas(engine_, tok_, chosen_s, pids);
                     }
                     if (hit_lcp > 0 && engine_.slot_has_compressed_spans(chosen_s)) {
                         std::vector<std::pair<int, int>> esc_spans;
@@ -1437,9 +1600,12 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 maybe_rehydrate_fixed_frame_bloom_spans(
                                     engine_, tok_, chosen_s, pids, hit_lcp, esc_syms,
                                     slot_rehydrated_syms[static_cast<size_t>(chosen_s)],
-                                    total_bloom_fp_filtered_);
+                                    total_bloom_fp_filtered_,
+                                    slot_pinned_tool_len[static_cast<size_t>(chosen_s)]);
                             } else {
                                 engine_.reset_slot(chosen_s);
+                                slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
+                                slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
                                 if (df2_ok) {
                                     dflash_->reset_slot(chosen_s);
                                     slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
@@ -1687,17 +1853,25 @@ void MuseGlimmerHttpServer::batch_loop() {
                     (!is_full) ? (pids.data() + photon_head) : nullptr,
                     (!is_full) ? static_cast<int>(pids.size() - photon_head) : 0);
                 index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
-                if (was_cold && engine_.fixed_frame_enabled() && !is_full) {
-                    maybe_rehydrate_fixed_frame_slot(
-                        engine_, tok_, prefill_slot_idx, pids, nullptr,
-                        &slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)]);
-                    as.prefill_rehydrate_at = 0;
+                if (engine_.fixed_frame_enabled() && !is_full) {
+                    if (was_cold) {
+                        maybe_rehydrate_fixed_frame_slot(
+                            engine_, tok_, prefill_slot_idx, pids, nullptr,
+                            &slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)],
+                            &slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)]);
+                        as.prefill_rehydrate_at = 0;
+                    } else if (slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] == 0) {
+                        slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] =
+                            pin_fixed_frame_tool_schemas(engine_, tok_, prefill_slot_idx, pids);
+                    }
                 }
                 engine_.set_cancel_check({});
                 const auto t1 = std::chrono::steady_clock::now();
                 as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (r->should_abort && r->should_abort()) {
                     engine_.reset_slot(prefill_slot_idx);
+                    slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)].clear();
+                    slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] = 0;
                     if (can_df2_slot(prefill_slot_idx)) {
                         dflash_->reset_slot(prefill_slot_idx);
                         slot_df2_synced[static_cast<size_t>(prefill_slot_idx)] = false;
@@ -1810,7 +1984,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                 index_slot_bloom_spill(engine_, tok_, prefill_slot_idx, pids);
                 maybe_rehydrate_fixed_frame_slot(
                     engine_, tok_, prefill_slot_idx, pids, nullptr,
-                    &slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)]);
+                    &slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)],
+                    &slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)]);
                 as.prefill_rehydrate_at = 0;
             }
             if (hit_shared_ckpt) {

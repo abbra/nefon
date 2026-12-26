@@ -4153,7 +4153,7 @@ int32_t MuseGlimmerEngine::prefill_slot(
                     : (dense_large ? ((num_tokens >= 49152) ? 16 : 8)
                                    : ((num_tokens >= 24576) ? 32 : 8)));
         const int cap_head = dense_large ? 1024 : 512;
-        const int min_ff_tail = (fixed_frame_global_ && (query_tail == nullptr || query_tail_len < 1024)) ? 1024 : 256;
+        const int min_ff_tail = fixed_frame_global_ ? 1024 : 256;
         const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(min_ff_tail, num_tokens / 4));
         const int h_cfg = dense_large ? std::max(photon_head_tokens_, cap_head) : std::min(photon_head_tokens_, cap_head);
         const int t_cfg = std::max(photon_tail_tokens_, cap_tail);
@@ -5289,20 +5289,23 @@ void MuseGlimmerEngine::compact_fixed_frame_slot(int slot, int min_free_needed) 
     }
 }
 
-void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(int slot, const int64_t* h_tokens, int count) {
+void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(
+    int slot, const int64_t* h_tokens, int count, int recalled_offset, bool mask_unused_tail) {
     if (!fixed_frame_global_ || !h_tokens || count <= 0) return;
     if (slot < 0 || slot >= max_batch_slots_) return;
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
 
-    const int cap = std::min(count, fixed_frame_cfg_.recalled_cap);
-    if (cap <= 0 || slot_pos_[size_t(slot)] < fixed_frame_cfg_.recalled_start()) return;
+    const int off_clamped = std::clamp(recalled_offset, 0, fixed_frame_cfg_.recalled_cap);
+    const int avail_cap = fixed_frame_cfg_.recalled_cap - off_clamped;
+    const int cap = std::min(count, avail_cap);
+    if (cap <= 0 || slot_pos_[size_t(slot)] < fixed_frame_cfg_.recalled_start() + off_clamped) return;
 
     // Save the slot's live SWA ring buffer before running recalled tokens through the
     // network so the 50 SWA layers keep the exact recent conversation window untouched.
     std::vector<uint8_t> saved_swa;
     swa_slot_copy(slot, /*to_host=*/true, saved_swa);
 
-    // Temporarily rewind global write cursor to `[recalled_start, recalled_start + cap)`
+    // Temporarily rewind global write cursor to `[recalled_start + off_clamped, +cap)`
     // and SWA cursor to `0` so recalled passages attend cleanly to themselves in SWA while
     // refreshing exact K/V directly into the global recalled band (NoPE global layers are
     // position-invariant).
@@ -5315,15 +5318,28 @@ void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(int slot, const int64_t* 
         ~SuppressGuard() { f = false; }
     } suppress_guard(suppress_history_);
 
-    slot_pos_[size_t(slot)] = fixed_frame_cfg_.recalled_start();
+    const int write_start = fixed_frame_cfg_.recalled_start() + off_clamped;
+    slot_pos_[size_t(slot)] = write_start;
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = 0;
     if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] = 0;
     if (slot == 0) cur_pos_ = slot_pos_[0];
-    ensure_slot_pages(slot, fixed_frame_cfg_.recalled_start() + cap);
+    ensure_slot_pages(slot, write_start + cap);
     if (d_global_kv_logit_bias_) {
         const int32_t* pt = d_global_page_table_ + size_t(slot) * size_t(max_pages_per_slot_);
-        launch_mg_fill_paged_f32(d_global_kv_logit_bias_, pt, fixed_frame_cfg_.recalled_start(), cap,
+        launch_mg_fill_paged_f32(d_global_kv_logit_bias_, pt, write_start, cap,
                                  0.0f, static_cast<int>(global_bias_cap_), stream_);
+        if (mask_unused_tail) {
+            const int rem_start = write_start + cap;
+            const int rem_end = std::min(saved_pos, fixed_frame_cfg_.tail_start());
+            if (rem_end > rem_start) {
+                ensure_slot_pages(slot, rem_end);
+                launch_mg_fill_paged_f32(d_global_kv_logit_bias_, pt, rem_start, rem_end - rem_start,
+                                         -1e4f, static_cast<int>(global_bias_cap_), stream_);
+            }
+        }
+        if (slot < static_cast<int>(slot_has_photon_bias_.size())) {
+            slot_has_photon_bias_[size_t(slot)] = 1u;
+        }
     }
     for (int off = 0; off < cap; off += dense_chunk_) {
         const int c = std::min(dense_chunk_, cap - off);
@@ -5335,7 +5351,7 @@ void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(int slot, const int64_t* 
             slot_swa_pos_[size_t(slot)] += c;
         }
     }
-    slot_pos_[size_t(slot)] = std::max(saved_pos, fixed_frame_cfg_.recalled_start() + cap);
+    slot_pos_[size_t(slot)] = std::max(saved_pos, write_start + cap);
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = saved_lpos;
     if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] = saved_spos;
     if (slot == 0) cur_pos_ = slot_pos_[0];

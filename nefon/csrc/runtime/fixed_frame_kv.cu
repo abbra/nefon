@@ -334,6 +334,33 @@ __global__ void ff_shift_window_left_kernel(
     }
 }
 
+// Shift per-token logit bias in `[tail_start + bridge_count, cur_pos)` left by `bridge_count`
+// so PHOTON log-mass biases stay aligned with their tokens and never leak onto shifted dense
+// window tokens. Sequential single-thread loop (move_count <= frame_cap, safe since dst < src).
+__global__ void ff_shift_bias_left_kernel(
+    float* __restrict__ d_logit_bias,
+    const int32_t* __restrict__ d_page_table,
+    int bias_capacity,
+    int tail_start,
+    int bridge_count,
+    int move_count)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    for (int i = 0; i < move_count; ++i) {
+        const int dst_l = tail_start + i;
+        const int src_l = tail_start + bridge_count + i;
+        const int dst_p = d_page_table
+            ? ((d_page_table[dst_l >> 7] << 7) + (dst_l & 127))
+            : dst_l;
+        const int src_p = d_page_table
+            ? ((d_page_table[src_l >> 7] << 7) + (src_l & 127))
+            : src_l;
+        if (dst_p >= 0 && dst_p < bias_capacity && src_p >= 0 && src_p < bias_capacity) {
+            d_logit_bias[dst_p] = d_logit_bias[src_p];
+        }
+    }
+}
+
 template <typename T>
 void launch_compact_impl(
     T* d_k,
@@ -378,6 +405,11 @@ void launch_compact_impl(
         ff_shift_window_left_kernel<T><<<grid, 256, 0, stream>>>(
             d_k, d_v, kv_dim, layer_stride_tokens, slot_base_tok,
             tail_start, eff_bridge, move_count);
+        if (d_logit_bias != nullptr && bias_capacity > 0) {
+            ff_shift_bias_left_kernel<<<1, 1, 0, stream>>>(
+                d_logit_bias, d_page_table, bias_capacity,
+                tail_start, eff_bridge, move_count);
+        }
     }
 
     if (d_logit_bias != nullptr && bias_capacity > 0) {

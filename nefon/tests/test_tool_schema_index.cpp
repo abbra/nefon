@@ -187,6 +187,44 @@ int main() {
             if (iv.first <= bash_tok_start && iv.second >= bash_tok_end) covers_bash = true;
         }
         check(covers_bash, "Muse-Glimmer `// Function schemas` past 2K tokens is detected and pinned atomically");
+
+        const std::string recall_blk = hf::format_muse_glimmer_tool_recall_block(schemas, full_text, 1200);
+        check(recall_blk.find("<|start|>system<|message|>") == 0 &&
+                  recall_blk.find("<|eot|>") != std::string::npos &&
+                  recall_blk.find("// Function schemas") != std::string::npos &&
+                  recall_blk.find("bash") != std::string::npos &&
+                  recall_blk.find("# Valid recipients:") != std::string::npos,
+              "format_muse_glimmer_tool_recall_block emits system-framed protocol + schemas + recipients");
+    }
+
+    // 7. Muse-Glimmer `// Function schemas` placed after a 15K-token OMP-scale system prompt
+    {
+        std::vector<std::string> vocab;
+        std::vector<int64_t> toks;
+        auto push_str = [&](const std::string& s) {
+            for (size_t i = 0; i < s.size(); i += 8) {
+                toks.push_back(static_cast<int64_t>(vocab.size()));
+                vocab.push_back(s.substr(i, 8));
+            }
+        };
+        push_str("<|start|>system<|message|>You are OMP coding agent.\n");
+        for (int i = 0; i < 5000; ++i) push_str("guideline rule clause text "); // ~17K tokens
+        push_str("\n// Function schemas\n");
+        const int bash_start = static_cast<int>(toks.size());
+        push_str("bash(\"Run shell\"): {\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}\n");
+        const int bash_end = static_cast<int>(toks.size());
+        push_str("Here are examples of how to call functions\n<|eot|>");
+        for (int i = 0; i < 100; ++i) push_str("user turn conversation text ");
+
+        const auto ranges = hf::build_atomic_tool_pin_ranges_from_tokens(
+            toks.data(), static_cast<int>(toks.size()),
+            [&](int64_t id) -> std::string { return vocab[static_cast<size_t>(id)]; },
+            /*front_exact_tokens=*/512, /*max_schemas=*/32, /*max_pin_tokens=*/4096);
+        bool found = false;
+        for (const auto& iv : ranges) {
+            if (iv.first <= bash_start && iv.second >= bash_end) found = true;
+        }
+        check(found, "detects and pins `// Function schemas` even after a 15K+ token system prompt");
     }
 
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
