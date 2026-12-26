@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -42,10 +43,15 @@ struct SpinBarrier {
             arrived.store(0, std::memory_order_relaxed);
             generation.fetch_add(1, std::memory_order_release);
         } else {
+            int spins = 0;
             while (generation.load(std::memory_order_acquire) == g) {
+                if (++spins > 2048) {
+                    std::this_thread::yield();
+                } else {
 #if defined(__x86_64__) || defined(__i386__)
-                __builtin_ia32_pause();
+                    __builtin_ia32_pause();
 #endif
+                }
             }
         }
     }
@@ -371,6 +377,7 @@ std::mutex g_mg_vision_embed_mtx;
 } // namespace
 
 MuseGlimmerVisionTower::~MuseGlimmerVisionTower() {
+    release_gpu();
     gguf_.close();
 }
 
@@ -452,6 +459,7 @@ void MuseGlimmerVisionTower::build_window_perm(
 }
 
 void MuseGlimmerVisionTower::load_from_gguf(const std::string& gguf_path) {
+    release_gpu();
     gguf_.close();
     loaded_ = false;
     gguf_path_ = gguf_path;
@@ -575,12 +583,18 @@ int MuseGlimmerVisionTower::output_token_count(const PreprocessedClip& pp, bool 
 
 std::vector<float> MuseGlimmerVisionTower::embed(const PreprocessedClip& pp, bool is_video) const {
     std::lock_guard<std::mutex> lk(g_mg_vision_embed_mtx);
+    if (!loaded_) throw std::runtime_error("MuseGlimmerVisionTower::embed: weights not loaded");
+    if (pp.pixels.empty()) throw std::runtime_error("MuseGlimmerVisionTower::embed: empty clip");
+    if (gpu_ctx_ != nullptr) {
+        std::vector<float> gpu_out;
+        if (embed_gpu(pp, is_video, gpu_out)) {
+            return gpu_out;
+        }
+    }
 #ifdef _OPENMP
     const OmpThreadGuard vit_threads(mg_vit_thread_count());
 #endif
     const auto t0 = std::chrono::steady_clock::now();
-    if (!loaded_) throw std::runtime_error("MuseGlimmerVisionTower::embed: weights not loaded");
-    if (pp.pixels.empty()) throw std::runtime_error("MuseGlimmerVisionTower::embed: empty clip");
 
     const int H = cfg_.hidden_size;
     const int I = cfg_.intermediate_size;

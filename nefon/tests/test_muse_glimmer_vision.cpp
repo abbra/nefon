@@ -169,6 +169,27 @@ void test_real_mmproj_if_available() {
     }
     CHECK(diff01 > 10.0);
     std::printf("[PASS] test_real_mmproj_if_available (4x6656 finite unit-RMS, L1(tok0,tok1)=%.1f)\n", diff01);
+
+    if (const char* gpu_t = std::getenv("NEFON_TEST_GPU_VISION"); gpu_t && gpu_t[0] && std::atoi(gpu_t) != 0) {
+        CHECK(vt.init_gpu(0));
+        CHECK(vt.gpu_enabled());
+        const std::vector<float> gpu_emb = vt.embed(pp, false);
+        CHECK(gpu_emb.size() == emb.size());
+        double dot = 0.0, n_cpu = 0.0, n_gpu = 0.0;
+        double max_abs = 0.0;
+        for (size_t i = 0; i < emb.size(); ++i) {
+            CHECK(std::isfinite(gpu_emb[i]));
+            dot += double(emb[i]) * double(gpu_emb[i]);
+            n_cpu += double(emb[i]) * double(emb[i]);
+            n_gpu += double(gpu_emb[i]) * double(gpu_emb[i]);
+            max_abs = std::max(max_abs, std::fabs(double(emb[i]) - double(gpu_emb[i])));
+        }
+        const double cos_sim = dot / (std::sqrt(n_cpu * n_gpu) + 1e-12);
+        std::printf("[GPU PARITY] cos_sim=%.6f max_abs=%.4f\n", cos_sim, max_abs);
+        CHECK(cos_sim > 0.995);
+        vt.release_gpu();
+        CHECK(!vt.gpu_enabled());
+    }
 }
 
 } // namespace
