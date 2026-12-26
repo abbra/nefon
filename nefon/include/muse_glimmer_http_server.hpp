@@ -57,6 +57,7 @@ struct MuseGlimmerGenResult {
     std::string matched_stop_sequence;
     size_t prefix_hit = 0;
     std::string prefix_miss_reason = "hit";
+    std::string spill_status = "within_capacity";
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     uint64_t spec_steps = 0;
@@ -138,6 +139,10 @@ private:
     std::atomic<uint64_t> total_prefill_us_{0};
     std::atomic<uint64_t> total_decode_us_{0};
     std::atomic<uint64_t> total_tool_calls_{0};
+    std::atomic<uint64_t> total_bloom_probes_{0};
+    std::atomic<uint64_t> total_bloom_hits_{0};
+    std::atomic<uint64_t> total_bloom_fp_filtered_{0};
+    std::atomic<uint64_t> total_bloom_escalations_{0};
     std::atomic<uint64_t> queue_depth_{0};
     std::atomic<int64_t> last_activity_s_{0};
     std::atomic<bool> session_switched_{false};

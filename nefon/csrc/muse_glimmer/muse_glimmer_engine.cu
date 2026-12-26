@@ -399,6 +399,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     slot_history_.assign(size_t(max_batch_slots_), {});
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
     slot_pinned_exact_ranges_.assign(size_t(max_batch_slots_), {});
+    slot_bloom_spill_.assign(size_t(max_batch_slots_), hf::WholeSymbolBloom{});
     slot_swa_ckpt_.assign(size_t(max_batch_slots_), SwaCheckpoint{});
 
     size_t weight_bytes = 0;
@@ -1215,6 +1216,10 @@ bool MuseGlimmerEngine::fork_prefix_from_slot(int dst_slot, int src_slot, int sh
 
     slot_pos_[size_t(dst_slot)] = shared_tokens;
     slot_history_[size_t(dst_slot)].assign(src_hist.begin(), src_hist.begin() + shared_tokens);
+    if (size_t(src_slot) < slot_bloom_spill_.size() && size_t(dst_slot) < slot_bloom_spill_.size() &&
+        slot_bloom_spill_[size_t(src_slot)].has_evictions()) {
+        slot_bloom_spill_[size_t(dst_slot)] = slot_bloom_spill_[size_t(src_slot)];
+    }
     if (dst_slot == 0) {
         cur_pos_ = shared_tokens;
         history_ids_ = slot_history_[0];
@@ -1233,6 +1238,9 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = 0;
     slot_history_[size_t(slot)].clear();
     slot_photon_l02_pos_[size_t(slot)] = 0;
+    if (size_t(slot) < slot_bloom_spill_.size()) {
+        slot_bloom_spill_[size_t(slot)].clear();
+    }
     if (slot < static_cast<int>(slot_has_photon_bias_.size())) {
         slot_has_photon_bias_[size_t(slot)] = 0u;
     }
@@ -2036,6 +2044,9 @@ bool MuseGlimmerEngine::stash_slot_prefix(
     snap.last_prefill_compressed_from = (slot == 0) ? last_prefill_compressed_from_ : -1;
     snap.n_pages = n_pages;
     snap.history_ids = hist_ref;
+    if (size_t(slot) < slot_bloom_spill_.size()) {
+        snap.bloom_spill = slot_bloom_spill_[size_t(slot)];
+    }
     auto p = std::make_shared<DiskSpillPayload>();
     p->cur_pos = snap.cur_pos;
     p->last_prefill_compressed_from = snap.last_prefill_compressed_from;
@@ -2301,6 +2312,7 @@ bool MuseGlimmerEngine::restore_host_prefix_to_slot(
         if (idx == static_cast<size_t>(-1)) return false;
     }
     const bool from_disk = host_prefix_cache_[idx].on_disk_only;
+    hf::WholeSymbolBloom restored_bloom = host_prefix_cache_[idx].bloom_spill;
     uint64_t restored_id = host_prefix_cache_[idx].id;
     std::shared_ptr<DiskSpillPayload> p;
     if (from_disk) {
@@ -2397,6 +2409,9 @@ bool MuseGlimmerEngine::restore_host_prefix_to_slot(
     };
     slot_pos_[size_t(slot)] = p->cur_pos;
     slot_history_[size_t(slot)] = unique_owner ? std::move(p->history_ids) : p->history_ids;
+    if (size_t(slot) < slot_bloom_spill_.size()) {
+        slot_bloom_spill_[size_t(slot)] = std::move(restored_bloom);
+    }
     if (slot == 0) {
         cur_pos_ = p->cur_pos;
         last_prefill_compressed_from_ = p->last_prefill_compressed_from;
@@ -4140,6 +4155,7 @@ int32_t MuseGlimmerEngine::prefill_slot(
                     slot_pinned_exact_ranges_[static_cast<size_t>(slot)].clear();
                 }
             }
+                const int photon_raw_base = static_cast<int>(slot_history_[size_t(slot)].size());
                 if (slot == 0 && last_prefill_compressed_from_ < 0) {
                     last_prefill_compressed_from_ = static_cast<int>(history_ids_.size()) + head;
                 }
@@ -4175,6 +4191,11 @@ int32_t MuseGlimmerEngine::prefill_slot(
                             int w_end = w + 1;
                             while (w_end < n_win && !is_salient[static_cast<size_t>(w_end)]) ++w_end;
                             const int run_wins = w_end - w;
+                            if (size_t(slot) < slot_bloom_spill_.size()) {
+                                slot_bloom_spill_[size_t(slot)].add_compressed_range(
+                                    photon_raw_base + head + w * C,
+                                    photon_raw_base + head + w_end * C);
+                            }
                             const int max_wins_chunk = std::min(max_chunk_, 480);
                             for (int wo = 0; wo < run_wins; wo += max_wins_chunk) {
                                 const int wc = std::min(max_wins_chunk, run_wins - wo);
@@ -4185,6 +4206,11 @@ int32_t MuseGlimmerEngine::prefill_slot(
                         if (cancel_check_ && cancel_check_()) return 0;
                     }
                 } else {
+                    if (size_t(slot) < slot_bloom_spill_.size()) {
+                        slot_bloom_spill_[size_t(slot)].add_compressed_range(
+                            photon_raw_base + head,
+                            photon_raw_base + head + mid_aligned);
+                    }
                     const int max_wins_chunk = std::min(max_chunk_, 480);
                     for (int off = 0; off < mid_aligned; ) {
                         const int wc = std::min(max_wins_chunk, (mid_aligned - off) / C);
@@ -4984,6 +5010,15 @@ void MuseGlimmerEngine::compact_fixed_frame_slot(int slot, int min_free_needed) 
 
     slot_pos_[size_t(slot)] = cur_p - eff_bridge;
     if (slot == 0) cur_pos_ = slot_pos_[0];
+    if (size_t(slot) < slot_bloom_spill_.size() && size_t(slot) < slot_logical_pos_.size()) {
+        const int64_t lpos = slot_logical_pos_[size_t(slot)];
+        const int64_t evict_begin = std::max<int64_t>(
+            fixed_frame_cfg_.tail_start(),
+            lpos - static_cast<int64_t>(cur_p - fixed_frame_cfg_.tail_start()));
+        slot_bloom_spill_[size_t(slot)].add_compressed_range(
+            static_cast<int>(evict_begin),
+            static_cast<int>(evict_begin + eff_bridge));
+    }
     if (slot < static_cast<int>(slot_has_photon_bias_.size())) {
         slot_has_photon_bias_[size_t(slot)] = 1u;
     }

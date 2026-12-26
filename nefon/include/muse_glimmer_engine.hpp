@@ -7,6 +7,7 @@
 #include "model_weights.cuh"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_disk_spill.hpp"
+#include "whole_symbol_bloom.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -138,6 +139,22 @@ public:
         if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size())) {
             slot_pinned_exact_ranges_[static_cast<size_t>(slot)] = std::move(ranges);
         }
+    }
+    void add_slot_pinned_exact_ranges(int slot, const std::vector<std::pair<int, int>>& ranges) {
+        if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size()) && !ranges.empty()) {
+            auto& dst = slot_pinned_exact_ranges_[static_cast<size_t>(slot)];
+            dst.insert(dst.end(), ranges.begin(), ranges.end());
+        }
+    }
+    hf::WholeSymbolBloom& slot_bloom_spill(int slot) {
+        return slot_bloom_spill_[static_cast<size_t>(slot)];
+    }
+    const hf::WholeSymbolBloom& slot_bloom_spill(int slot) const {
+        return slot_bloom_spill_[static_cast<size_t>(slot)];
+    }
+    bool slot_has_compressed_spans(int slot) const {
+        return slot >= 0 && slot < static_cast<int>(slot_bloom_spill_.size()) &&
+               slot_bloom_spill_[static_cast<size_t>(slot)].has_evictions();
     }
     int32_t prefill_slot_chunk(
         int slot, const int64_t* h_tokens, int chunk_len, bool is_last,
@@ -491,6 +508,7 @@ private:
         std::string disk_path;
         uint64_t disk_bytes = 0;
         std::vector<int64_t> history_ids;
+        hf::WholeSymbolBloom bloom_spill;
         // Immutable payload shared zero-copy with the async NVMe spill writer thread.
         std::shared_ptr<DiskSpillPayload> payload;
 
@@ -610,6 +628,7 @@ private:
     int photon_tail_tokens_ = 512;
     std::vector<int> slot_photon_l02_pos_;
     std::vector<std::vector<std::pair<int, int>>> slot_pinned_exact_ranges_;
+    std::vector<hf::WholeSymbolBloom> slot_bloom_spill_;
     float* d_global_kv_logit_bias_ = nullptr; // [global_bias_cap_] bounded log-mass bias for compressed/merged global KV
     size_t global_bias_cap_ = 0;
     std::vector<uint8_t> slot_has_photon_bias_;
