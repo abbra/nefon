@@ -50,6 +50,18 @@ struct MuseGlimmerInitOptions {
     float lora_scale       = 1.0f;
 };
 
+// Precomputed vision-tower embeddings to splice into `d_x_` during prefill at
+// logical prompt token positions `[token_offset, token_offset + num_tokens)`.
+// `embeds` is row-major `[total_rows, hidden_size]` FP32, already post-normed
+// (matching `MuseGlimmerTextNormedEmbedding`), so rows are copied directly
+// after the text embedding RMSNorm with zero extra VRAM allocation.
+struct VisualEmbedSpan {
+    int token_offset = 0;
+    int num_tokens   = 0;
+    std::shared_ptr<const std::vector<float>> embeds;
+    int row_offset   = 0;
+};
+
 // Standalone GPU-resident inference engine for Muse-Glimmer-1.5-30B-GGUF
 // (general.architecture = "muse-glimmer": 52 layers, 3:1 SWA-2048 + RoPE / Global NoPE,
 // gated attention, per-head Q/K RMSNorm, pre+post RMSNorm, SwiGLU, logit_scale + softcapping).
@@ -138,6 +150,20 @@ public:
         if (slot >= 0 && slot < static_cast<int>(slot_pinned_exact_ranges_.size())) {
             slot_pinned_exact_ranges_[static_cast<size_t>(slot)] = std::move(ranges);
         }
+    }
+    void set_slot_visual_spans(int slot, std::vector<VisualEmbedSpan> spans) {
+        if (slot >= 0 && slot < static_cast<int>(slot_visual_spans_.size())) {
+            slot_visual_spans_[static_cast<size_t>(slot)] = std::move(spans);
+        }
+    }
+    void clear_slot_visual_spans(int slot) {
+        if (slot >= 0 && slot < static_cast<int>(slot_visual_spans_.size())) {
+            slot_visual_spans_[static_cast<size_t>(slot)].clear();
+        }
+    }
+    bool slot_has_visual_spans(int slot) const {
+        return slot >= 0 && slot < static_cast<int>(slot_visual_spans_.size()) &&
+               !slot_visual_spans_[static_cast<size_t>(slot)].empty();
     }
     int32_t prefill_slot_chunk(
         int slot, const int64_t* h_tokens, int chunk_len, bool is_last,
@@ -610,6 +636,7 @@ private:
     int photon_tail_tokens_ = 512;
     std::vector<int> slot_photon_l02_pos_;
     std::vector<std::vector<std::pair<int, int>>> slot_pinned_exact_ranges_;
+    std::vector<std::vector<VisualEmbedSpan>> slot_visual_spans_;
     float* d_global_kv_logit_bias_ = nullptr; // [global_bias_cap_] bounded log-mass bias for compressed/merged global KV
     size_t global_bias_cap_ = 0;
     std::vector<uint8_t> slot_has_photon_bias_;

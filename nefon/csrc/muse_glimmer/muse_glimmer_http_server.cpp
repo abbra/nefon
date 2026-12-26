@@ -185,11 +185,302 @@ std::vector<std::string> parse_stop_sequences(const nlohmann::json& j, const cha
     return out;
 }
 
+std::pair<uint64_t, uint64_t> fnv1a_128(std::string_view data, uint64_t salt) {
+    uint64_t h1 = 0xcbf29ce484222325ULL ^ salt;
+    uint64_t h2 = 0x84222325cbf29ce4ULL ^ (salt * 0x9E3779B97F4A7C15ULL);
+    for (unsigned char c : data) {
+        h1 ^= c;
+        h1 *= 0x100000001b3ULL;
+        h2 ^= static_cast<uint64_t>(c) + 0x9eU;
+        h2 *= 0x9ddfea08eb382d69ULL;
+    }
+    h1 ^= h1 >> 33;
+    h1 *= 0xff51afd7ed558ccdULL;
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 33;
+    h2 *= 0xc4ceb9fe1a85ec53ULL;
+    h2 ^= h2 >> 33;
+    return {h1, h2};
+}
+
+int64_t make_visual_token_id(uint64_t h1, uint64_t h2, int patch_idx) {
+    const uint64_t mix = h1 ^ (h2 * 0x9E3779B97F4A7C15ULL);
+    const uint64_t hi = (0xC0000000ULL | ((mix >> 15) & 0x3FFFFFFFULL)) << 32;
+    const uint64_t lo = 0x80000000ULL | ((mix & 0x7FFFULL) << 16) |
+                        (static_cast<uint64_t>(patch_idx) & 0xFFFFULL);
+    return static_cast<int64_t>(hi | lo);
+}
+
+std::string resolve_muse_visual_source(const nlohmann::json& part, VisualKind kind) {
+    std::string src = resolve_visual_source(part, kind);
+    if (!src.empty()) return src;
+    const char* key = (kind == VisualKind::Image) ? "image_url" : "video_url";
+    if (part.contains(key) && part[key].is_string()) {
+        return part[key].get<std::string>();
+    }
+    if (part.contains("url") && part["url"].is_string()) {
+        return part["url"].get<std::string>();
+    }
+    return {};
+}
+
+std::vector<VisualAttachment> extract_muse_visual_attachments(const nlohmann::json& messages) {
+    std::vector<VisualAttachment> out;
+    if (!messages.is_array()) return out;
+    int msg_idx = 0;
+    for (const auto& m : messages) {
+        if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) {
+            ++msg_idx;
+            continue;
+        }
+        for (const auto& part : m["content"]) {
+            if (!part.is_object()) continue;
+            const std::string t = part.value("type", "");
+            VisualKind kind;
+            if (t == "image" || t == "input_image" || t == "image_url") {
+                kind = VisualKind::Image;
+            } else if (t == "video" || t == "input_video" || t == "video_url") {
+                kind = VisualKind::Video;
+            } else {
+                continue;
+            }
+            const std::string src = resolve_muse_visual_source(part, kind);
+            if (src.empty()) {
+                throw VisualSourceError("image/video block is missing a valid source or URL",
+                                        "empty visual source in message " + std::to_string(msg_idx));
+            }
+            VisualAttachment a;
+            a.kind = kind;
+            a.message_index = msg_idx;
+            a.source = src;
+            a.media_type = part.value("media_type", "");
+            out.push_back(std::move(a));
+        }
+        ++msg_idx;
+    }
+    return out;
+}
+
 } // namespace
+
+void MuseGlimmerHttpServer::prepare_multimodal_prompt(
+    const nlohmann::json& messages,
+    std::vector<int64_t>& prompt_ids,
+    std::vector<VisualEmbedSpan>& out_spans)
+{
+    out_spans.clear();
+    const auto attachments = extract_muse_visual_attachments(messages);
+    if (attachments.empty()) return;
+
+    if (!vision_ || !vision_->loaded()) {
+        throw VisualSourceError(
+            "Vision is not enabled on this server (no mmproj weights loaded or started with --no-vision).",
+            "MuseGlimmerVisionTower not loaded");
+    }
+    if (cfg_.vision_max_attachments > 0 &&
+        static_cast<int>(attachments.size()) > cfg_.vision_max_attachments) {
+        throw VisualSourceError(
+            "Too many image/video attachments in request (max " +
+                std::to_string(cfg_.vision_max_attachments) + ").",
+            "attachments=" + std::to_string(attachments.size()));
+    }
+
+    auto lookup_tok = [&](const char* piece, int64_t fallback) -> int64_t {
+        const auto v = tok_.encode(piece, true);
+        return (v.size() == 1) ? v[0] : fallback;
+    };
+    const int64_t tok_img_start = lookup_tok("<|image_start|>", 200080);
+    const int64_t tok_img_end   = lookup_tok("<|image_end|>",   200081);
+    const int64_t tok_vid_start = lookup_tok("<|vid_start|>",   200082);
+    const int64_t tok_vid_end   = lookup_tok("<|vid_end|>",     200083);
+    const int64_t tok_vid_sep   = lookup_tok("<|vid_frame_separator|>", 200087);
+    const int64_t tok_vid_pad   = lookup_tok("<|video|>",       200091);
+    const int64_t tok_img_pad   = lookup_tok("<|patch|>",       200092);
+
+    VideoDecodeOptions dopts;
+    dopts.max_pixels = cfg_.vision_max_pixels;
+    dopts.min_pixels = cfg_.vision_min_pixels;
+    dopts.video_target_side = cfg_.vision_video_side;
+    dopts.sample_fps = cfg_.vision_video_fps;
+    dopts.sources.allow_data_uri = true;
+    dopts.sources.allow_http = cfg_.vision_allow_http;
+    dopts.sources.allow_local_file = cfg_.vision_allow_local_files;
+    const VisualPreprocessConfig pcfg = vision_->preprocess_config();
+
+    struct EncodedAttachment {
+        uint64_t h1 = 0;
+        uint64_t h2 = 0;
+        VisualKind kind = VisualKind::Image;
+        int num_groups = 1;
+        int tokens_per_group = 0;
+        std::vector<std::string> timestamps;
+        std::shared_ptr<const std::vector<float>> embeds;
+    };
+    std::vector<EncodedAttachment> encoded;
+    encoded.reserve(attachments.size());
+
+    size_t max_cache_entries = 16;
+    if (const char* ce = std::getenv("NEFON_VISION_CACHE_ENTRIES"); ce && ce[0] != '\0') {
+        max_cache_entries = static_cast<size_t>(std::max(0, std::atoi(ce)));
+    }
+    constexpr size_t kMaxCacheBytes = 256ULL << 20;
+
+    for (const auto& att : attachments) {
+        const uint64_t cfg_salt =
+            (static_cast<uint64_t>(att.kind == VisualKind::Video ? 1 : 0) << 56) ^
+            (static_cast<uint64_t>(dopts.max_pixels) * 0x9E3779B97F4A7C15ULL) ^
+            (static_cast<uint64_t>(dopts.min_pixels) * 0xBF58476D1CE4E5B9ULL) ^
+            (static_cast<uint64_t>(dopts.video_target_side) << 16) ^
+            static_cast<uint64_t>(std::llround(dopts.sample_fps * 1000.0));
+        const auto [h1, h2] = fnv1a_128(att.source, cfg_salt);
+
+        EncodedAttachment ea;
+        ea.h1 = h1;
+        ea.h2 = h2;
+        ea.kind = att.kind;
+
+        bool cache_hit = false;
+        if (max_cache_entries > 0) {
+            std::lock_guard<std::mutex> lk(vision_cache_mtx_);
+            for (auto& e : vision_cache_) {
+                if (e.h1 == h1 && e.h2 == h2 && e.kind == att.kind) {
+                    e.last_use = ++vision_cache_seq_;
+                    ea.num_groups = e.num_groups;
+                    ea.tokens_per_group = e.tokens_per_group;
+                    ea.timestamps = e.timestamps;
+                    ea.embeds = e.embeds;
+                    cache_hit = true;
+                    break;
+                }
+            }
+        }
+
+        if (!cache_hit) {
+            const auto tv0 = std::chrono::steady_clock::now();
+            VideoClip clip;
+            clip.source = att.source;
+            clip.kind = att.kind;
+            if (att.kind == VisualKind::Image) {
+                clip.frames.push_back(load_image(att.source, dopts, pcfg));
+            } else {
+                clip = decode_video(att.source, dopts, pcfg);
+            }
+            const auto tv1 = std::chrono::steady_clock::now();
+            const PreprocessedClip pp = preprocess_clip(clip, pcfg);
+            const bool is_vid = (att.kind == VisualKind::Video);
+            std::vector<float> emb = vision_->embed(pp, is_vid);
+            const auto tv2 = std::chrono::steady_clock::now();
+
+            const int H = vision_->config().out_hidden_size;
+            const int total_toks = (H > 0) ? static_cast<int>(emb.size() / static_cast<size_t>(H)) : 0;
+            ea.num_groups = is_vid ? std::max(1, pp.temporal_patches) : 1;
+            ea.tokens_per_group = (ea.num_groups > 0) ? (total_toks / ea.num_groups) : total_toks;
+            if (is_vid) {
+                const VisualTokenPlan plan = plan_visual_tokens(clip, pcfg);
+                ea.timestamps = plan.timestamps;
+            }
+            ea.embeds = std::make_shared<const std::vector<float>>(std::move(emb));
+
+            const double dec_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            const double vit_ms = std::chrono::duration<double, std::milli>(tv2 - tv1).count();
+            std::fprintf(stderr,
+                "[MuseGlimmerVision] %s %dx%d (T=%d) -> %d visual tok (decode=%.1f ms, vit=%.1f ms)\n",
+                is_vid ? "video" : "image", pp.width, pp.height, pp.temporal_patches,
+                total_toks, dec_ms, vit_ms);
+
+            if (max_cache_entries > 0) {
+                std::lock_guard<std::mutex> lk(vision_cache_mtx_);
+                VisionCacheEntry entry;
+                entry.h1 = h1;
+                entry.h2 = h2;
+                entry.kind = att.kind;
+                entry.num_groups = ea.num_groups;
+                entry.tokens_per_group = ea.tokens_per_group;
+                entry.timestamps = ea.timestamps;
+                entry.embeds = ea.embeds;
+                entry.last_use = ++vision_cache_seq_;
+                vision_cache_.push_back(std::move(entry));
+
+                auto total_bytes = [&]() {
+                    size_t sum = 0;
+                    for (const auto& e : vision_cache_) {
+                        if (e.embeds) sum += e.embeds->size() * sizeof(float);
+                    }
+                    return sum;
+                };
+                while (vision_cache_.size() > max_cache_entries ||
+                       (vision_cache_.size() > 1 && total_bytes() > kMaxCacheBytes)) {
+                    auto oldest = std::min_element(
+                        vision_cache_.begin(), vision_cache_.end(),
+                        [](const VisionCacheEntry& a, const VisionCacheEntry& b) {
+                            return a.last_use < b.last_use;
+                        });
+                    vision_cache_.erase(oldest);
+                }
+            }
+        }
+        encoded.push_back(std::move(ea));
+    }
+
+    // Expand every <|patch|> / <|video|> placeholder in prompt_ids to the exact
+    // Muse-Glimmer token sequence and record VisualEmbedSpan offsets.
+    std::vector<int64_t> expanded;
+    expanded.reserve(prompt_ids.size() + encoded.size() * 512);
+    size_t att_idx = 0;
+    for (int64_t tid : prompt_ids) {
+        if (tid == tok_img_pad || tid == tok_vid_pad) {
+            if (att_idx >= encoded.size()) {
+                throw VisualSourceError("multimodal placeholder mismatch",
+                                        "more visual placeholders in prompt than attachments");
+            }
+            const auto& ea = encoded[att_idx++];
+            if (ea.kind == VisualKind::Image) {
+                expanded.push_back(tok_img_start);
+                VisualEmbedSpan sp;
+                sp.token_offset = static_cast<int>(expanded.size());
+                sp.num_tokens = ea.tokens_per_group;
+                sp.embeds = ea.embeds;
+                sp.row_offset = 0;
+                for (int i = 0; i < ea.tokens_per_group; ++i) {
+                    expanded.push_back(make_visual_token_id(ea.h1, ea.h2, i));
+                }
+                expanded.push_back(tok_img_end);
+                out_spans.push_back(std::move(sp));
+            } else {
+                expanded.push_back(tok_vid_start);
+                for (int g = 0; g < ea.num_groups; ++g) {
+                    if (g < static_cast<int>(ea.timestamps.size()) && !ea.timestamps[static_cast<size_t>(g)].empty()) {
+                        const auto ts_ids = tok_.encode(ea.timestamps[static_cast<size_t>(g)], false);
+                        expanded.insert(expanded.end(), ts_ids.begin(), ts_ids.end());
+                    }
+                    VisualEmbedSpan sp;
+                    sp.token_offset = static_cast<int>(expanded.size());
+                    sp.num_tokens = ea.tokens_per_group;
+                    sp.embeds = ea.embeds;
+                    sp.row_offset = g * ea.tokens_per_group;
+                    for (int i = 0; i < ea.tokens_per_group; ++i) {
+                        expanded.push_back(make_visual_token_id(ea.h1, ea.h2, g * ea.tokens_per_group + i));
+                    }
+                    out_spans.push_back(std::move(sp));
+                    expanded.push_back((g + 1 < ea.num_groups) ? tok_vid_sep : tok_vid_end);
+                }
+            }
+        } else {
+            expanded.push_back(tid);
+        }
+    }
+    if (att_idx != encoded.size()) {
+        throw VisualSourceError("multimodal placeholder mismatch",
+                                "encoded " + std::to_string(encoded.size()) +
+                                    " attachments but matched " + std::to_string(att_idx));
+    }
+    prompt_ids = std::move(expanded);
+}
 
 struct MuseGlimmerHttpServer::BatchRequest {
     uint64_t rid = 0;
     const std::vector<int64_t>* prompt_ids = nullptr;
+    const std::vector<VisualEmbedSpan>* visual_spans = nullptr;
     const MuseGlimmerGenParams* params = nullptr;
     uint64_t rng_state = 1;
     std::function<bool(int64_t)> on_token;
@@ -206,8 +497,9 @@ MuseGlimmerHttpServer::MuseGlimmerHttpServer(
     const MuseGlimmerTokenizer& tokenizer,
     const ServerConfig& cfg,
     MuseGlimmerDFlash2* dflash,
-    MuseGlimmerMtp1* mtp1)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash), mtp1_(mtp1)
+    MuseGlimmerMtp1* mtp1,
+    MuseGlimmerVisionTower* vision)
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash), mtp1_(mtp1), vision_(vision)
 {
     svr_ = std::make_unique<httplib::Server>();
     if (engine_.max_batch_slots() > 1) {
@@ -240,11 +532,13 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_batched_generation(
     uint64_t& rng_state,
     const std::function<bool(int64_t)>& on_token,
     const std::function<bool()>& should_abort,
-    const std::string& session_id)
+    const std::string& session_id,
+    const std::vector<VisualEmbedSpan>& visual_spans)
 {
     BatchRequest req;
     req.rid = rid;
     req.prompt_ids = &prompt_ids;
+    req.visual_spans = visual_spans.empty() ? nullptr : &visual_spans;
     req.params = &params;
     req.rng_state = rng_state;
     req.on_token = on_token;
@@ -512,6 +806,7 @@ void MuseGlimmerHttpServer::batch_loop() {
     };
 
     auto finish_slot = [&](int s, const std::string& reason, const std::string& stop_seq, bool aborted) {
+        engine_.clear_slot_visual_spans(s);
         auto& as = slots[static_cast<size_t>(s)];
         const auto t_end = std::chrono::steady_clock::now();
         as.req->res.decode_ms = as.prefilling
@@ -898,7 +1193,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                     if (!evict_idle_slot_for_pages(0, 0)) break;
                 }
                 r->res = run_generation(r->rid, *r->prompt_ids, *r->params, r->rng_state, r->on_token, false,
-                                        r->should_abort, r->session_id);
+                                        r->should_abort, r->session_id,
+                                        r->visual_spans ? *r->visual_spans : std::vector<VisualEmbedSpan>{});
                 {
                     std::lock_guard<std::mutex> rlk(r->mtx);
                     r->done = true;
@@ -1202,6 +1498,11 @@ void MuseGlimmerHttpServer::batch_loop() {
                         prev_hist, raw_lcp_used, hit_lcp, swa_clamped, false, false, false, host_restored);
                     as.prefill_offset = hit_lcp;
                     as.prefilling = true;
+                    if (r->visual_spans && !r->visual_spans->empty()) {
+                        engine_.set_slot_visual_spans(chosen_s, *r->visual_spans);
+                    } else {
+                        engine_.clear_slot_visual_spans(chosen_s);
+                    }
                     as.prefill_tap_start = pids.size();
                     if (df2_ok) {
                         const size_t rem = pids.size() - hit_lcp;
@@ -1245,7 +1546,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                     prefill_slot_idx = s;
                     prefill_slot_rem = s_rem;
                 }
-                if (allow_prefill_pack && as.prefill_shared_ckpt == 0 && as.prefill_aligned_ckpt == 0) {
+                if (allow_prefill_pack && as.prefill_shared_ckpt == 0 && as.prefill_aligned_ckpt == 0 &&
+                    (!as.req->visual_spans || as.req->visual_spans->empty())) {
                     const int rem = static_cast<int>(as.req->prompt_ids->size() - as.prefill_offset);
                     const int sp = engine_.slot_pos(s);
                     const bool bdy_ok = !engine_.use_kvarn_global() || (((sp & 127) + rem) < 128);
@@ -1393,6 +1695,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 ? (decoding_count == 0 || photon_head >= 16384)
                 : (prefill_slot_idx == 0 && active_count == 1);
             if (slot_photon_ok &&
+                (!r->visual_spans || r->visual_spans->empty()) &&
                 as.prefill_offset == 0 && as.prefill_shared_ckpt == 0 &&
                 photon_head >= static_cast<size_t>(engine_.photon_min_tokens()) &&
                 engine_.will_photon_compress(pids.data(), static_cast<int>(photon_head))) {
@@ -1525,6 +1828,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 }
             }
             if (is_last) {
+                engine_.clear_slot_visual_spans(prefill_slot_idx);
                 as.prefilling = false;
                 r->res.prefill_ms = as.prefill_ms_acc;
                 // With KVarN global pages, cross-page rewinds always align to 128 tokens, and
@@ -2578,10 +2882,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const std::function<bool(int64_t)>& on_token,
     bool allow_batch,
     const std::function<bool()>& should_abort,
-    const std::string& session_id)
+    const std::string& session_id,
+    const std::vector<VisualEmbedSpan>& visual_spans)
 {
     if (allow_batch && engine_.max_batch_slots() > 1) {
-        return run_batched_generation(rid, prompt_ids, params, rng_state, on_token, should_abort, session_id);
+        return run_batched_generation(rid, prompt_ids, params, rng_state, on_token, should_abort, session_id, visual_spans);
     }
     struct QueueGuard {
         std::atomic<uint64_t>& q;
@@ -2824,6 +3129,19 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         return false;
     };
     int32_t next_tok = 0;
+    struct VisualSpanGuard {
+        MuseGlimmerEngine& eng;
+        bool active = false;
+        VisualSpanGuard(MuseGlimmerEngine& e, const std::vector<VisualEmbedSpan>& spans) : eng(e) {
+            if (!spans.empty()) {
+                eng.set_slot_visual_spans(0, spans);
+                active = true;
+            }
+        }
+        ~VisualSpanGuard() {
+            if (active) eng.clear_slot_visual_spans(0);
+        }
+    } visual_guard(engine_, visual_spans);
     if (use_df2) {
         if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(engine_.cur_pos())) {
             dflash_->reset();
@@ -3557,6 +3875,7 @@ void MuseGlimmerHttpServer::run() {
             {"max_batch_slots", engine_.max_batch_slots()},
             {"global_kv_tokens", engine_.total_kv_capacity_tokens()},
             {"drafter", (dflash_ && dflash_->is_initialized()) ? "dflash2" : "none"},
+            {"vision_enabled", (vision_ != nullptr && vision_->loaded())},
             {"photon_enabled", engine_.photon_enabled()},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
@@ -3645,6 +3964,7 @@ void MuseGlimmerHttpServer::run() {
             {"status", "ok"},
             {"model", cfg_.model_id},
             {"arch", "muse-glimmer"},
+            {"vision", (vision_ != nullptr && vision_->loaded())},
             {"cur_pos", engine_.cur_pos()},
             {"max_seq_len", engine_.max_seq_len()}
         };
@@ -3678,7 +3998,7 @@ void MuseGlimmerHttpServer::run() {
             {"created", 1735689600},
             {"owned_by", "meta-models"},
             {"max_model_len", engine_.max_seq_len()},
-            {"capabilities", {{"vision", true}, {"tools", true}, {"reasoning", true}}}
+            {"capabilities", {{"vision", (vision_ != nullptr && vision_->loaded())}, {"tools", true}, {"reasoning", true}}}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -3764,6 +4084,19 @@ void MuseGlimmerHttpServer::run() {
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
         }
+        std::vector<VisualEmbedSpan> visual_spans;
+        try {
+            prepare_multimodal_prompt(messages, prompt_ids, visual_spans);
+        } catch (const VisualSourceError& e) {
+            std::fprintf(stderr, "[MuseGlimmerHttpServer] vision error: %s\n", e.what());
+            res.status = 400;
+            res.set_content(nlohmann::json({{"error", {
+                {"type", "invalid_request_error"},
+                {"code", "vision_error"},
+                {"message", e.client_message()}
+            }}}).dump(), "application/json");
+            return;
+        }
         if (static_cast<int>(prompt_ids.size()) >= engine_.max_seq_len()) {
             res.status = 400;
             res.set_content(nlohmann::json({{"error", {
@@ -3786,7 +4119,7 @@ void MuseGlimmerHttpServer::run() {
                 return;
             }
             const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
-                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid, visual_spans);
             std::string raw = tok_.decode(gr.gen_ids, false);
             if (!gr.matched_stop_sequence.empty() && raw.size() >= gr.matched_stop_sequence.size()) {
                 raw.resize(raw.size() - gr.matched_stop_sequence.size());
@@ -3866,7 +4199,7 @@ void MuseGlimmerHttpServer::run() {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, rid, model, prompt_ids, params, rng, sid, disable_thinking](size_t, httplib::DataSink& sink) mutable {
+            [this, rid, model, prompt_ids, visual_spans, params, rng, sid, disable_thinking](size_t, httplib::DataSink& sink) mutable {
                 const std::string cid = "chatcmpl-muse-" + std::to_string(rid);
                 {
                     nlohmann::json first = {
@@ -3942,7 +4275,7 @@ void MuseGlimmerHttpServer::run() {
                                 parser.feed(tok_.decode_one(tok_id, false));
                                 return !bridge.aborted.load(std::memory_order_acquire);
                             },
-                            true, should_abort, sid);
+                            true, should_abort, sid, visual_spans);
 
                         if (!bridge.aborted.load(std::memory_order_acquire)) {
                             parser.finish();
@@ -4045,6 +4378,18 @@ void MuseGlimmerHttpServer::run() {
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
         }
+        std::vector<VisualEmbedSpan> visual_spans;
+        try {
+            prepare_multimodal_prompt(oai_msgs, prompt_ids, visual_spans);
+        } catch (const VisualSourceError& e) {
+            std::fprintf(stderr, "[MuseGlimmerHttpServer] /v1/messages vision error: %s\n", e.what());
+            res.status = 400;
+            res.set_content(nlohmann::json({{"type", "error"}, {"error", {
+                {"type", "invalid_request_error"},
+                {"message", e.client_message()}
+            }}}).dump(), "application/json");
+            return;
+        }
         if (prompt_ids.empty()) {
             res.status = 400;
             res.set_content(nlohmann::json({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Empty prompt"}}}}).dump(), "application/json");
@@ -4069,7 +4414,7 @@ void MuseGlimmerHttpServer::run() {
                 return;
             }
             const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
-                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid);
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid, visual_spans);
             const std::string raw = tok_.decode(gr.gen_ids, false);
             const auto parsed = parse_muse_glimmer_response(raw);
             if (!parsed.tool_calls.empty()) {
@@ -4121,7 +4466,7 @@ void MuseGlimmerHttpServer::run() {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, rid, model, prompt_ids, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
+            [this, rid, model, prompt_ids, visual_spans, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
                 const std::string msg_id = "msg_muse_" + std::to_string(rid);
                 // Flush HTTP 200 SSE headers immediately with an SSE comment so clients never stall on prefill
                 static constexpr char kInitComment[] = ": ok\n\n";
@@ -4238,7 +4583,7 @@ void MuseGlimmerHttpServer::run() {
                                 parser.feed(tok_.decode_one(tok_id, false));
                                 return !bridge.aborted.load(std::memory_order_acquire);
                             },
-                            true, should_abort, sid);
+                            true, should_abort, sid, visual_spans);
 
                         if (!bridge.aborted.load(std::memory_order_acquire)) {
                             ensure_msg_start(gr.prefix_hit);

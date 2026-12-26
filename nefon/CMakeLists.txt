@@ -105,6 +105,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
     csrc/muse_glimmer/muse_glimmer_chat.cpp
+    csrc/muse_glimmer/muse_glimmer_vision.cpp
     csrc/muse_glimmer/muse_glimmer_http_server.cpp
 )
 
@@ -473,6 +474,10 @@ if(BUILD_TESTING)
     add_executable(test_muse_glimmer_chat tests/test_muse_glimmer_chat.cpp)
     target_link_libraries(test_muse_glimmer_chat PRIVATE nefon_core)
     add_test(NAME muse_glimmer_chat COMMAND test_muse_glimmer_chat)
+
+    add_executable(test_muse_glimmer_vision tests/test_muse_glimmer_vision.cpp)
+    target_link_libraries(test_muse_glimmer_vision PRIVATE nefon_core)
+    add_test(NAME muse_glimmer_vision COMMAND test_muse_glimmer_vision)
 
     add_executable(test_muse_glimmer tests/test_muse_glimmer.cu)
     target_link_libraries(test_muse_glimmer PRIVATE nefon_core)

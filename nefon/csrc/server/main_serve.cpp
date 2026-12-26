@@ -19,6 +19,7 @@
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_http_server.hpp"
 #include "muse_glimmer_mtp1.cuh"
+#include "muse_glimmer_vision.hpp"
 #if defined(NEFON_HAS_DSV41)
 #include "dsv41_engine.hpp"
 #include "dsv41_http_server.hpp"
@@ -498,14 +499,65 @@ int main(int argc, char** argv) {
                 mtp1_ptr = &mtp1;
             }
 
+            muse_glimmer::MuseGlimmerVisionTower vision;
+            muse_glimmer::MuseGlimmerVisionTower* vision_ptr = nullptr;
+            if (opt.scfg.vision_enabled) {
+                std::string mmproj_path = opt.mmproj_path;
+                if (mmproj_path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::path mpath(opt.model_dir);
+                    std::filesystem::path mdir = std::filesystem::is_directory(mpath, ec) ? mpath : mpath.parent_path();
+                    if (std::filesystem::is_directory(mdir, ec)) {
+                        auto find_mmproj_in = [&](const std::filesystem::path& dir) -> std::string {
+                            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                                if (!e.is_regular_file(ec)) continue;
+                                const std::string fn = e.path().filename().string();
+                                if ((fn.rfind("mmproj", 0) == 0 || fn.rfind("MMProj", 0) == 0) &&
+                                    fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
+                                    return e.path().string();
+                                }
+                            }
+                            return {};
+                        };
+                        mmproj_path = find_mmproj_in(mdir);
+                        if (mmproj_path.empty() && mdir.has_parent_path()) {
+                            for (const auto& sib : std::filesystem::directory_iterator(mdir.parent_path(), ec)) {
+                                if (!sib.is_directory(ec)) continue;
+                                const std::string dn = sib.path().filename().string();
+                                if (dn.find("Muse-Glimmer") != std::string::npos || dn.find("muse-glimmer") != std::string::npos) {
+                                    mmproj_path = find_mmproj_in(sib.path());
+                                    if (!mmproj_path.empty()) break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!mmproj_path.empty()) {
+                    if (std::filesystem::exists(mmproj_path)) {
+                        vision.load_from_gguf(mmproj_path);
+                        vision_ptr = &vision;
+                    } else if (!opt.mmproj_path.empty()) {
+                        throw std::runtime_error("MuseGlimmer: --mmproj file not found: " + mmproj_path);
+                    }
+                }
+            }
+
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "muse-glimmer-1.5-30b";
             }
-            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr);
+            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr, vision_ptr);
             g_muse_glimmer_server.store(&server, std::memory_order_release);
             print_startup_banner(opt, "muse-glimmer", engine.max_seq_len(),
                                  mtp1_ptr ? "dflash2+mtp1" : (dflash_ptr ? "dflash2" : "none"),
                                  engine.photon_enabled());
+            if (vision_ptr != nullptr) {
+                std::fprintf(stderr, "[nefon-serve] Vision: enabled (CPU GGUF mmproj: %s)\n",
+                             vision_ptr->gguf_path().c_str());
+            } else if (!opt.scfg.vision_enabled) {
+                std::fprintf(stderr, "[nefon-serve] Vision: disabled (--no-vision)\n");
+            } else {
+                std::fprintf(stderr, "[nefon-serve] Vision: unavailable (no mmproj-*.gguf found; pass --mmproj <path>)\n");
+            }
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif

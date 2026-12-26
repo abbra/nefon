@@ -399,6 +399,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     slot_history_.assign(size_t(max_batch_slots_), {});
     slot_photon_l02_pos_.assign(size_t(max_batch_slots_), 0);
     slot_pinned_exact_ranges_.assign(size_t(max_batch_slots_), {});
+    slot_visual_spans_.assign(size_t(max_batch_slots_), {});
     slot_swa_ckpt_.assign(size_t(max_batch_slots_), SwaCheckpoint{});
 
     size_t weight_bytes = 0;
@@ -1233,6 +1234,9 @@ void MuseGlimmerEngine::reset_slot(int slot) {
     if (size_t(slot) < slot_logical_pos_.size()) slot_logical_pos_[size_t(slot)] = 0;
     slot_history_[size_t(slot)].clear();
     slot_photon_l02_pos_[size_t(slot)] = 0;
+    if (size_t(slot) < slot_visual_spans_.size()) {
+        slot_visual_spans_[size_t(slot)].clear();
+    }
     if (slot < static_cast<int>(slot_has_photon_bias_.size())) {
         slot_has_photon_bias_[size_t(slot)] = 0u;
     }
@@ -2789,6 +2793,10 @@ int32_t MuseGlimmerEngine::forward_chunk(
 {
     const bool is_batched = (batch_slots != nullptr);
     const int past_len = is_batched ? 0 : ((max_batch_slots_ == 1) ? cur_pos_ : slot_pos_[size_t(slot_id)]);
+    const int raw_tok_base = (!is_batched && !suppress_history_ && slot_id >= 0 &&
+                              slot_id < static_cast<int>(slot_history_.size()))
+                                 ? static_cast<int>(slot_history_[size_t(slot_id)].size())
+                                 : past_len;
     if (!is_batched && d_past_len == nullptr && past_len + M > max_seq_len_) {
         throw std::runtime_error("MuseGlimmerEngine: sequence exceeds max_seq_len");
     }
@@ -2852,6 +2860,30 @@ int32_t MuseGlimmerEngine::forward_chunk(
         ggml_q::launch_ggml_embed_lookup(w_embd_.type, w_embd_.ptr, d_tok_ids_, d_x_, M, H, stream_);
     }
     launch_mg_rmsnorm(d_x_, nullptr, d_x_, M, H, cfg_.rms_norm_eps, stream_);
+
+    if (!is_batched && d_past_len == nullptr && h_tokens != nullptr &&
+        slot_id >= 0 && slot_id < static_cast<int>(slot_visual_spans_.size()) &&
+        !slot_visual_spans_[static_cast<size_t>(slot_id)].empty()) {
+        const int chunk_end = raw_tok_base + M;
+        for (const auto& sp : slot_visual_spans_[static_cast<size_t>(slot_id)]) {
+            if (!sp.embeds || sp.num_tokens <= 0) continue;
+            const int ov_begin = std::max(raw_tok_base, sp.token_offset);
+            const int ov_end   = std::min(chunk_end, sp.token_offset + sp.num_tokens);
+            if (ov_begin >= ov_end) continue;
+            const int ov_len   = ov_end - ov_begin;
+            const int src_row  = sp.row_offset + (ov_begin - sp.token_offset);
+            const size_t need_elems = size_t(src_row + ov_len) * size_t(H);
+            if (need_elems > sp.embeds->size()) {
+                throw std::runtime_error("MuseGlimmerEngine::forward_chunk: VisualEmbedSpan out of bounds");
+            }
+            const int dst_row = ov_begin - raw_tok_base;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_x_ + size_t(dst_row) * size_t(H),
+                sp.embeds->data() + size_t(src_row) * size_t(H),
+                size_t(ov_len) * size_t(H) * sizeof(float),
+                cudaMemcpyHostToDevice, stream_));
+        }
+    }
 
     const bool do_prof = ((M == 16 || M >= 256) && d_past_len == nullptr && std::getenv("NEFON_MUSE_PROFILE") != nullptr);
     double prof_qkv = 0, prof_attn = 0, prof_wo = 0, prof_ffn_gu = 0, prof_ffn_dn = 0;
@@ -3996,7 +4028,19 @@ int32_t MuseGlimmerEngine::prefill_slot(
     if (num_tokens <= 0) return 0;
 
     if (enable_photon_ && num_tokens >= photon_min_tokens_) {
-        bool run_photon = true;
+        bool has_visual_overlap = false;
+        if (slot < static_cast<int>(slot_visual_spans_.size()) &&
+            !slot_visual_spans_[static_cast<size_t>(slot)].empty()) {
+            const int raw_base = static_cast<int>(slot_history_[static_cast<size_t>(slot)].size());
+            const int raw_end  = raw_base + num_tokens;
+            for (const auto& sp : slot_visual_spans_[static_cast<size_t>(slot)]) {
+                if (sp.num_tokens > 0 && sp.token_offset < raw_end && (sp.token_offset + sp.num_tokens) > raw_base) {
+                    has_visual_overlap = true;
+                    break;
+                }
+            }
+        }
+        bool run_photon = !has_visual_overlap;
         bool dense_large = false;
         std::unordered_map<int64_t, int> probe_freq;
         if (enable_photon_dsa_ && photon_compress_ < 2) {

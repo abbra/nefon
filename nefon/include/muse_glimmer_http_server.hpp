@@ -6,6 +6,7 @@
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_mtp1.cuh"
+#include "muse_glimmer_vision.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -73,7 +74,8 @@ public:
                           const MuseGlimmerTokenizer& tokenizer,
                           const ServerConfig& cfg,
                           MuseGlimmerDFlash2* dflash = nullptr,
-                          MuseGlimmerMtp1* mtp1 = nullptr);
+                          MuseGlimmerMtp1* mtp1 = nullptr,
+                          MuseGlimmerVisionTower* vision = nullptr);
     ~MuseGlimmerHttpServer();
 
     void run();
@@ -95,6 +97,11 @@ private:
         TokenLogprobEntry* logprob_out = nullptr,
         int top_logprobs = 0) const;
 
+    void prepare_multimodal_prompt(
+        const nlohmann::json& messages,
+        std::vector<int64_t>& prompt_ids,
+        std::vector<VisualEmbedSpan>& out_spans);
+
     MuseGlimmerGenResult run_generation(
         uint64_t rid,
         const std::vector<int64_t>& prompt_ids,
@@ -103,7 +110,8 @@ private:
         const std::function<bool(int64_t)>& on_token,
         bool allow_batch = true,
         const std::function<bool()>& should_abort = {},
-        const std::string& session_id = "default");
+        const std::string& session_id = "default",
+        const std::vector<VisualEmbedSpan>& visual_spans = {});
 
     struct BatchRequest;
     MuseGlimmerGenResult run_batched_generation(
@@ -113,7 +121,8 @@ private:
         uint64_t& rng_state,
         const std::function<bool(int64_t)>& on_token,
         const std::function<bool()>& should_abort = {},
-        const std::string& session_id = "default");
+        const std::string& session_id = "default",
+        const std::vector<VisualEmbedSpan>& visual_spans = {});
     void batch_loop();
 
     MuseGlimmerEngine& engine_;
@@ -121,6 +130,20 @@ private:
     ServerConfig cfg_;
     MuseGlimmerDFlash2* dflash_ = nullptr;
     MuseGlimmerMtp1* mtp1_ = nullptr;
+    MuseGlimmerVisionTower* vision_ = nullptr;
+    struct VisionCacheEntry {
+        uint64_t h1 = 0;
+        uint64_t h2 = 0;
+        VisualKind kind = VisualKind::Image;
+        int num_groups = 1;
+        int tokens_per_group = 0;
+        std::vector<std::string> timestamps;
+        std::shared_ptr<const std::vector<float>> embeds;
+        uint64_t last_use = 0;
+    };
+    std::mutex vision_cache_mtx_;
+    std::vector<VisionCacheEntry> vision_cache_;
+    uint64_t vision_cache_seq_ = 0;
     std::unique_ptr<httplib::Server> svr_;
     std::mutex gen_mtx_;
     std::mutex batch_mtx_;

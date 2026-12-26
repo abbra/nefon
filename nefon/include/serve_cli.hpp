@@ -214,6 +214,21 @@ inline void apply_serve_config_json(const nlohmann::json& j, ServeCliOptions& op
     if (j.contains("think_budget") && j["think_budget"].is_number_integer()) {
         opt.scfg.think_budget = j["think_budget"].get<int>();
     }
+    if (j.contains("mmproj") && j["mmproj"].is_string()) {
+        opt.mmproj_path = j["mmproj"].get<std::string>();
+    }
+    if (j.contains("vision") && j["vision"].is_boolean()) {
+        opt.scfg.vision_enabled = j["vision"].get<bool>();
+    }
+    if (j.contains("vision_max_pixels") && j["vision_max_pixels"].is_number_integer()) {
+        opt.scfg.vision_max_pixels = std::clamp<int64_t>(j["vision_max_pixels"].get<int64_t>(), 1024, 16777216);
+    }
+    if (j.contains("vision_min_pixels") && j["vision_min_pixels"].is_number_integer()) {
+        opt.scfg.vision_min_pixels = std::clamp<int64_t>(j["vision_min_pixels"].get<int64_t>(), 1024, 16777216);
+    }
+    if (j.contains("vision_max_attachments") && j["vision_max_attachments"].is_number_integer()) {
+        opt.scfg.vision_max_attachments = std::max(1, j["vision_max_attachments"].get<int>());
+    }
 }
 
 inline void apply_serve_preset(ServeCliOptions& opt, double detected_vram_gib = 0.0) {
