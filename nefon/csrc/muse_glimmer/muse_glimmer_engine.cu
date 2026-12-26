@@ -537,22 +537,38 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const size_t reserve_bytes = std::max<size_t>(opt.reserve_vram_mib, 256) << 20;
     size_t avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
 
-    // Auto-upgrade Fixed-Frame KV from 4096 -> 8192 tokens/slot on GPUs with >= 1 GiB spare VRAM
-    // (unless the user explicitly configured NEFON_FIXED_FRAME_* caps), giving 3,328 verbatim recent
-    // tokens + 1,536 recalled tokens + 3,200 gist wells while remaining strictly O(1) (~104 MiB/slot).
+    // Auto-tier Fixed-Frame KV on GPUs with spare VRAM (unless NEFON_FIXED_FRAME_* is explicitly set):
+    //  - Tier 1 (16K frame, ~160 MiB/slot): 9,600 exact window + 512 bridge (=10,112 verbatim recent tokens)
+    //    + 2,048 recalled + 4,096 gist wells + 128 anchor — keeps full `ls -R` + multiple file reads verbatim!
+    //  - Tier 2 (8K frame, ~80 MiB/slot): 3,072 window + 256 bridge + 1,536 recalled + 3,200 gist + 128 anchor.
+    //  - Tier 3 (4K default, ~40 MiB/slot): low-VRAM GPUs.
+    // All tiers remain strictly O(1) VRAM from 16K to 2M+ tokens.
     if (fixed_frame_global_ && fixed_frame_cfg_.frame_cap() == 4096 &&
         std::getenv("NEFON_FIXED_FRAME_CAP") == nullptr &&
         std::getenv("NEFON_FIXED_FRAME_WINDOW") == nullptr &&
         std::getenv("NEFON_FIXED_FRAME_GIST") == nullptr &&
         std::getenv("NEFON_FIXED_FRAME_RECALLED") == nullptr) {
-        const size_t pages_8k = 64ULL;
-        const size_t need_8k_bytes = size_t(max_batch_slots_) * pages_8k * kv_page_bytes + (1024ULL << 20);
-        if (avail_for_kv >= need_8k_bytes) {
+        const size_t pages_16k = 128ULL;
+        const size_t pages_8k  = 64ULL;
+        const size_t need_16k_bytes = size_t(max_batch_slots_) * pages_16k * kv_page_bytes + (1536ULL << 20);
+        const size_t need_8k_bytes  = size_t(max_batch_slots_) * pages_8k * kv_page_bytes + (1024ULL << 20);
+        bool upgraded = false;
+        if (avail_for_kv >= need_16k_bytes) {
+            fixed_frame_cfg_.anchor_cap   = 128;
+            fixed_frame_cfg_.gist_cap     = 4096;
+            fixed_frame_cfg_.recalled_cap = 2048;
+            fixed_frame_cfg_.bridge_cap   = 512;
+            fixed_frame_cfg_.window_cap   = 9600; // total = 16384 (exact 128 pages/slot)
+            upgraded = true;
+        } else if (avail_for_kv >= need_8k_bytes) {
             fixed_frame_cfg_.anchor_cap   = 128;
             fixed_frame_cfg_.gist_cap     = 3200;
             fixed_frame_cfg_.recalled_cap = 1536;
             fixed_frame_cfg_.bridge_cap   = 256;
             fixed_frame_cfg_.window_cap   = 3072; // total = 8192 (exact 64 pages/slot)
+            upgraded = true;
+        }
+        if (upgraded) {
             const size_t old_ff_mass = ff_mass_bytes;
             const size_t old_pt_bytes = page_table_bytes;
             max_pages_per_slot_ = (fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
@@ -4207,7 +4223,10 @@ int32_t MuseGlimmerEngine::prefill_slot(
                                    : ((num_tokens >= 24576) ? 32 : 8)));
         const int cap_head = dense_large ? 1024 : 512;
         const int min_ff_tail = fixed_frame_global_ ? 1024 : 256;
-        const int cap_tail = dense_large ? 4096 : std::min(2048, std::max(min_ff_tail, num_tokens / 4));
+        const int max_ff_tail = fixed_frame_global_
+            ? std::min(4096, std::max(2048, fixed_frame_cfg_.window_cap / 2))
+            : 2048;
+        const int cap_tail = dense_large ? 4096 : std::min(max_ff_tail, std::max(min_ff_tail, num_tokens / 4));
         const int h_cfg = dense_large ? std::max(photon_head_tokens_, cap_head) : std::min(photon_head_tokens_, cap_head);
         const int t_cfg = std::max(photon_tail_tokens_, cap_tail);
         const int head = std::min(h_cfg, num_tokens);

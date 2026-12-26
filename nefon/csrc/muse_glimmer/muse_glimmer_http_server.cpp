@@ -116,16 +116,16 @@ int pin_fixed_frame_tool_schemas(
             utext.erase(ep);
         }
         // Skip visual placeholders if Turn 1 started with raw image patches.
-        if (utext.size() > 640) utext.resize(640);
+        if (utext.size() > 1024) utext.resize(1024);
         if (!utext.empty()) {
             goal_block = "<|start|>system<|message|>[Initial user request for this session]\n" + utext + "\n<|eot|>";
         }
     }
 
-    const int max_pin_toks = std::min(std::max(160, (cfg.recalled_cap * 3) / 5), 832);
+    const int max_pin_toks = std::min(std::max(160, (cfg.recalled_cap * 3) / 5), 1024);
     const int tool_budget_toks = goal_block.empty()
         ? max_pin_toks
-        : std::max(128, max_pin_toks - 192);
+        : std::max(128, max_pin_toks - 256);
     std::string combined;
     if (!schemas.empty()) {
         combined = hf::format_muse_glimmer_tool_recall_block(
@@ -271,7 +271,8 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
     const std::vector<std::string>& esc_syms,
     std::unordered_set<std::string>& rehydrated_syms,
     std::atomic<uint64_t>& fp_cnt,
-    int pinned_tool_len)
+    int pinned_tool_len,
+    const std::vector<std::string>* known_files = nullptr)
 {
     if (!engine.fixed_frame_enabled() || esc_syms.empty()) return false;
     const auto& cfg = engine.fixed_frame_config();
@@ -332,7 +333,14 @@ bool maybe_rehydrate_fixed_frame_bloom_spans(
 
     const bool any_from_sys = false;
     std::string recent_files_line;
-    if (static_cast<int>(hit_lcp) > sys_end) {
+    if (known_files != nullptr && !known_files->empty()) {
+        recent_files_line = "[Known workspace files from this session: ";
+        for (size_t pi = 0; pi < known_files->size(); ++pi) {
+            if (pi > 0) recent_files_line += ", ";
+            recent_files_line += (*known_files)[pi];
+        }
+        recent_files_line += "]\n";
+    } else if (static_cast<int>(hit_lcp) > sys_end) {
         const int evict_end = std::max(sys_end, static_cast<int>(hit_lcp) - cfg.window_cap);
         if (evict_end > sys_end) {
             const int scan_from = std::max(sys_end, evict_end - 8192);
@@ -829,6 +837,43 @@ void MuseGlimmerHttpServer::batch_loop() {
     std::vector<std::unordered_set<std::string>> slot_rehydrated_syms(static_cast<size_t>(max_slots));
     std::vector<int> slot_pinned_tool_len(static_cast<size_t>(max_slots), 0);
     std::vector<uint64_t> slot_last_files_hash(static_cast<size_t>(max_slots), 0);
+    std::vector<int> slot_files_scanned_pos(static_cast<size_t>(max_slots), 0);
+    std::vector<std::vector<std::string>> slot_known_files(static_cast<size_t>(max_slots));
+    auto update_slot_known_files = [&](int s, const std::vector<int64_t>& prompt_ids, int sys_end, int scan_until) {
+        if (s < 0 || s >= max_slots || sys_end <= 0 || scan_until <= sys_end) return;
+        int& scanned = slot_files_scanned_pos[static_cast<size_t>(s)];
+        if (scanned < sys_end || scanned > scan_until) scanned = sys_end;
+        if (scanned >= scan_until) return;
+        // Scan incrementally in bounded slices so each conversation token is decoded at most once.
+        const int max_scan_now = std::min(scan_until, scanned + 32768);
+        std::string delta_text;
+        delta_text.reserve(static_cast<size_t>(max_scan_now - scanned) * 4);
+        for (int i = scanned; i < max_scan_now; ++i) {
+            delta_text += tok_.decode_one(prompt_ids[static_cast<size_t>(i)], false);
+        }
+        scanned = max_scan_now;
+        const auto found = hf::extract_recent_file_paths(delta_text, 20);
+        if (found.empty()) return;
+        auto& lru = slot_known_files[static_cast<size_t>(s)];
+        for (const auto& p : found) {
+            const std::string norm = hf::normalize_whole_symbol(p);
+            lru.erase(std::remove_if(lru.begin(), lru.end(),
+                                     [&](const std::string& e) { return hf::normalize_whole_symbol(e) == norm; }),
+                      lru.end());
+            lru.push_back(p);
+        }
+        if (lru.size() > 20) {
+            lru.erase(lru.begin(), lru.begin() + static_cast<ptrdiff_t>(lru.size() - 20));
+        }
+    };
+    auto reset_slot_ff_meta = [&](int s) {
+        if (s < 0 || s >= max_slots) return;
+        slot_rehydrated_syms[static_cast<size_t>(s)].clear();
+        slot_pinned_tool_len[static_cast<size_t>(s)] = 0;
+        slot_last_files_hash[static_cast<size_t>(s)] = 0;
+        slot_files_scanned_pos[static_cast<size_t>(s)] = 0;
+        slot_known_files[static_cast<size_t>(s)].clear();
+    };
     auto can_df2_slot = [&](int s) -> bool {
         return has_df2_global && allow_elastic && s >= 0 && s < df2_max_slots;
     };
@@ -1221,9 +1266,7 @@ void MuseGlimmerHttpServer::batch_loop() {
         if (victim < 0) return false;
         stash_slot_with_df2(victim, protect_snap_id);
         engine_.reset_slot(victim);
-        slot_rehydrated_syms[static_cast<size_t>(victim)].clear();
-        slot_pinned_tool_len[static_cast<size_t>(victim)] = 0;
-        slot_last_files_hash[static_cast<size_t>(victim)] = 0;
+        reset_slot_ff_meta(victim);
         if (can_df2_slot(victim)) {
             dflash_->reset_slot(victim);
             slot_df2_synced[static_cast<size_t>(victim)] = false;
@@ -1332,9 +1375,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 if (best_other_s > 0) {
                     (void)engine_.stash_slot_prefix(best_other_s);
                     engine_.reset_slot(best_other_s);
-                    slot_rehydrated_syms[static_cast<size_t>(best_other_s)].clear();
-                    slot_pinned_tool_len[static_cast<size_t>(best_other_s)] = 0;
-                    slot_last_files_hash[static_cast<size_t>(best_other_s)] = 0;
+                    reset_slot_ff_meta(best_other_s);
                 }
                 const int solo_need_toks = (best_other_s > 0)
                     ? (static_cast<int>(r->prompt_ids->size()) + 64)
@@ -1579,8 +1620,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                             }
                         } else {
                             engine_.reset_slot(chosen_s);
-                            slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
-                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
+                            reset_slot_ff_meta(chosen_s);
                             if (df2_ok) dflash_->reset_slot(chosen_s);
                         }
                     } else if (gpu_direct_hit && engine_.try_reuse_prefix_slot(chosen_s, static_cast<int>(best_gpu_lcp))) {
@@ -1629,8 +1669,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 }
                             } else {
                                 engine_.reset_slot(chosen_s);
-                                slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
-                                slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
+                                reset_slot_ff_meta(chosen_s);
                                 if (want_df2_restore) {
                                     dflash_->reset_slot(chosen_s);
                                     slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
@@ -1638,8 +1677,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                             }
                         } else {
                             engine_.reset_slot(chosen_s);
-                            slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
-                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
+                            reset_slot_ff_meta(chosen_s);
                             if (df2_ok) {
                                 dflash_->reset_slot(chosen_s);
                                 slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
@@ -1652,14 +1690,14 @@ void MuseGlimmerHttpServer::batch_loop() {
                         if (u1_end > 0 && static_cast<int>(hit_lcp) < u1_end) {
                             // Prefix rewound before the first user turn closed (e.g. new session sharing
                             // only the system prompt): re-pin Sub-band 1 for this session's own task.
-                            slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
-                            slot_last_files_hash[static_cast<size_t>(chosen_s)] = 0;
+                            reset_slot_ff_meta(chosen_s);
                         }
                         if (slot_pinned_tool_len[static_cast<size_t>(chosen_s)] == 0 &&
                             engine_.slot_pos(chosen_s) >= engine_.fixed_frame_config().recalled_start()) {
                             slot_pinned_tool_len[static_cast<size_t>(chosen_s)] =
                                 pin_fixed_frame_tool_schemas(engine_, tok_, chosen_s, pids);
                         }
+                        update_slot_known_files(chosen_s, pids, sys_end, static_cast<int>(hit_lcp));
                     }
                     bool did_bloom_rehydrate = false;
                     if (hit_lcp > 0 && engine_.slot_has_compressed_spans(chosen_s)) {
@@ -1676,12 +1714,11 @@ void MuseGlimmerHttpServer::batch_loop() {
                                     engine_, tok_, chosen_s, pids, hit_lcp, esc_syms,
                                     slot_rehydrated_syms[static_cast<size_t>(chosen_s)],
                                     total_bloom_fp_filtered_,
-                                    slot_pinned_tool_len[static_cast<size_t>(chosen_s)]);
+                                    slot_pinned_tool_len[static_cast<size_t>(chosen_s)],
+                                    &slot_known_files[static_cast<size_t>(chosen_s)]);
                             } else {
                                 engine_.reset_slot(chosen_s);
-                                slot_rehydrated_syms[static_cast<size_t>(chosen_s)].clear();
-                                slot_pinned_tool_len[static_cast<size_t>(chosen_s)] = 0;
-                                slot_last_files_hash[static_cast<size_t>(chosen_s)] = 0;
+                                reset_slot_ff_meta(chosen_s);
                                 if (df2_ok) {
                                     dflash_->reset_slot(chosen_s);
                                     slot_df2_synced[static_cast<size_t>(chosen_s)] = false;
@@ -1696,35 +1733,27 @@ void MuseGlimmerHttpServer::batch_loop() {
                         const int sys_end = find_muse_system_eot_pos(tok_, pids);
                         const int evict_end = static_cast<int>(hit_lcp) - ff_cfg.window_cap;
                         const int pin_len = slot_pinned_tool_len[static_cast<size_t>(chosen_s)];
-                        if (sys_end > 0 && evict_end > sys_end &&
+                        const auto& paths = slot_known_files[static_cast<size_t>(chosen_s)];
+                        if (sys_end > 0 && evict_end > sys_end && !paths.empty() &&
                             engine_.slot_pos(chosen_s) >= ff_cfg.recalled_start() + pin_len &&
                             ff_cfg.recalled_cap - pin_len >= 64) {
-                            const int scan_from = std::max(sys_end, evict_end - 8192);
-                            std::string conv_tail;
-                            conv_tail.reserve(static_cast<size_t>(evict_end - scan_from) * 4);
-                            for (int i = scan_from; i < evict_end; ++i) {
-                                conv_tail += tok_.decode_one(pids[static_cast<size_t>(i)], false);
+                            std::string fline = "<|start|>system<|message|>[Known workspace files from this session: ";
+                            uint64_t fh = 14695981039346656037ULL;
+                            for (size_t pi = 0; pi < paths.size(); ++pi) {
+                                if (pi > 0) fline += ", ";
+                                fline += paths[pi];
+                                for (unsigned char ch : paths[pi]) { fh ^= ch; fh *= 1099511628211ULL; }
+                                fh ^= 0xffULL; fh *= 1099511628211ULL;
                             }
-                            const auto paths = hf::extract_recent_file_paths(conv_tail, 14);
-                            if (!paths.empty()) {
-                                std::string fline = "<|start|>system<|message|>[Recent workspace files: ";
-                                uint64_t fh = 14695981039346656037ULL;
-                                for (size_t pi = 0; pi < paths.size(); ++pi) {
-                                    if (pi > 0) fline += ", ";
-                                    fline += paths[pi];
-                                    for (unsigned char ch : paths[pi]) { fh ^= ch; fh *= 1099511628211ULL; }
-                                    fh ^= 0xffULL; fh *= 1099511628211ULL;
-                                }
-                                fline += "]<|eot|>";
-                                if (fh != slot_last_files_hash[static_cast<size_t>(chosen_s)]) {
-                                    slot_last_files_hash[static_cast<size_t>(chosen_s)] = fh;
-                                    auto ftoks = tok_.encode(fline, true);
-                                    const int flen = std::min(static_cast<int>(ftoks.size()), ff_cfg.recalled_cap - pin_len);
-                                    if (flen > 0) {
-                                        engine_.rehydrate_fixed_frame_recalled(
-                                            chosen_s, ftoks.data(), flen,
-                                            /*recalled_offset=*/pin_len, /*mask_unused_tail=*/true);
-                                    }
+                            fline += "]<|eot|>";
+                            if (fh != slot_last_files_hash[static_cast<size_t>(chosen_s)]) {
+                                slot_last_files_hash[static_cast<size_t>(chosen_s)] = fh;
+                                auto ftoks = tok_.encode(fline, true);
+                                const int flen = std::min(static_cast<int>(ftoks.size()), ff_cfg.recalled_cap - pin_len);
+                                if (flen > 0) {
+                                    engine_.rehydrate_fixed_frame_recalled(
+                                        chosen_s, ftoks.data(), flen,
+                                        /*recalled_offset=*/pin_len, /*mask_unused_tail=*/true);
                                 }
                             }
                         }
@@ -1939,7 +1968,11 @@ void MuseGlimmerHttpServer::batch_loop() {
             const bool slot_photon_ok = allow_multi_photon
                 ? (decoding_count == 0)
                 : (prefill_slot_idx == 0 && active_count == 1);
-            const bool offset_ok_for_photon = (as.prefill_offset == 0) || engine_.fixed_frame_enabled();
+            // On warm fixed-frame turns, never PHOTON-pool fresh tool outputs/file reads (< 32K tokens):
+            // 4x pooling a newly read file or `ls -R` blurs file paths and code details, triggering
+            // re-read loops. Only use warm PHOTON for >=32K dumps.
+            const bool offset_ok_for_photon = (as.prefill_offset == 0) ||
+                (engine_.fixed_frame_enabled() && photon_delta >= 32768);
             if (slot_photon_ok &&
                 offset_ok_for_photon && as.prefill_shared_ckpt == 0 &&
                 photon_delta >= static_cast<size_t>(engine_.photon_min_tokens()) &&
@@ -1984,9 +2017,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 as.prefill_ms_acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (r->should_abort && r->should_abort()) {
                     engine_.reset_slot(prefill_slot_idx);
-                    slot_rehydrated_syms[static_cast<size_t>(prefill_slot_idx)].clear();
-                    slot_pinned_tool_len[static_cast<size_t>(prefill_slot_idx)] = 0;
-                    slot_last_files_hash[static_cast<size_t>(prefill_slot_idx)] = 0;
+                    reset_slot_ff_meta(prefill_slot_idx);
                     if (can_df2_slot(prefill_slot_idx)) {
                         dflash_->reset_slot(prefill_slot_idx);
                         slot_df2_synced[static_cast<size_t>(prefill_slot_idx)] = false;
