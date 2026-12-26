@@ -92,6 +92,7 @@ struct DiskSpillPayload {
     std::vector<uint8_t> global_kv;
     std::vector<uint8_t> global_tail;
     std::vector<uint8_t> page_keys;
+    std::vector<uint8_t> page_vals; // RAM prefix cache only (reconstructed from KVarN tiles on disk restore)
     std::vector<uint8_t> df2_kv;
     std::vector<uint8_t> df2_ckpt_kv;
 };
