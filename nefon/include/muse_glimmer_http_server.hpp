@@ -142,8 +142,11 @@ private:
         uint64_t last_use = 0;
     };
     std::mutex vision_cache_mtx_;
+    std::mutex vision_encode_mtx_;
     std::vector<VisionCacheEntry> vision_cache_;
     uint64_t vision_cache_seq_ = 0;
+    std::atomic<int> vision_inflight_{0};
+    std::atomic<int64_t> vision_start_ns_{0};
     std::unique_ptr<httplib::Server> svr_;
     std::mutex gen_mtx_;
     std::mutex batch_mtx_;

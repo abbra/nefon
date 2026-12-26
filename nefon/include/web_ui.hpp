@@ -277,6 +277,7 @@ header{
 .phase-pill{display:inline-flex;align-items:center;gap:6px;font-weight:600}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
 .dot.prefill{background:var(--warn);animation:pulse 1s infinite}
+.dot.vision{background:#a855f7;animation:pulse .9s infinite}
 .dot.decode{background:var(--accent);animation:pulse .7s infinite}
 .dot.offline{background:var(--err)}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.8)}}
@@ -1978,7 +1979,8 @@ async function pollStats(){
     dot.className = 'dot ' + (phase === 'idle' ? '' : phase);
     document.getElementById('b-phase-txt').textContent =
       phase === 'decode' ? ('DECODE ' + (act.live_decode_tps || 0).toFixed(1) + ' t/s')
-      : (phase === 'prefill' ? ('PREFILL ' + (livePreTps > 0 ? (livePreTps.toFixed(0) + ' t/s') : fmtNum(act.prompt_tokens || 0))) : 'IDLE');
+      : (phase === 'prefill' ? ('PREFILL ' + (livePreTps > 0 ? (livePreTps.toFixed(0) + ' t/s') : fmtNum(act.prompt_tokens || 0)))
+      : (phase === 'vision' ? ('VISION ' + ((act.elapsed_ms || 0) / 1000).toFixed(1) + 's') : 'IDLE'));
 
     const banner = document.getElementById('active-banner');
     banner.className = 'active-banner' + (phase === 'idle' ? ' idle' : '');
@@ -1986,6 +1988,11 @@ async function pollStats(){
       document.getElementById('active-left').textContent =
         '#' + act.req_id + ' [' + (act.session_id || act.api) + '] Prefilling ' + fmtNum(c.seq_len||0) + ' / ' + fmtNum(act.prompt_tokens) + ' tok' +
         (livePreTps > 0 ? (' @ ' + livePreTps.toFixed(0) + ' t/s') : '') + ' (' + ((act.elapsed_ms||0)/1000).toFixed(1) + 's)';
+    } else if(phase === 'vision'){
+      const vInf = d.vision_inflight || 1;
+      const vBack = (d.vision_backend || 'cpu').toUpperCase();
+      document.getElementById('active-left').textContent =
+        'Encoding vision (' + vBack + (vInf > 1 ? (', ' + vInf + ' inflight') : '') + ') — ' + ((act.elapsed_ms||0)/1000).toFixed(1) + 's';
     } else if(phase === 'decode'){
       document.getElementById('active-left').textContent =
         '#' + act.req_id + ' [' + (act.session_id || act.api) + '] Decoding ' + act.output_tokens + ' tok @ ' + (act.live_decode_tps||0).toFixed(1) + ' tok/s (hit ' + fmtNum(act.prefix_hit||0) + ')';

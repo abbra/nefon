@@ -64,6 +64,13 @@ public:
     // Load mmproj-Muse-Glimmer-*.gguf (keeps file mmap'd; ~24 MiB host RAM for F32 norms/biases).
     void load_from_gguf(const std::string& gguf_path);
 
+    // Optional streaming GPU acceleration (CUDA + ROCm/HIP) using a pre-allocated StaticGpuArena
+    // (~260-395 MiB VRAM, zero runtime cudaMalloc). Returns true if GPU ViT is active; returns
+    // false (staying on CPU) when NEFON_VISION_CPU=1 or insufficient free VRAM.
+    bool init_gpu(int device_id = 0);
+    void release_gpu();
+    bool gpu_enabled() const { return gpu_ctx_ != nullptr; }
+
     bool loaded() const { return loaded_; }
     const Config& config() const { return cfg_; }
     const std::string& gguf_path() const { return gguf_path_; }
@@ -129,6 +136,10 @@ private:
     RawMatrix mm0_w_; // [4096, 6144]
     RawMatrix mm1_w_; // [4096, 4096]
     RawMatrix mm2_w_; // [6656, 4096]
+
+    struct GpuContext;
+    GpuContext* gpu_ctx_ = nullptr;
+    bool embed_gpu(const PreprocessedClip& pp, bool is_video, std::vector<float>& out) const;
 };
 
 } // namespace muse_glimmer

@@ -285,6 +285,23 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
             "attachments=" + std::to_string(attachments.size()));
     }
 
+    struct VisionInflightGuard {
+        std::atomic<int>& cnt;
+        std::atomic<int64_t>& start_ns;
+        VisionInflightGuard(std::atomic<int>& c, std::atomic<int64_t>& s) : cnt(c), start_ns(s) {
+            if (cnt.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                start_ns.store(ns, std::memory_order_release);
+            }
+        }
+        ~VisionInflightGuard() {
+            if (cnt.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                start_ns.store(0, std::memory_order_release);
+            }
+        }
+    } vision_guard(vision_inflight_, vision_start_ns_);
+
     auto lookup_tok = [&](const char* piece, int64_t fallback) -> int64_t {
         const auto v = tok_.encode(piece, true);
         return (v.size() == 1) ? v[0] : fallback;
@@ -339,8 +356,8 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
         ea.h2 = h2;
         ea.kind = att.kind;
 
-        bool cache_hit = false;
-        if (max_cache_entries > 0) {
+        auto lookup_vision_cache = [&]() -> bool {
+            if (max_cache_entries == 0) return false;
             std::lock_guard<std::mutex> lk(vision_cache_mtx_);
             for (auto& e : vision_cache_) {
                 if (e.h1 == h1 && e.h2 == h2 && e.kind == att.kind) {
@@ -349,13 +366,20 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
                     ea.tokens_per_group = e.tokens_per_group;
                     ea.timestamps = e.timestamps;
                     ea.embeds = e.embeds;
-                    cache_hit = true;
-                    break;
+                    return true;
                 }
             }
-        }
+            return false;
+        };
+
+        bool cache_hit = lookup_vision_cache();
 
         if (!cache_hit) {
+            // Serialize cache-miss vision encoding and re-check vision_cache_ inside the lock so
+            // concurrent requests or client retries with identical images never re-encode twice.
+            std::lock_guard<std::mutex> enc_lk(vision_encode_mtx_);
+            cache_hit = lookup_vision_cache();
+            if (!cache_hit) {
             const auto tv0 = std::chrono::steady_clock::now();
             VideoClip clip;
             clip.source = att.source;
@@ -384,8 +408,9 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
             const double dec_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
             const double vit_ms = std::chrono::duration<double, std::milli>(tv2 - tv1).count();
             std::fprintf(stderr,
-                "[MuseGlimmerVision] %s %dx%d (T=%d) -> %d visual tok (decode=%.1f ms, vit=%.1f ms)\n",
+                "[MuseGlimmerVision] %s %dx%d (T=%d, %s) -> %d visual tok (decode=%.1f ms, vit=%.1f ms)\n",
                 is_vid ? "video" : "image", pp.width, pp.height, pp.temporal_patches,
+                vision_->gpu_enabled() ? "gpu" : "cpu",
                 total_toks, dec_ms, vit_ms);
 
             if (max_cache_entries > 0) {
@@ -417,6 +442,7 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
                         });
                     vision_cache_.erase(oldest);
                 }
+            }
             }
         }
         encoded.push_back(std::move(ea));
@@ -3850,10 +3876,22 @@ void MuseGlimmerHttpServer::run() {
                 });
             }
         }
-        const char* ph_str = (act_snap.phase == 1) ? "prefill" : ((act_snap.phase == 2) ? "decode" : "idle");
-        const double act_elapsed_ms = act_snap.busy
-            ? std::max(0.0, std::chrono::duration<double, std::milli>(now_stats - act_snap.start).count())
-            : 0.0;
+        const int vis_inf = vision_inflight_.load(std::memory_order_acquire);
+        const bool eff_busy = act_snap.busy || (vis_inf > 0);
+        const char* ph_str = (act_snap.phase == 1) ? "prefill"
+                           : ((act_snap.phase == 2) ? "decode"
+                           : ((vis_inf > 0) ? "vision" : "idle"));
+        double act_elapsed_ms = 0.0;
+        if (act_snap.busy) {
+            act_elapsed_ms = std::max(0.0, std::chrono::duration<double, std::milli>(now_stats - act_snap.start).count());
+        } else if (vis_inf > 0) {
+            const int64_t vs_ns = vision_start_ns_.load(std::memory_order_acquire);
+            if (vs_ns > 0) {
+                const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now_stats.time_since_epoch()).count();
+                act_elapsed_ms = std::max(0.0, double(now_ns - vs_ns) / 1e6);
+            }
+        }
         const double live_tps = (act_snap.phase == 2 && act_elapsed_ms > 0.0)
             ? (double(act_snap.output_tokens) * 1000.0 / act_elapsed_ms)
             : 0.0;
@@ -3876,11 +3914,13 @@ void MuseGlimmerHttpServer::run() {
             {"global_kv_tokens", engine_.total_kv_capacity_tokens()},
             {"drafter", (dflash_ && dflash_->is_initialized()) ? "dflash2" : "none"},
             {"vision_enabled", (vision_ != nullptr && vision_->loaded())},
+            {"vision_backend", (vision_ != nullptr && vision_->gpu_enabled()) ? "gpu" : "cpu"},
+            {"vision_inflight", vis_inf},
             {"photon_enabled", engine_.photon_enabled()},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
-            {"busy", act_snap.busy},
-            {"queue_depth", queue_depth_.load(std::memory_order_relaxed)},
+            {"busy", eff_busy},
+            {"queue_depth", queue_depth_.load(std::memory_order_relaxed) + static_cast<size_t>(std::max(0, vis_inf - (act_snap.busy ? 0 : 1)))},
             {"last_session_id", [&]() { std::lock_guard<std::mutex> lk(stats_mtx_); return last_session_id_; }()},
             {"uptime_s", uptime_s},
             {"active", {
@@ -3938,15 +3978,18 @@ void MuseGlimmerHttpServer::run() {
 
     svr_->Get("/api/queue", [&](const httplib::Request&, httplib::Response& res) {
         const int ph = active_phase_.load();
-        const char* ph_str = (ph == 1) ? "prefill" : ((ph == 2) ? "decode" : "idle");
+        const int vis_inf = vision_inflight_.load(std::memory_order_acquire);
+        const bool busy_now = active_busy_.load() || (vis_inf > 0);
+        const char* ph_str = (ph == 1) ? "prefill" : ((ph == 2) ? "decode" : ((vis_inf > 0) ? "vision" : "idle"));
         std::string sess;
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             sess = last_session_id_;
         }
         nlohmann::json j = {
-            {"busy", active_busy_.load()},
+            {"busy", busy_now},
             {"queue_depth", queue_depth_.load(std::memory_order_relaxed)},
+            {"vision_inflight", vis_inf},
             {"active_req_id", active_req_id_.load()},
             {"active_phase", ph_str},
             {"last_session_id", sess}

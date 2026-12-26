@@ -535,6 +535,7 @@ int main(int argc, char** argv) {
                 if (!mmproj_path.empty()) {
                     if (std::filesystem::exists(mmproj_path)) {
                         vision.load_from_gguf(mmproj_path);
+                        (void)vision.init_gpu(opt.ecfg.device_id);
                         vision_ptr = &vision;
                     } else if (!opt.mmproj_path.empty()) {
                         throw std::runtime_error("MuseGlimmer: --mmproj file not found: " + mmproj_path);
@@ -551,7 +552,8 @@ int main(int argc, char** argv) {
                                  mtp1_ptr ? "dflash2+mtp1" : (dflash_ptr ? "dflash2" : "none"),
                                  engine.photon_enabled());
             if (vision_ptr != nullptr) {
-                std::fprintf(stderr, "[nefon-serve] Vision: enabled (CPU GGUF mmproj: %s)\n",
+                std::fprintf(stderr, "[nefon-serve] Vision: enabled (%s GGUF mmproj: %s)\n",
+                             vision_ptr->gpu_enabled() ? "GPU" : "CPU",
                              vision_ptr->gguf_path().c_str());
             } else if (!opt.scfg.vision_enabled) {
                 std::fprintf(stderr, "[nefon-serve] Vision: disabled (--no-vision)\n");
