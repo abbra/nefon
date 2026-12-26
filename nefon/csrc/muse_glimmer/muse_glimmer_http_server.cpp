@@ -969,6 +969,10 @@ void MuseGlimmerHttpServer::batch_loop() {
         size_t lcp = hf::compute_token_lcp(hist, prompt_ids);
         out_raw_lcp = lcp;
         if (lcp == prompt_ids.size() && lcp > 0) --lcp;
+        // Ignore trivial chat-template boilerplate matches (< 128 tok, e.g. the 32-token
+        // system header) so brand-new sessions always get a clean slot reset, cold PHOTON-DSA
+        // fastpath, and initial fixed-frame rehydration instead of inheriting a stale slot.
+        if (lcp < 128) return 0;
         const int ck_raw = engine_.slot_swa_ckpt_raw_pos(s);
         if (ck_raw > 0 && static_cast<int>(lcp) > ck_raw &&
             (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > engine_.swa_slack()) {
