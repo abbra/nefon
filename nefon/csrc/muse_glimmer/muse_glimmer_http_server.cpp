@@ -587,6 +587,8 @@ void MuseGlimmerHttpServer::batch_loop() {
             cur_b.prefill_ms += pre_ms;
             cur_b.decode_ms += dec_ms;
 
+            scale_stats_.record(in_tok, hit_tok, out_tok, pre_ms, dec_ms);
+
             auto& ss = session_stats_[eff_sid];
             ss.session_id = eff_sid;
             ss.requests += 1;
@@ -598,6 +600,21 @@ void MuseGlimmerHttpServer::batch_loop() {
             ss.spec_steps += sp_steps;
             ss.spec_accepted += sp_acc;
             ss.last_uptime_s = up_s;
+            {
+                const size_t npre = (in_tok > hit_tok) ? (in_tok - hit_tok) : 0;
+                if (dec_ms > 0.1 && out_tok > 0) {
+                    ss.decode_tps_samples.push_back(double(out_tok) * 1000.0 / dec_ms);
+                    if (ss.decode_tps_samples.size() > 1024) ss.decode_tps_samples.pop_front();
+                }
+                if (pre_ms > 0.1 && npre > 0) {
+                    ss.prefill_tps_samples.push_back(double(npre) * 1000.0 / pre_ms);
+                    if (ss.prefill_tps_samples.size() > 1024) ss.prefill_tps_samples.pop_front();
+                }
+                if (pre_ms > 0.0) {
+                    ss.prefill_ms_samples.push_back(pre_ms);
+                    if (ss.prefill_ms_samples.size() > 1024) ss.prefill_ms_samples.pop_front();
+                }
+            }
         }
         if (can_df2_slot(s) && slot_df2_synced[static_cast<size_t>(s)] && !as.prefilling && engine_.slot_pos(s) > 0) {
             dflash_->save_checkpoint_slot(s, engine_.slot_pos(s));
@@ -3376,6 +3393,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         cur_b.prefill_ms += res.prefill_ms;
         cur_b.decode_ms += res.decode_ms;
 
+        scale_stats_.record(prompt_ids.size(), res.prefix_hit, res.gen_ids.size(),
+                            res.prefill_ms, res.decode_ms);
+
         auto& ss = session_stats_[eff_sid];
         ss.session_id = eff_sid;
         ss.requests += 1;
@@ -3387,6 +3407,21 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         ss.spec_steps += res.spec_steps;
         ss.spec_accepted += res.spec_accepted;
         ss.last_uptime_s = up_s;
+        {
+            const size_t npre = (prompt_ids.size() > res.prefix_hit) ? (prompt_ids.size() - res.prefix_hit) : 0;
+            if (res.decode_ms > 0.1 && !res.gen_ids.empty()) {
+                ss.decode_tps_samples.push_back(double(res.gen_ids.size()) * 1000.0 / res.decode_ms);
+                if (ss.decode_tps_samples.size() > 1024) ss.decode_tps_samples.pop_front();
+            }
+            if (res.prefill_ms > 0.1 && npre > 0) {
+                ss.prefill_tps_samples.push_back(double(npre) * 1000.0 / res.prefill_ms);
+                if (ss.prefill_tps_samples.size() > 1024) ss.prefill_tps_samples.pop_front();
+            }
+            if (res.prefill_ms > 0.0) {
+                ss.prefill_ms_samples.push_back(res.prefill_ms);
+                if (ss.prefill_ms_samples.size() > 1024) ss.prefill_ms_samples.pop_front();
+            }
+        }
     }
     return res;
 }
@@ -3449,6 +3484,8 @@ void MuseGlimmerHttpServer::run() {
         nlohmann::json buckets_arr = nlohmann::json::array();
         nlohmann::json sessions_arr = nlohmann::json::array();
         nlohmann::json cur_sess_json = nlohmann::json::object();
+        nlohmann::json medians_json = nlohmann::json::object();
+        nlohmann::json context_buckets_json = nlohmann::json::array();
         std::string cur_sid;
         ActiveTelemetry act_snap;
         {
@@ -3476,6 +3513,11 @@ void MuseGlimmerHttpServer::run() {
                     {"decode_s", s.decode_ms / 1000.0},
                     {"avg_prefill_tps", pre_tps},
                     {"avg_decode_tps", dec_tps},
+                    {"decode_tps_p50", hf::round1(hf::compute_quantile(s.decode_tps_samples, 0.50))},
+                    {"decode_tps_p10", hf::round1(hf::compute_quantile(s.decode_tps_samples, 0.10))},
+                    {"decode_tps_p90", hf::round1(hf::compute_quantile(s.decode_tps_samples, 0.90))},
+                    {"prefill_tps_p50", hf::round1(hf::compute_quantile(s.prefill_tps_samples, 0.50))},
+                    {"prefill_ms_p50", hf::round1(hf::compute_quantile(s.prefill_ms_samples, 0.50))},
                     {"hit_pct", hit_pct},
                     {"spec_steps", s.spec_steps},
                     {"spec_accepted", s.spec_accepted},
@@ -3531,6 +3573,8 @@ void MuseGlimmerHttpServer::run() {
                     {"hit_pct", hit_pct}
                 });
             }
+            medians_json = scale_stats_.medians_json();
+            context_buckets_json = scale_stats_.context_buckets_json();
         }
         const char* ph_str = (act_snap.phase == 1) ? "prefill" : ((act_snap.phase == 2) ? "decode" : "idle");
         const double act_elapsed_ms = act_snap.busy
@@ -3612,7 +3656,9 @@ void MuseGlimmerHttpServer::run() {
             {"current_session", cur_sess_json},
             {"sessions", sessions_arr},
             {"recent", recent_arr},
-            {"history_buckets", buckets_arr}
+            {"history_buckets", buckets_arr},
+            {"medians", medians_json},
+            {"context_buckets", context_buckets_json}
         };
         res.set_content(j.dump(), "application/json");
     });

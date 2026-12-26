@@ -1244,6 +1244,40 @@ int main() {
             check(!has_token_repeat_loop(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
                   "has_token_repeat_loop(int32_t) ignores non-repeating tokens");
         }
+
+        // ContextScaleStats medians + per-bucket scalability metrics
+        {
+            LiveTelemetry lt;
+            // 3 requests in 0-4K bucket: decode_tps = 100, 150, 200 (p50 = 150); new_pre = 1000, 500, 100
+            lt.record_history({1, 1000, "openai", 1000, 0,    100, 1000.0, 1000.0, 10, 20, "stop", true});
+            lt.record_history({2, 2000, "openai", 2000, 1500, 150,  500.0, 1000.0, 10, 25, "stop", true});
+            lt.record_history({3, 3000, "openai", 3000, 2900, 200,  200.0, 1000.0, 10, 30, "stop", true});
+            // 2 requests in 64K-128K bucket: decode_tps = 120, 180 (p50 = 150); new_pre = 64000 (cold 1000/s), 320 (warm 800/s)
+            lt.record_history({4, 4000, "openai", 90000, 26000, 120, 64000.0, 1000.0, 10, 20, "stop", true});
+            lt.record_history({5, 5000, "openai", 95000, 94680, 180,   400.0, 1000.0, 10, 30, "stop", true});
+
+            const auto med = lt.medians_json();
+            check(med["reqs"] == 5, "LiveTelemetry medians counts all 5 requests");
+            check(std::fabs(med["decode_tps_p50"].get<double>() - 150.0) < 0.2,
+                  "LiveTelemetry global decode_tps_p50 == 150.0");
+            check(std::fabs(med["prefill_tps_256plus_p50"].get<double>() - 1000.0) < 0.2,
+                  "LiveTelemetry prefill_tps_256plus_p50 filters <256-tok warm suffixes");
+
+            const auto cbks = lt.context_buckets_json();
+            check(cbks.size() == 2, "LiveTelemetry emits 2 populated context buckets");
+            check(cbks[0]["bucket"] == "0-4K" && cbks[0]["reqs"] == 3,
+                  "bucket 0 is 0-4K with 3 reqs");
+            check(std::fabs(cbks[0]["decode_tps_p50"].get<double>() - 150.0) < 0.2,
+                  "0-4K bucket decode_tps_p50 == 150.0");
+            check(cbks[1]["bucket"] == "64K-128K" && cbks[1]["reqs"] == 2,
+                  "bucket 1 is 64K-128K with 2 reqs");
+            check(std::fabs(cbks[1]["decode_tps_p50"].get<double>() - 150.0) < 0.2,
+                  "64K-128K bucket decode_tps_p50 == 150.0");
+            check(std::fabs(cbks[1]["prefill_tps_p50"].get<double>() - 900.0) < 0.2,
+                  "64K-128K bucket prefill_tps_p50 == 900.0");
+            check(ContextScaleStats::bucket_index(1048576) == ContextScaleStats::kNumBuckets - 1,
+                  "1M+ context maps to final bucket");
+        }
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

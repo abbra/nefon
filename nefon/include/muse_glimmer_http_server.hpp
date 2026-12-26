@@ -6,6 +6,7 @@
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_mtp1.cuh"
+#include "web_ui.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -171,6 +172,9 @@ private:
         uint64_t spec_steps = 0;
         uint64_t spec_accepted = 0;
         double last_uptime_s = 0.0;
+        std::deque<double> decode_tps_samples;
+        std::deque<double> prefill_tps_samples;
+        std::deque<double> prefill_ms_samples;
     };
     struct LifetimeBucket {
         uint64_t minute = 0;
@@ -197,6 +201,7 @@ private:
     std::string active_session_id_ = "default";
     std::string last_prefix_miss_reason_ = "cold_empty";
     std::deque<LifetimeBucket> history_buckets_;
+    hf::ContextScaleStats scale_stats_;
     ActiveTelemetry active_snap_{};
     std::atomic<bool> active_busy_{false};
     std::atomic<uint64_t> active_req_id_{0};

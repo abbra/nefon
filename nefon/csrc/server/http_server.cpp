@@ -1333,7 +1333,9 @@ void OpenAiHttpServer::run() {
             }},
             {"active", telemetry_.active_json()},
             {"recent", telemetry_.recent_json()},
-            {"history_buckets", telemetry_.history_buckets_json()}
+            {"history_buckets", telemetry_.history_buckets_json()},
+            {"medians", telemetry_.medians_json()},
+            {"context_buckets", telemetry_.context_buckets_json()}
         };
         res.set_content(j.dump(), "application/json");
     });
