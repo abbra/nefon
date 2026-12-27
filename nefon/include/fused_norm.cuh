@@ -51,7 +51,7 @@ __global__ void rmsnorm_res_add_norm_i8_kernel(
     int8_t* __restrict__ out_i8,
     float* __restrict__ out_scale,
     float* __restrict__ out_sum,
-    int M, int H, float eps)
+    int M, int H, float eps, bool per128 = false)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -83,6 +83,43 @@ __global__ void rmsnorm_res_add_norm_i8_kernel(
     __syncthreads();
     const float tot_r = block_reduce_sum_256(sq_r, s_red);
     const float inv_r = rsqrtf(tot_r / float(H) + eps);
+
+    if (per128 && (H & 127) == 0) {
+        const int ng128 = H >> 7;
+        for (int g128 = warp; g128 < ng128; g128 += 8) {
+            const int d0 = g128 * 128 + lane * 4;
+            const float4 r4 = *reinterpret_cast<const float4*>(rr + d0);
+            const float4 w4 = *reinterpret_cast<const float4*>(w_next + d0);
+            const float v0 = r4.x * inv_r * w4.x;
+            const float v1 = r4.y * inv_r * w4.y;
+            const float v2 = r4.z * inv_r * w4.z;
+            const float v3 = r4.w * inv_r * w4.w;
+            float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            mx = warp_reduce_max32(mx);
+            mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
+            const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+            const float inv_xs = 1.0f / xs;
+            const int q0 = max(-127, min(127, __float2int_rn(v0 * inv_xs)));
+            const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_xs)));
+            const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_xs)));
+            const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_xs)));
+            const uint32_t packed = uint32_t(uint8_t(int8_t(q0))) |
+                                    (uint32_t(uint8_t(int8_t(q1))) << 8) |
+                                    (uint32_t(uint8_t(int8_t(q2))) << 16) |
+                                    (uint32_t(uint8_t(int8_t(q3))) << 24);
+            reinterpret_cast<uint32_t*>(yr + g128 * 128)[lane] = packed;
+            int qsum = q0 + q1 + q2 + q3;
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+            qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+            if ((lane & 7) == 0) {
+                const int sg = g128 * 4 + (lane >> 3);
+                sr[sg] = xs;
+                sumr[sg] = float(qsum) * xs;
+            }
+        }
+        return;
+    }
 
     for (int g = warp; g < ng; g += 8) {
         const int d = g * 32 + lane;
@@ -149,11 +186,11 @@ __global__ void rmsnorm_res_add_norm_t_kernel(
 inline void launch_rmsnorm_res_add_norm_i8(
     float* residual, const float* x, const float* w_post, const float* w_next,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream)
+    int M, int H, float eps, cudaStream_t stream, bool per128 = false)
 {
     if (M <= 0) return;
     detail::rmsnorm_res_add_norm_i8_kernel<<<M, 256, 0, stream>>>(
-        residual, x, w_post, w_next, out_i8, out_scale, out_sum, M, H, eps);
+        residual, x, w_post, w_next, out_i8, out_scale, out_sum, M, H, eps, per128);
 }
 
 inline void launch_rmsnorm_res_add_norm_bf16(
