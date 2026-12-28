@@ -4546,7 +4546,12 @@ void MuseGlimmerEngine::forward_layer_impl(
                 } else {
                     launch_mg_rmsnorm_bf16(d_x_, lw.ffn_norm, d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
                 }
-                if (lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
+                if (lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16 &&
+                    ggml_q::launch_ggml_q3_u16_gate_up_silu_bf16_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, M, FF, H, stream_)) {
+                    if (do_prof) cudaEventRecord(ev4, stream_);
+                    linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, M);
+                } else if (lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
                     lw.ffn_up.type == uint32_t(GgmlType::Q4_K) &&
                     lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
                     lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj &&

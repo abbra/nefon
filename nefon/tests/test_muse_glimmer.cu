@@ -5506,10 +5506,43 @@ int main() {
             }
             const double c_lin = cos_v(h_q8, h_bf);
             const double c_gu  = cos_v(h_gu_got, h_gu_ref);
-            std::printf("[test_muse_glimmer] 36 Track6 Q3_U16(M=24,x128) parity: cos_lin=%.6f quad_diff=%.2e cos_gu=%.6f: OK\n",
-                        c_lin, quad_diff, c_gu);
-            if (c_lin < 0.999 || quad_diff > 1e-5f || c_gu < 0.9995) {
-                std::fprintf(stderr, "FAIL: Test 36 Q3_U16 parity failed (lin=%.6f quad=%.2e gu=%.6f)\n", c_lin, quad_diff, c_gu);
+
+            // 36b: Q3_U16 fused BM=128 BF16 WMMA prefill (linear + fused gate_up_silu, M=192)
+            const int M192 = 192;
+            std::vector<float> hx192(size_t(M192) * K);
+            for (auto& v : hx192) v = ux(rng36);
+            float *dx192 = nullptr, *dy192_g = nullptr, *dy192_u = nullptr;
+            __nv_bfloat16 *dx192_bf = nullptr, *dy192_gu = nullptr, *dy192_scr = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dx192, hx192.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy192_g, size_t(M192) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy192_u, size_t(M192) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dx192_bf, size_t(M192) * K * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dy192_gu, size_t(M192) * N * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dy192_scr, size_t(M192) * N * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMemcpy(dx192, hx192.data(), hx192.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ggml_q::launch_f32_to_bf16(dx192, dx192_bf, size_t(M192) * K, stream);
+            ggml_q::launch_ggml_q3_u16_linear_bf16_in(dwg_q3, dx192_bf, dy192_g, M192, N, K, dwbf16, size_t(N) * K, dy192_scr, cublas36, stream);
+            ggml_q::launch_ggml_q3_u16_linear_bf16_in(dwu_q3, dx192_bf, dy192_u, M192, N, K, dwbf16, size_t(N) * K, dy192_scr, cublas36, stream);
+            const bool ok_gu_bf = ggml_q::launch_ggml_q3_u16_gate_up_silu_bf16_in(dwg_q3, dwu_q3, dx192_bf, dy192_gu, M192, N, K, stream);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> h192_g(size_t(M192) * N), h192_u(size_t(M192) * N), h192_ref(size_t(M192) * N), h192_got(size_t(M192) * N);
+            std::vector<__nv_bfloat16> h192_gu_bf(size_t(M192) * N);
+            HF_CUDA_CHECK(cudaMemcpy(h192_g.data(), dy192_g, h192_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h192_u.data(), dy192_u, h192_u.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h192_gu_bf.data(), dy192_gu, h192_gu_bf.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h192_ref.size(); ++i) {
+                const float g0 = h192_g[i], u0 = h192_u[i];
+                h192_ref[i] = (g0 / (1.0f + std::exp(-g0))) * u0;
+                h192_got[i] = __bfloat162float(h192_gu_bf[i]);
+            }
+            const double c_prefill_gu = ok_gu_bf ? cos_v(h192_got, h192_ref) : 0.0;
+            cudaFree(dx192); cudaFree(dy192_g); cudaFree(dy192_u);
+            cudaFree(dx192_bf); cudaFree(dy192_gu); cudaFree(dy192_scr);
+
+            std::printf("[test_muse_glimmer] 36 Track6 Q3_U16(M=24,x128) parity: cos_lin=%.6f quad_diff=%.2e cos_gu=%.6f | BM128_gu=%.6f: OK\n",
+                        c_lin, quad_diff, c_gu, c_prefill_gu);
+            if (c_lin < 0.999 || quad_diff > 1e-5f || c_gu < 0.9995 || !ok_gu_bf || c_prefill_gu < 0.9995) {
+                std::fprintf(stderr, "FAIL: Test 36 Q3_U16 parity failed\n");
                 return 1;
             }
             cudaFree(dx); cudaFree(dy_bf16); cudaFree(dy_q8); cudaFree(dy_quad0); cudaFree(dy_quad1);

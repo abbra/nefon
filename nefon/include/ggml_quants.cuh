@@ -555,10 +555,10 @@ bool launch_ggml_u16_gate_up_silu_q8_prefill(
 // ALU-Free Zero-LUT Uniform 3-Bit (`Q3_U16`, 3.25 bpw, per-128 FP16 scales)
 // Tile layout: 16 rows x 256 cols = 1,664 bytes (kmaj 64-tile bands):
 //   Two symmetric 832B halves (h=0: cols 0..127, h=1: cols 128..255):
-//     [0..63]    16 x half2(ds, dm)
-//     [64..319]  16 x uint4 lo2_01 (2-bit low planes for groups 4h+0, 4h+1)
-//     [320..575] 16 x uint4 lo2_23 (2-bit low planes for groups 4h+2, 4h+3)
-//     [576..831] 16 x uint4 hi1_03 (1-bit high planes for groups 4h+0..3)
+//     [0..63]     16 x half2(ds, dm) for half 0 (cols 0..127)
+//     [64..127]   16 x half2(ds, dm) for half 1 (cols 128..255)
+//     [128..895]  half 0 weights: 3 x 256B (128B-aligned uint4 u0/u1/u2 arrays)
+//     [896..1663] half 1 weights: 3 x 256B (128B-aligned uint4 u0/u1/u2 arrays)
 // ============================================================================
 constexpr size_t kQ3U16TileBytes = 1664ULL;
 
@@ -594,6 +594,11 @@ void launch_ggml_q3_u16_linear_bf16_in(
     __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
     __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas,
     cudaStream_t stream);
+
+bool launch_ggml_q3_u16_gate_up_silu_bf16_in(
+    const void* W_gate_q3, const void* W_up_q3,
+    const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
+    int M, int N, int K, cudaStream_t stream);
 
 } // namespace ggml_q
 } // namespace hf
