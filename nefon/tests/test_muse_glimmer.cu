@@ -4954,6 +4954,89 @@ int main() {
         std::printf("[test_muse_glimmer] 30 NgramDraftMatcher 128K 2-way + 6-gram B=32 + follow: OK\n");
     }
 
+    // 32. Track 2: 4-gram MuseDraftEcho + deep verbatim chain grafting + multi-vote + T>0 calibration
+    {
+        MuseDraftPlanner planner;
+        std::vector<int64_t> hist;
+        // Put a 16-token verbatim span at the very beginning ending with common bigram (50, 51)
+        hist.push_back(10); hist.push_back(20); hist.push_back(50); hist.push_back(51);
+        for (int k = 0; k < 14; ++k) hist.push_back(200 + k);
+        // Flood 200 decoy occurrences of the SAME ending bigram (50, 51) with different predecessors (99, 98)
+        for (int rep = 0; rep < 200; ++rep) {
+            hist.push_back(99); hist.push_back(98); hist.push_back(50); hist.push_back(51);
+            hist.push_back(800 + (rep & 7));
+        }
+        // Append prefix matching (10, 20, 50) so anchor_tok=51 completes 4-gram (10, 20, 50, 51)
+        hist.push_back(10); hist.push_back(20); hist.push_back(50);
+        planner.echo.follow(hist.data(), hist.size());
+        planner.echo.push_token(51);
+
+        // Verify 4-gram lookup recovers 200 despite 200 newer bigram decoys!
+        const auto v4 = planner.echo.ask({});
+        if (v4.token != 200 || v4.length < 4.0f || v4.share < 0.99f) {
+            std::fprintf(stderr, "FAIL: Test 32 4-gram echo buried behind 200 bigram decoys failed (tok=%d len=%.1f share=%.2f)\n",
+                         v4.token, v4.length, v4.share);
+            return 1;
+        }
+
+        // Verify deep verbatim chain grafting inside MuseDraftPlanner::build (reaches depth >= 10 even with uniform dummy neural lattice)
+        std::vector<int32_t> dummy_ids(15 * 16, 0);
+        std::vector<float> dummy_scores(15 * 16 * 16, 0.0f);
+        for (int r = 0; r < 15; ++r) {
+            for (int k = 0; k < 16; ++k) dummy_ids[r * 16 + k] = 5000 + r * 16 + k;
+        }
+        uint64_t rng32 = 3201ULL;
+        const auto tree = planner.build(51, dummy_ids.data(), dummy_scores.data(), 0.196116f, 0.0, 16, rng32);
+        int max_depth = 0;
+        int cur = 0;
+        for (int k = 0; k < 14; ++k) {
+            int nxt = tree.find_child(cur, 200 + k);
+            if (nxt < 0) break;
+            cur = nxt;
+            max_depth = tree.nodes[size_t(cur)].depth;
+        }
+        if (max_depth < 10) {
+            std::fprintf(stderr, "FAIL: Test 32 deep verbatim chain grafting reached only depth=%d (< 10)\n", max_depth);
+            return 1;
+        }
+
+        // Verify multi-vote echo (2 competing continuations after same 4-gram)
+        planner.reset();
+        std::vector<int64_t> h2 = {901, 11, 22, 33, 44, 701, 902, 11, 22, 33, 44, 702, 903, 11, 22, 33, 44};
+        planner.echo.follow(h2.data(), h2.size());
+        const auto v2 = planner.echo.ask({});
+        if (!((v2.token == 701 && v2.token2 == 702) || (v2.token == 702 && v2.token2 == 701)) || v2.share2 < 0.4f) {
+            std::fprintf(stderr, "FAIL: Test 32 multi-vote echo failed (t1=%d s1=%.2f t2=%d s2=%.2f)\n",
+                         v2.token, v2.share, v2.token2, v2.share2);
+            return 1;
+        }
+
+        // Verify T>0 calibrated rejection sampling remains mathematically exact
+        std::vector<float> sharp_scores(15 * 16 * 16, 0.0f);
+        for (int p = 0; p < 16; ++p) {
+            sharp_scores[p * 16 + 0] = 6.0f;
+            sharp_scores[p * 16 + 1] = 4.0f;
+            sharp_scores[p * 16 + 2] = 2.0f;
+        }
+        const std::vector<std::pair<int32_t, double>> target_p = {{5000, 0.50}, {5001, 0.30}, {5002, 0.20}};
+        int cnts[3] = {0, 0, 0};
+        const int N_MC = 20000;
+        for (int it = 0; it < N_MC; ++it) {
+            const auto t_ts = planner.build(1, dummy_ids.data(), sharp_scores.data(), 0.196116f, 0.6, 16, rng32);
+            const int32_t s = planner.choose_stochastic(t_ts, 0, target_p, rng32);
+            if (s == 5000) ++cnts[0];
+            else if (s == 5001) ++cnts[1];
+            else if (s == 5002) ++cnts[2];
+        }
+        const double e0 = double(cnts[0]) / N_MC, e1 = double(cnts[1]) / N_MC, e2 = double(cnts[2]) / N_MC;
+        if (std::fabs(e0 - 0.50) > 0.02 || std::fabs(e1 - 0.30) > 0.02 || std::fabs(e2 - 0.20) > 0.02) {
+            std::fprintf(stderr, "FAIL: Test 32 T>0 calibrated rejection sampling skewed (%.3f, %.3f, %.3f)\n", e0, e1, e2);
+            return 1;
+        }
+        std::printf("[test_muse_glimmer] 32 Track2 4-gram echo + deep graft(depth=%d) + multi-vote + T>0 cal(%.3f,%.3f,%.3f): OK\n",
+                    max_depth, e0, e1, e2);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;
