@@ -3814,7 +3814,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                   is_exl3_ ? nullptr : d_x_bf16_,
                                                   is_exl3_ ? d_exl3_x_f16_ : nullptr, eff_d_past,
                                                   verify_tree_active_ ? d_tree_mask_ : nullptr,
-                                                  nullptr, nullptr, nullptr, slot_bias,
+                                                  nullptr, nullptr, nullptr, slot_bias, false,
                                                   use_ff ? d_dosa_ff_k_ : nullptr,
                                                   use_ff ? d_dosa_ff_v_ : nullptr,
                                                   use_ff ? d_dosa_ff_bias_ : nullptr);
@@ -3830,7 +3830,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                               eff_past, M, HQ, HKV, v_bits, stream_,
                                               d_gate_, (M == 1) ? d_attn_partial_ : nullptr,
                                               nullptr, nullptr, eff_d_past,
-                                              nullptr, nullptr, nullptr, nullptr, slot_bias,
+                                              nullptr, nullptr, nullptr, nullptr, slot_bias, false,
                                               use_ff ? d_dosa_ff_k_ : nullptr,
                                               use_ff ? d_dosa_ff_v_ : nullptr,
                                               use_ff ? d_dosa_ff_bias_ : nullptr);
