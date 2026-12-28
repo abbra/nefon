@@ -4430,8 +4430,11 @@ bool MuseGlimmerEngine::will_photon_compress(const int64_t* h_tokens, int num_to
             }
         }
     }
+    const bool ff_adaptive_c = fixed_frame_global_ && !high_entropy && enable_photon_dsa_ &&
+                               (std::getenv("NEFON_FF_NO_ADAPTIVE_C") == nullptr);
     const int C = (photon_compress_ >= 2) ? photon_compress_
-                : (fixed_frame_global_ ? 4 : ((num_tokens >= 24576) ? 32 : 8));
+                : ((fixed_frame_global_ && !ff_adaptive_c) ? 4
+                : ((num_tokens >= 24576) ? 32 : (fixed_frame_global_ ? 4 : 8)));
     const int h_cfg = std::min(photon_head_tokens_, 512);
     const int t_cfg = std::max(photon_tail_tokens_, std::min(2048, std::max(256, num_tokens / 4)));
     const int head = std::min(h_cfg, num_tokens);
@@ -4487,10 +4490,12 @@ int32_t MuseGlimmerEngine::prefill_slot(
             }
         }
 
+        const bool ff_adaptive_c = fixed_frame_global_ && !high_entropy && enable_photon_dsa_ &&
+                                   (std::getenv("NEFON_FF_NO_ADAPTIVE_C") == nullptr);
         const int C = (photon_compress_ >= 2) ? photon_compress_
-                    : (fixed_frame_global_ ? 4
+                    : ((fixed_frame_global_ && !ff_adaptive_c) ? 4
                     : (dense_large ? ((num_tokens >= 49152) ? 16 : 8)
-                                   : ((num_tokens >= 24576) ? 32 : 8)));
+                                   : ((num_tokens >= 24576) ? 32 : (fixed_frame_global_ ? 4 : 8))));
         const int cap_head = dense_large ? 1024 : 512;
         const int min_ff_tail = fixed_frame_global_ ? 1024 : 256;
         const int max_ff_tail = fixed_frame_global_
@@ -4697,9 +4702,12 @@ int32_t MuseGlimmerEngine::prefill_slot(
                 sync_l02_pos();
                 (void)run_dense_span(h_tokens, head, photon_raw_base, false, nullptr);
                 sync_l02_pos();
+                const int photon_buf_cap = std::max(
+                    1, std::min(512, static_cast<int>(
+                        size_t(std::max(32, max_batch_slots_)) * size_t(logits_stride()) / size_t(cfg_.hidden_size))));
                 const int max_wins_chunk = fixed_frame_global_
-                    ? std::min({max_chunk_, 480, max_ff_step})
-                    : std::min(max_chunk_, 480);
+                    ? std::min({max_chunk_, photon_buf_cap, max_ff_step})
+                    : std::min(max_chunk_, photon_buf_cap);
                 if (enable_photon_dsa_) {
                     int w = 0;
                     while (w < n_win) {
@@ -5304,7 +5312,10 @@ int32_t MuseGlimmerEngine::prefill(const int64_t* h_tokens, int num_tokens, floa
 }
 
 void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out, int C, int slot_id) {
-    if (M_out <= 0 || M_out > max_chunk_ || M_out > 480) {
+    const int photon_buf_cap = std::max(
+        1, std::min(512, static_cast<int>(
+            size_t(std::max(32, max_batch_slots_)) * size_t(logits_stride()) / size_t(cfg_.hidden_size))));
+    if (M_out <= 0 || M_out > max_chunk_ || M_out > photon_buf_cap) {
         throw std::runtime_error("MuseGlimmerEngine: PHOTON M_out exceeds buffer");
     }
     if (slot_pos_[size_t(slot_id)] + M_out > max_seq_len_) {
@@ -5482,16 +5493,24 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             lw.ffn_up.type == uint32_t(GgmlType::Q4_K) && (H & 63) == 0) {
             launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
                                                 d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            if (!lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
+            if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
+                lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj &&
+                lw.ffn_gate.is_q4k_uniform == lw.ffn_up.is_q4k_uniform &&
+                ggml_q::launch_ggml_q4k_t16_gate_up_silu_bf16_in(
+                    lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_,
+                    lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform)) {
+                linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
+            } else if (!lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
                 ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
-                ggml_q::launch_ggml_linear_bf16_in(lw.ffn_down.type, lw.ffn_down.ptr, d_y_bf16_, d_res_, cur_m, H, FF,
-                                                   d_w_bf16_, w_bf16_elems_, d_x_bf16_, cublas_, stream_);
+                linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
             } else {
                 linear_bf16_in(lw.ffn_gate, d_x_bf16_, d_ffn_gate_, cur_m);
                 linear_bf16_in(lw.ffn_up, d_x_bf16_, d_ffn_up_, cur_m);
-                launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(cur_m) * size_t(FF), stream_);
-                linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, cur_m);
+                const size_t n_ff = size_t(cur_m) * size_t(FF);
+                mg_silu_mul_to_bf16_kernel<<<int((n_ff + 255) / 256), 256, 0, stream_>>>(
+                    d_ffn_gate_, d_ffn_up_, d_x_bf16_, n_ff);
+                linear_bf16_in(lw.ffn_down, d_x_bf16_, d_res_, cur_m);
             }
         } else if (is_exl3_) {
             launch_mg_rmsnorm_res_add_norm_f16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
