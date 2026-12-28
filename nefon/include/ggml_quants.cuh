@@ -333,6 +333,12 @@ void launch_ggml_q4k_t16_linear_bf16_in(
     __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream,
     bool kmaj = false, bool u16 = false);
 
+bool launch_ggml_q4k_t16_gate_up_silu_bf16_in(
+    const void* W_gate_t16, const void* W_up_t16,
+    const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
+    int M, int N, int K, cudaStream_t stream,
+    bool kmaj = false, bool u16 = false);
+
 void launch_ggml_q4k_t16_embed_lookup(
     const void* W_t16_dev, const int32_t* d_token_ids,
     float* out_f32, int M, int N, int K, cudaStream_t stream,

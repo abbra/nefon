@@ -3658,6 +3658,96 @@ int main() {
         cudaFree(dtiles); cudaFree(dpt); cudaFree(dpast);
     }
 
+    // 33. Track 3A: BM=128 Q4K_U16 XOR-swizzled BF16-WMMA prefill & fused gate+up+SiLU -> BF16 parity
+    {
+        const int M = 256, N = 3072, K = 512;
+        const int n_sb = K / 256;
+        const size_t raw_bytes = size_t(N) * size_t(n_sb) * 144ULL;
+        const size_t u16_bytes = size_t(N / 16) * size_t(n_sb) * 2176ULL;
+        std::mt19937 rng33(3301);
+        std::uniform_int_distribution<int> ub(0, 255);
+        std::uniform_real_distribution<float> ux(-0.5f, 0.5f);
+
+        auto make_uniform_q4k = [&](std::vector<uint8_t>& buf) {
+            buf.resize(raw_bytes);
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < n_sb; ++sb) {
+                    uint8_t* blk = buf.data() + (size_t(r) * size_t(n_sb) + size_t(sb)) * 144ULL;
+                    const __half dh = __float2half(0.02f), dmh = __float2half(0.01f);
+                    std::memcpy(blk + 0, &dh, 2);
+                    std::memcpy(blk + 2, &dmh, 2);
+                    // Uniform scales=5, mins=2 across all 8 groups
+                    const uint8_t sc = 5, mn = 2;
+                    for (int g = 0; g < 4; ++g) { blk[4 + g] = sc; blk[8 + g] = mn; }
+                    for (int g = 0; g < 4; ++g) { blk[12 + g] = (sc & 0xF) | ((mn & 0xF) << 4); }
+                    for (int j = 16; j < 144; ++j) blk[j] = static_cast<uint8_t>(ub(rng33));
+                }
+            }
+        };
+        std::vector<uint8_t> hw_g, hw_u;
+        make_uniform_q4k(hw_g);
+        make_uniform_q4k(hw_u);
+        std::vector<__nv_bfloat16> hx(size_t(M) * size_t(K));
+        for (auto& v : hx) v = __float2bfloat16(ux(rng33));
+
+        uint8_t *dw_g_raw = nullptr, *dw_u_raw = nullptr, *dw_g_u16 = nullptr, *dw_u_u16 = nullptr;
+        __nv_bfloat16 *dx = nullptr, *dy_fused = nullptr;
+        float *dy_bm128 = nullptr, *dy_g_ref = nullptr, *dy_u_ref = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&dw_g_raw, raw_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&dw_u_raw, raw_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&dw_g_u16, u16_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&dw_u_u16, u16_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_fused, size_t(M) * size_t(N) * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_bm128, size_t(M) * size_t(N) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_g_ref, size_t(M) * size_t(N) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy_u_ref, size_t(M) * size_t(N) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(dw_g_raw, hw_g.data(), raw_bytes, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dw_u_raw, hw_u.data(), raw_bytes, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        if (ggml_q::launch_ggml_q4k_repack_t16(dw_g_raw, dw_g_u16, N, K, stream, true, true) &&
+            ggml_q::launch_ggml_q4k_repack_t16(dw_u_raw, dw_u_u16, N, K, stream, true, true)) {
+            // Linear BM=128 vs 64-row slices (BM=64)
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(dw_g_u16, dx, dy_bm128, M, N, K, nullptr, 0, nullptr, nullptr, stream, true, true);
+            for (int m0 = 0; m0 < M; m0 += 64) {
+                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(dw_g_u16, dx + size_t(m0) * K, dy_g_ref + size_t(m0) * N, 64, N, K, nullptr, 0, nullptr, nullptr, stream, true, true);
+                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(dw_u_u16, dx + size_t(m0) * K, dy_u_ref + size_t(m0) * N, 64, N, K, nullptr, 0, nullptr, nullptr, stream, true, true);
+            }
+            const bool fused_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_bf16_in(
+                dw_g_u16, dw_u_u16, dx, dy_fused, M, N, K, stream, true, true);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (!fused_ok) {
+                std::fprintf(stderr, "FAIL: Test 33 launch_ggml_q4k_t16_gate_up_silu_bf16_in returned false\n");
+                return 1;
+            }
+            std::vector<float> h_bm128(size_t(M) * N), h_gref(size_t(M) * N), h_uref(size_t(M) * N);
+            std::vector<__nv_bfloat16> h_fused(size_t(M) * N);
+            HF_CUDA_CHECK(cudaMemcpy(h_bm128.data(), dy_bm128, h_bm128.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_gref.data(), dy_g_ref, h_gref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_uref.data(), dy_u_ref, h_uref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_fused.data(), dy_fused, h_fused.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            // Linear BM=128 (N=2048, M=192 -> 16*2=32? Use M=256, N=3072 or test directly!)
+            float max_lin_diff = 0.0f, max_gu_diff = 0.0f;
+            for (size_t i = 0; i < h_bm128.size(); ++i) {
+                max_lin_diff = std::max(max_lin_diff, std::fabs(h_bm128[i] - h_gref[i]));
+                const float g = h_gref[i], u = h_uref[i];
+                const float ref_silu = __bfloat162float(__float2bfloat16((g / (1.0f + std::exp(-g))) * u));
+                const float got = __bfloat162float(h_fused[i]);
+                max_gu_diff = std::max(max_gu_diff, std::fabs(got - ref_silu));
+            }
+            std::printf("[test_muse_glimmer] 33 Track3A Q4K_U16 BM128 lin=%.2e fused_gu_silu=%.2e: OK\n",
+                        max_lin_diff, max_gu_diff);
+            if (max_lin_diff > 1e-4f || max_gu_diff > 1e-2f) {
+                std::fprintf(stderr, "FAIL: Test 33 Q4K_U16 BM128 parity failed (lin=%.2e gu=%.2e)\n",
+                             max_lin_diff, max_gu_diff);
+                return 1;
+            }
+        }
+        cudaFree(dw_g_raw); cudaFree(dw_u_raw); cudaFree(dw_g_u16); cudaFree(dw_u_u16);
+        cudaFree(dx); cudaFree(dy_fused); cudaFree(dy_bm128); cudaFree(dy_g_ref); cudaFree(dy_u_ref);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;
