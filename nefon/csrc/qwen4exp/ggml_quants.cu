@@ -3129,6 +3129,15 @@ void launch_ggml_dequant_bf16(
     DISPATCH_GGML_TYPE(type, launch_dequant_bf16_impl, W_dev, dst_bf16, N, K, stream);
 }
 
+// Tile index for the IQ_T32 band-major layout. Defined outside the HIP WMMA block below:
+// repack_iq_to_t32_cpu() uses it on every backend, so CUDA builds need it too.
+__host__ __device__ __forceinline__ size_t iq_t32_tile_index(int tn32, int sb, int n_tiles32, int n_sb) {
+    const int band0 = tn32 & ~31;
+    const int band_len = (n_tiles32 - band0 < 32) ? (n_tiles32 - band0) : 32;
+    const int local = tn32 & 31;
+    return size_t(band0) * size_t(n_sb) + size_t(sb) * size_t(band_len) + size_t(local);
+}
+
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
 template <uint32_t TYPE>
 void launch_linear_wmma_gfx11_impl(
@@ -7623,13 +7632,6 @@ constexpr bool iq_t32_has_dual() {
     return (TYPE == uint32_t(GgmlType::IQ2_XS)) || (TYPE == uint32_t(GgmlType::IQ2_S)) ||
            (TYPE == uint32_t(GgmlType::Q3_K))   || (TYPE == uint32_t(GgmlType::IQ1_M)) ||
            (TYPE == uint32_t(GgmlType::Q2_K));
-}
-
-__host__ __device__ __forceinline__ size_t iq_t32_tile_index(int tn32, int sb, int n_tiles32, int n_sb) {
-    const int band0 = tn32 & ~31;
-    const int band_len = (n_tiles32 - band0 < 32) ? (n_tiles32 - band0) : 32;
-    const int local = tn32 & 31;
-    return size_t(band0) * size_t(n_sb) + size_t(sb) * size_t(band_len) + size_t(local);
 }
 
 typedef uint32_t iq_u32x4_t __attribute__((ext_vector_type(4)));
