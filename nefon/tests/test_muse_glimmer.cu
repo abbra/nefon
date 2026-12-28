@@ -5037,6 +5037,155 @@ int main() {
                     max_depth, e0, e1, e2);
     }
 
+    // 34. Track 4B: Non-uniform Q4K_T16 (kmaj=1, u16=0) + Q6_K mixed FFN/QKV parity
+    //     Regression test for mixed Q4_K_M DFlash-2 GGUFs (e.g., blk.{2,4}.{attn_v,ffn_down} in Q6_K).
+    {
+        cublasHandle_t cublas34 = nullptr;
+        cublasCreate(&cublas34);
+        cublasSetStream(cublas34, stream);
+        const int M = 16, N = 256, K = 512;
+        const int n_sb = K / 256;
+        const size_t q4k_bytes = size_t(N) * size_t(n_sb) * 144ULL;
+        const size_t q6k_bytes = size_t(N) * ggml_q::row_bytes(uint32_t(GgmlType::Q6_K), N);
+        std::mt19937 rng34(3401);
+        std::uniform_int_distribution<int> ub(0, 255);
+        std::uniform_real_distribution<float> ux(-0.5f, 0.5f);
+
+        auto make_nonuniform_q4k = [&](std::vector<uint8_t>& buf) {
+            buf.resize(q4k_bytes);
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < n_sb; ++sb) {
+                    uint8_t* blk = buf.data() + (size_t(r) * size_t(n_sb) + size_t(sb)) * 144ULL;
+                    const __half dh = __float2half(0.02f), dmh = __float2half(0.01f);
+                    std::memcpy(blk + 0, &dh, 2);
+                    std::memcpy(blk + 2, &dmh, 2);
+                    // Non-uniform scales/mins across sub-blocks so u16=0!
+                    for (int g = 0; g < 4; ++g) {
+                        blk[4 + g] = static_cast<uint8_t>((3 + g + (r & 3)) & 63);
+                        blk[8 + g] = static_cast<uint8_t>((1 + g + (sb & 3)) & 63);
+                        blk[12 + g] = static_cast<uint8_t>(((5 + g) & 0xF) | (((2 + g) & 0xF) << 4));
+                    }
+                    for (int j = 16; j < 144; ++j) blk[j] = static_cast<uint8_t>(ub(rng34));
+                }
+            }
+        };
+        std::vector<uint8_t> h_wg, h_wu, h_wd(q6k_bytes);
+        make_nonuniform_q4k(h_wg);
+        make_nonuniform_q4k(h_wu);
+        for (auto& b : h_wd) b = static_cast<uint8_t>(ub(rng34));
+        const __half d6 = __float2half(0.01f);
+        const size_t q6_rb = ggml_q::row_bytes(uint32_t(GgmlType::Q6_K), N);
+        for (int r = 0; r < N; ++r) {
+            // Q6_K block is 210 bytes, fp16 d is at offset 208
+            std::memcpy(h_wd.data() + size_t(r) * q6_rb + 208, &d6, 2);
+        }
+        std::vector<float> h_x(size_t(M) * K);
+        for (auto& v : h_x) v = ux(rng34);
+
+        uint8_t *d_wg_raw = nullptr, *d_wu_raw = nullptr, *d_wg_t16 = nullptr, *d_wu_t16 = nullptr, *d_wd = nullptr;
+        float *d_x = nullptr, *d_g_t16 = nullptr, *d_u_t16 = nullptr, *d_g_ref = nullptr, *d_u_ref = nullptr;
+        float *d_out_q8 = nullptr, *d_out_bf16 = nullptr, *d_out_ref = nullptr;
+        int8_t* d_xi8 = nullptr;
+        float *d_xsc = nullptr, *d_xsum = nullptr;
+        __nv_bfloat16 *d_xbf16 = nullptr, *d_wbf16 = nullptr, *d_ybf16 = nullptr;
+        int32_t* d_uflag = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_wg_raw, q4k_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_wu_raw, q4k_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_wg_t16, q4k_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_wu_t16, q4k_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_wd, q6k_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_g_t16, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_u_t16, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_g_ref, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_u_ref, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out_q8, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out_bf16, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out_ref, size_t(M) * N * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_xi8, size_t(M) * K));
+        HF_CUDA_CHECK(cudaMalloc(&d_xsc, size_t(M) * (K / 32) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_xsum, size_t(M) * (K / 32) * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_xbf16, size_t(M) * K * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&d_wbf16, size_t(N) * K * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&d_ybf16, size_t(M) * N * sizeof(__nv_bfloat16)));
+        HF_CUDA_CHECK(cudaMalloc(&d_uflag, sizeof(int32_t)));
+
+        HF_CUDA_CHECK(cudaMemcpy(d_wg_raw, h_wg.data(), q4k_bytes, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_wu_raw, h_wu.data(), q4k_bytes, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_wd, h_wd.data(), q6k_bytes, cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Confirm check_uniform detects u16 == 0 on non-uniform Q4_K
+        if (ggml_q::launch_ggml_q4k_check_uniform(d_wg_raw, N, K, d_uflag, stream)) {
+            int32_t uflag = -1;
+            HF_CUDA_CHECK(cudaMemcpyAsync(&uflag, d_uflag, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (uflag != 0) {
+                std::fprintf(stderr, "FAIL: Test 34 check_uniform falsely flagged non-uniform Q4_K as uniform\n");
+                return 1;
+            }
+        }
+        if (ggml_q::launch_ggml_q4k_repack_t16(d_wg_raw, d_wg_t16, N, K, stream, true, false) &&
+            ggml_q::launch_ggml_q4k_repack_t16(d_wu_raw, d_wu_t16, N, K, stream, true, false)) {
+            // Reference: raw Q4_K gate/up + silu_mul + Q6_K down
+            ggml_q::launch_ggml_linear(uint32_t(GgmlType::Q4_K), d_wg_raw, d_x, d_g_ref, M, N, K, d_xbf16, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream);
+            ggml_q::launch_ggml_linear(uint32_t(GgmlType::Q4_K), d_wu_raw, d_x, d_u_ref, M, N, K, d_xbf16, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream);
+            launch_mg_silu_mul(d_g_ref, d_u_ref, size_t(M) * N, stream);
+            ggml_q::launch_ggml_linear(uint32_t(GgmlType::Q6_K), d_wd, d_g_ref, d_out_ref, M, N, N, d_xbf16, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream);
+
+            // Fast path (Track 4B fix): Q4K_T16 (kmaj=1, u16=0) fused quad_q8_in gate+up + silu_mul + Q6_K down
+            launch_mg_f32_to_i8(d_x, d_xi8, d_xsc, d_xsum, M, K, stream, false);
+            bool q8_ok = ggml_q::launch_ggml_q4k_t16_quad_q8_in(
+                d_wg_t16, d_wu_t16, nullptr, nullptr, d_xi8, d_xsc, d_xsum,
+                d_g_t16, d_u_t16, nullptr, nullptr, M, N, N, 0, 0, K, stream, true, false, false);
+            if (!q8_ok) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(d_wg_t16, d_xi8, d_xsc, d_xsum, d_g_t16, M, N, K, stream, true, false, false);
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(d_wu_t16, d_xi8, d_xsc, d_xsum, d_u_t16, M, N, K, stream, true, false, false);
+            }
+            launch_mg_silu_mul(d_g_t16, d_u_t16, size_t(M) * N, stream);
+            ggml_q::launch_ggml_linear(uint32_t(GgmlType::Q6_K), d_wd, d_g_t16, d_out_q8, M, N, N, d_xbf16, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream);
+
+            // Fallback path (NEFON_NO_Q8IN=1): Q4K_T16 linear_bf16_in gate+up + silu_mul + Q6_K down
+            ggml_q::launch_f32_to_bf16(d_x, d_xbf16, size_t(M) * K, stream);
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(d_wg_t16, d_xbf16, d_g_t16, M, N, K, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream, true, false);
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(d_wu_t16, d_xbf16, d_u_t16, M, N, K, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream, true, false);
+            launch_mg_silu_mul(d_g_t16, d_u_t16, size_t(M) * N, stream);
+            ggml_q::launch_ggml_linear(uint32_t(GgmlType::Q6_K), d_wd, d_g_t16, d_out_bf16, M, N, N, d_xbf16, d_wbf16, size_t(N) * K, d_ybf16, cublas34, stream);
+
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> h_ref(size_t(M) * N), h_q8(size_t(M) * N), h_bf16(size_t(M) * N);
+            HF_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_q8.data(), d_out_q8, h_q8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_bf16.data(), d_out_bf16, h_bf16.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b, int& nans) {
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                nans = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) { ++nans; continue; }
+                    dot += double(a[i]) * double(b[i]);
+                    na += double(a[i]) * double(a[i]);
+                    nb += double(b[i]) * double(b[i]);
+                }
+                return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+            };
+            int nan_q8 = 0, nan_bf16 = 0;
+            const double c_q8 = cos_sim(h_q8, h_ref, nan_q8);
+            const double c_bf16 = cos_sim(h_bf16, h_ref, nan_bf16);
+            std::printf("[test_muse_glimmer] 34 Track4B mixed Q4K_T16(u16=0)+Q6_K FFN: cos_q8=%.6f(nan=%d) cos_bf16=%.6f(nan=%d): OK\n",
+                        c_q8, nan_q8, c_bf16, nan_bf16);
+            if (nan_q8 != 0 || nan_bf16 != 0 || c_q8 < 0.999 || c_bf16 < 0.9999) {
+                std::fprintf(stderr, "FAIL: Test 34 mixed Q4K_T16+Q6_K FFN parity failed\n");
+                return 1;
+            }
+        }
+        cudaFree(d_wg_raw); cudaFree(d_wu_raw); cudaFree(d_wg_t16); cudaFree(d_wu_t16); cudaFree(d_wd);
+        cudaFree(d_x); cudaFree(d_g_t16); cudaFree(d_u_t16); cudaFree(d_g_ref); cudaFree(d_u_ref);
+        cudaFree(d_out_q8); cudaFree(d_out_bf16); cudaFree(d_out_ref);
+        cudaFree(d_xi8); cudaFree(d_xsc); cudaFree(d_xsum);
+        cudaFree(d_xbf16); cudaFree(d_wbf16); cudaFree(d_ybf16); cudaFree(d_uflag);
+        cublasDestroy(cublas34);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

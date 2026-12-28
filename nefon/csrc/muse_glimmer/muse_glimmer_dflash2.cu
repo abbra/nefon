@@ -2135,66 +2135,62 @@ void MuseGlimmerDFlash2::accept_context_slot(
         }
         launch_mg_rmsnorm(d_ctx_x_, w_enc_norm_, d_ctx_x_, M_acc, H, rms_eps_, stream);
 
-        const bool kv_t16_ok = (M_acc <= 16) || (layers_[0].wk.is_q4k_t16 && layers_[0].wv.is_q4k_t16);
-        const bool use_q8_kv = (use_q8in && kv_t16_ok && layers_[0].wk.type == 12 && layers_[0].wv.type == 12);
-        const bool use_bf16_kv_t16 = (!use_q8_kv && (layers_[0].wk.is_q4k_t16 || layers_[0].wv.is_q4k_t16));
-        bool all_kv_x128 = allow_x128 && use_q8_kv;
-        if (all_kv_x128) {
-            for (int l = 0; l < num_layers_; ++l) {
-                if (!layers_[size_t(l)].wk.is_q4k_t16 || !layers_[size_t(l)].wv.is_q4k_t16 ||
-                    !layers_[size_t(l)].wk.is_q4k_t16_kmaj || !layers_[size_t(l)].wv.is_q4k_t16_kmaj ||
-                    !layers_[size_t(l)].wk.is_q4k_uniform || !layers_[size_t(l)].wv.is_q4k_uniform) {
-                    all_kv_x128 = false;
-                    break;
-                }
+        bool any_q8_kv = false;
+        bool all_kv_x128 = allow_x128;
+        for (int l = 0; l < num_layers_; ++l) {
+            const auto& lw = layers_[size_t(l)];
+            const bool wk_q8 = use_q8in && lw.wk.type == 12 && (M_acc <= 16 || lw.wk.is_q4k_t16);
+            const bool wv_q8 = use_q8in && lw.wv.type == 12 && (M_acc <= 16 || lw.wv.is_q4k_t16);
+            if (wk_q8) {
+                any_q8_kv = true;
+                if (!lw.wk.is_q4k_t16 || !lw.wk.is_q4k_t16_kmaj || !lw.wk.is_q4k_uniform) all_kv_x128 = false;
+            }
+            if (wv_q8) {
+                any_q8_kv = true;
+                if (!lw.wv.is_q4k_t16 || !lw.wv.is_q4k_t16_kmaj || !lw.wv.is_q4k_uniform) all_kv_x128 = false;
             }
         }
-        if (use_q8_kv) {
+        all_kv_x128 = all_kv_x128 && any_q8_kv;
+        if (any_q8_kv) {
             launch_mg_f32_to_i8(d_ctx_x_, d_x_i8_, d_x_scale_, d_x_sum_, M_acc, H, stream, all_kv_x128);
-        } else if (use_bf16_kv_t16) {
-            ggml_q::launch_f32_to_bf16(d_ctx_x_, d_x_bf16_, size_t(M_acc) * size_t(H), stream);
         }
         for (int l = 0; l < num_layers_; ++l) {
             const auto& lw = layers_[size_t(l)];
-            if (use_q8_kv) {
+            const bool wk_q8 = use_q8in && lw.wk.type == 12 && (M_acc <= 16 || lw.wk.is_q4k_t16);
+            const bool wv_q8 = use_q8in && lw.wv.type == 12 && (M_acc <= 16 || lw.wv.is_q4k_t16);
+            bool kv_fused_done = false;
+            if (wk_q8 && wv_q8) {
                 const bool kv_t16 = lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16 &&
                                     (lw.wk.is_q4k_t16_kmaj == lw.wv.is_q4k_t16_kmaj);
                 const bool kv_unif = lw.wk.is_q4k_uniform && lw.wv.is_q4k_uniform;
-                if (!(kv_t16 && ggml_q::launch_ggml_q4k_t16_quad_q8_in(
-                                    lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
-                                    d_x_i8_, d_x_scale_, d_x_sum_,
-                                    d_k_, d_v_, nullptr, nullptr,
-                                    M_acc, KVD, KVD, 0, 0, H, stream, lw.wk.is_q4k_t16_kmaj, kv_unif, all_kv_x128))) {
-                    if (!lw.wk.is_q4k_t16 && !lw.wv.is_q4k_t16) {
-                        ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
-                                                           d_k_, d_v_, M_acc, KVD, H, stream);
-                    } else {
-                        if (lw.wk.is_q4k_t16) {
-                            ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, M_acc, KVD, H, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform, all_kv_x128);
-                        } else {
-                            ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, M_acc, KVD, H, stream);
-                        }
-                        if (lw.wv.is_q4k_t16) {
-                            ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, M_acc, KVD, H, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform, all_kv_x128);
-                        } else {
-                            ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, M_acc, KVD, H, stream);
-                        }
-                    }
+                if (kv_t16 && ggml_q::launch_ggml_q4k_t16_quad_q8_in(
+                                  lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
+                                  d_x_i8_, d_x_scale_, d_x_sum_,
+                                  d_k_, d_v_, nullptr, nullptr,
+                                  M_acc, KVD, KVD, 0, 0, H, stream, lw.wk.is_q4k_t16_kmaj, kv_unif, all_kv_x128)) {
+                    kv_fused_done = true;
+                } else if (!lw.wk.is_q4k_t16 && !lw.wv.is_q4k_t16) {
+                    ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                                                       d_k_, d_v_, M_acc, KVD, H, stream);
+                    kv_fused_done = true;
                 }
-            } else {
-                if (lw.wk.is_q4k_t16) {
-                    ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wk.ptr, d_x_bf16_, d_k_, M_acc, KVD, H,
-                                                               d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform);
+            }
+            if (!kv_fused_done) {
+                if (wk_q8) {
+                    const bool ok = lw.wk.is_q4k_t16
+                        ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, M_acc, KVD, H, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform, all_kv_x128)
+                        : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, M_acc, KVD, H, stream);
+                    if (!ok) linear_f32(lw.wk, d_ctx_x_, d_k_, M_acc, KVD, H);
                 } else {
-                    ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_ctx_x_, d_k_, M_acc, KVD, H,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                    linear_f32(lw.wk, d_ctx_x_, d_k_, M_acc, KVD, H);
                 }
-                if (lw.wv.is_q4k_t16) {
-                    ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wv.ptr, d_x_bf16_, d_v_, M_acc, KVD, H,
-                                                               d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform);
+                if (wv_q8) {
+                    const bool ok = lw.wv.is_q4k_t16
+                        ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, M_acc, KVD, H, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform, all_kv_x128)
+                        : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, M_acc, KVD, H, stream);
+                    if (!ok) linear_f32(lw.wv, d_ctx_x_, d_v_, M_acc, KVD, H);
                 } else {
-                    ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_ctx_x_, d_v_, M_acc, KVD, H,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                    linear_f32(lw.wv, d_ctx_x_, d_v_, M_acc, KVD, H);
                 }
             }
             launch_mg_kv_norm_rope_store(d_k_, d_v_, lw.k_norm, lw.k_cache + elem_off, lw.v_cache + elem_off,
@@ -2284,65 +2280,62 @@ void MuseGlimmerDFlash2::accept_context_batched(
     }
     launch_mg_rmsnorm(d_ctx_x_, w_enc_norm_, d_ctx_x_, total_acc, H, rms_eps_, stream);
 
-    const bool use_q8_kv = (use_q8in && layers_[0].wk.type == 12 && layers_[0].wv.type == 12);
-    const bool use_bf16_kv_t16 = (!use_q8_kv && (layers_[0].wk.is_q4k_t16 || layers_[0].wv.is_q4k_t16));
-    bool all_kv_x128 = allow_x128 && use_q8_kv;
-    if (all_kv_x128) {
-        for (int l = 0; l < num_layers_; ++l) {
-            if (!layers_[size_t(l)].wk.is_q4k_t16 || !layers_[size_t(l)].wv.is_q4k_t16 ||
-                !layers_[size_t(l)].wk.is_q4k_t16_kmaj || !layers_[size_t(l)].wv.is_q4k_t16_kmaj ||
-                !layers_[size_t(l)].wk.is_q4k_uniform || !layers_[size_t(l)].wv.is_q4k_uniform) {
-                all_kv_x128 = false;
-                break;
-            }
+    bool any_q8_kv = false;
+    bool all_kv_x128 = allow_x128;
+    for (int l = 0; l < num_layers_; ++l) {
+        const auto& lw = layers_[size_t(l)];
+        const bool wk_q8 = use_q8in && lw.wk.type == 12;
+        const bool wv_q8 = use_q8in && lw.wv.type == 12;
+        if (wk_q8) {
+            any_q8_kv = true;
+            if (!lw.wk.is_q4k_t16 || !lw.wk.is_q4k_t16_kmaj || !lw.wk.is_q4k_uniform) all_kv_x128 = false;
+        }
+        if (wv_q8) {
+            any_q8_kv = true;
+            if (!lw.wv.is_q4k_t16 || !lw.wv.is_q4k_t16_kmaj || !lw.wv.is_q4k_uniform) all_kv_x128 = false;
         }
     }
-    if (use_q8_kv) {
+    all_kv_x128 = all_kv_x128 && any_q8_kv;
+    if (any_q8_kv) {
         launch_mg_f32_to_i8(d_ctx_x_, d_x_i8_, d_x_scale_, d_x_sum_, total_acc, H, stream, all_kv_x128);
-    } else if (use_bf16_kv_t16) {
-        ggml_q::launch_f32_to_bf16(d_ctx_x_, d_x_bf16_, size_t(total_acc) * size_t(H), stream);
     }
     for (int l = 0; l < num_layers_; ++l) {
         const auto& lw = layers_[size_t(l)];
-        if (use_q8_kv) {
+        const bool wk_q8 = use_q8in && lw.wk.type == 12;
+        const bool wv_q8 = use_q8in && lw.wv.type == 12;
+        bool kv_fused_done = false;
+        if (wk_q8 && wv_q8) {
             const bool kv_t16 = lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16 &&
                                 (lw.wk.is_q4k_t16_kmaj == lw.wv.is_q4k_t16_kmaj);
             const bool kv_unif = lw.wk.is_q4k_uniform && lw.wv.is_q4k_uniform;
-            if (!(kv_t16 && ggml_q::launch_ggml_q4k_t16_quad_q8_in(
-                                lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
-                                d_x_i8_, d_x_scale_, d_x_sum_,
-                                d_k_, d_v_, nullptr, nullptr,
-                                total_acc, KVD, KVD, 0, 0, H, stream, lw.wk.is_q4k_t16_kmaj, kv_unif, all_kv_x128))) {
-                if (!lw.wk.is_q4k_t16 && !lw.wv.is_q4k_t16) {
-                    ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
-                                                       d_k_, d_v_, total_acc, KVD, H, stream);
-                } else {
-                    if (lw.wk.is_q4k_t16) {
-                        ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, total_acc, KVD, H, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform, all_kv_x128);
-                    } else {
-                        ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, total_acc, KVD, H, stream);
-                    }
-                    if (lw.wv.is_q4k_t16) {
-                        ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, total_acc, KVD, H, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform, all_kv_x128);
-                    } else {
-                        ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, total_acc, KVD, H, stream);
-                    }
-                }
+            if (kv_t16 && ggml_q::launch_ggml_q4k_t16_quad_q8_in(
+                              lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
+                              d_x_i8_, d_x_scale_, d_x_sum_,
+                              d_k_, d_v_, nullptr, nullptr,
+                              total_acc, KVD, KVD, 0, 0, H, stream, lw.wk.is_q4k_t16_kmaj, kv_unif, all_kv_x128)) {
+                kv_fused_done = true;
+            } else if (!lw.wk.is_q4k_t16 && !lw.wv.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                                                   d_k_, d_v_, total_acc, KVD, H, stream);
+                kv_fused_done = true;
             }
-        } else {
-            if (lw.wk.is_q4k_t16) {
-                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wk.ptr, d_x_bf16_, d_k_, total_acc, KVD, H,
-                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform);
+        }
+        if (!kv_fused_done) {
+            if (wk_q8) {
+                const bool ok = lw.wk.is_q4k_t16
+                    ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, total_acc, KVD, H, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform, all_kv_x128)
+                    : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, total_acc, KVD, H, stream);
+                if (!ok) linear_f32(lw.wk, d_ctx_x_, d_k_, total_acc, KVD, H);
             } else {
-                ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_ctx_x_, d_k_, total_acc, KVD, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_f32(lw.wk, d_ctx_x_, d_k_, total_acc, KVD, H);
             }
-            if (lw.wv.is_q4k_t16) {
-                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wv.ptr, d_x_bf16_, d_v_, total_acc, KVD, H,
-                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform);
+            if (wv_q8) {
+                const bool ok = lw.wv.is_q4k_t16
+                    ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, total_acc, KVD, H, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform, all_kv_x128)
+                    : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, total_acc, KVD, H, stream);
+                if (!ok) linear_f32(lw.wv, d_ctx_x_, d_v_, total_acc, KVD, H);
             } else {
-                ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_ctx_x_, d_v_, total_acc, KVD, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_f32(lw.wv, d_ctx_x_, d_v_, total_acc, KVD, H);
             }
         }
         launch_mg_kv_norm_rope_store_batched(
@@ -2356,6 +2349,43 @@ void MuseGlimmerDFlash2::accept_context_batched(
             slot_ctx_pos_[size_t(s)] = h_pos[i] + 1;
         }
     }
+}
+
+void MuseGlimmerDFlash2::linear_f32(
+    const QuantWeight& w, const float* d_x, float* d_y, int M, int N, int K)
+{
+    cudaStream_t stream = target_->stream();
+    cublasHandle_t cublas = target_->cublas();
+    if (w.is_q4k_t16) {
+        ggml_q::launch_f32_to_bf16(d_x, d_x_bf16_, size_t(M) * size_t(K), stream);
+        ggml_q::launch_ggml_q4k_t16_linear_bf16_in(
+            w.ptr, d_x_bf16_, d_y, M, N, K,
+            d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream,
+            w.is_q4k_t16_kmaj, w.is_q4k_uniform);
+        return;
+    }
+    ggml_q::launch_ggml_linear(
+        w.type, w.ptr, d_x, d_y, M, N, K,
+        d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+}
+
+void MuseGlimmerDFlash2::linear_bf16_in(
+    const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M, int N, int K,
+    __nv_bfloat16* y_bf16_scratch)
+{
+    cudaStream_t stream = target_->stream();
+    cublasHandle_t cublas = target_->cublas();
+    __nv_bfloat16* y_scr = y_bf16_scratch ? y_bf16_scratch : d_y_bf16_;
+    if (w.is_q4k_t16) {
+        ggml_q::launch_ggml_q4k_t16_linear_bf16_in(
+            w.ptr, d_x_bf16, d_y, M, N, K,
+            d_w_bf16_, w_bf16_elems_, y_scr, cublas, stream,
+            w.is_q4k_t16_kmaj, w.is_q4k_uniform);
+        return;
+    }
+    ggml_q::launch_ggml_linear_bf16_in(
+        w.type, w.ptr, d_x_bf16, d_y, M, N, K,
+        d_w_bf16_, w_bf16_elems_, y_scr, cublas, stream);
 }
 
 void MuseGlimmerDFlash2::run_draft_layers(
@@ -2402,8 +2432,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 : ggml_q::launch_ggml_q4k_linear_q8_in(lw.attn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                                                        d_dyn_, total_B, DYN, H, stream);
             if (!conv_ok) {
-                ggml_q::launch_ggml_linear(lw.attn_conv_proj.type, lw.attn_conv_proj.ptr, d_x_norm_, d_dyn_,
-                                           total_B, DYN, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_f32(lw.attn_conv_proj, d_x_norm_, d_dyn_, total_B, DYN, H);
             }
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         } else if (lw.attn_conv_proj.is_i8_t16 && total_B <= 16 && (DYN & 15) == 0 && (H & 255) == 0) {
@@ -2428,8 +2457,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
 #endif
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, total_B, H, rms_eps_, stream);
-            ggml_q::launch_ggml_linear(lw.attn_conv_proj.type, lw.attn_conv_proj.ptr, d_x_norm_, d_dyn_,
-                                       total_B, DYN, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            linear_f32(lw.attn_conv_proj, d_x_norm_, d_dyn_, total_B, DYN, H);
         }
 
         if (do_prof) (void)cudaEventRecord(ev1, stream);
@@ -2468,6 +2496,52 @@ void MuseGlimmerDFlash2::run_draft_layers(
                     }
                 }
             }
+        } else if (use_q8in && (lw.wq.type == 12 || lw.wk.type == 12 || lw.wv.type == 12)) {
+            // Mixed Q4_K + non-Q4_K QKV (e.g. Q4_K_M where attn_v is Q6_K): keep fast Q4K_T16 Q8-in for Q4_K projections.
+            const bool q_q8 = (lw.wq.type == 12);
+            const bool k_q8 = (lw.wk.type == 12);
+            const bool v_q8 = (lw.wv.type == 12);
+            const bool qkv_x128 = allow_x128 &&
+                (!q_q8 || (lw.wq.is_q4k_t16 && lw.wq.is_q4k_t16_kmaj && lw.wq.is_q4k_uniform)) &&
+                (!k_q8 || (lw.wk.is_q4k_t16 && lw.wk.is_q4k_t16_kmaj && lw.wk.is_q4k_uniform)) &&
+                (!v_q8 || (lw.wv.is_q4k_t16 && lw.wv.is_q4k_t16_kmaj && lw.wv.is_q4k_uniform));
+            mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.attn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
+            launch_mg_f32_to_i8(d_conv_, d_x_i8_, d_x_scale_, d_x_sum_, total_B, H, stream, qkv_x128);
+            bool qk_fused = false;
+            if (q_q8 && k_q8 && lw.wq.is_q4k_t16 && lw.wk.is_q4k_t16 && (lw.wq.is_q4k_t16_kmaj == lw.wk.is_q4k_t16_kmaj)) {
+                const bool qk_unif = lw.wq.is_q4k_uniform && lw.wk.is_q4k_uniform;
+                qk_fused = ggml_q::launch_ggml_q4k_t16_quad_q8_in(
+                    lw.wq.ptr, lw.wk.ptr, nullptr, nullptr,
+                    d_x_i8_, d_x_scale_, d_x_sum_,
+                    d_q_, d_k_, nullptr, nullptr,
+                    total_B, QD, KVD, 0, 0, H, stream, lw.wq.is_q4k_t16_kmaj, qk_unif, qkv_x128);
+            }
+            if (!qk_fused) {
+                if (q_q8) {
+                    const bool ok = lw.wq.is_q4k_t16
+                        ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, total_B, QD, H, stream, lw.wq.is_q4k_t16_kmaj, lw.wq.is_q4k_uniform, qkv_x128)
+                        : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, total_B, QD, H, stream);
+                    if (!ok) linear_f32(lw.wq, d_conv_, d_q_, total_B, QD, H);
+                } else {
+                    linear_f32(lw.wq, d_conv_, d_q_, total_B, QD, H);
+                }
+                if (k_q8) {
+                    const bool ok = lw.wk.is_q4k_t16
+                        ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, total_B, KVD, H, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform, qkv_x128)
+                        : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wk.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_k_, total_B, KVD, H, stream);
+                    if (!ok) linear_f32(lw.wk, d_conv_, d_k_, total_B, KVD, H);
+                } else {
+                    linear_f32(lw.wk, d_conv_, d_k_, total_B, KVD, H);
+                }
+            }
+            if (v_q8) {
+                const bool ok = lw.wv.is_q4k_t16
+                    ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, total_B, KVD, H, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform, qkv_x128)
+                    : ggml_q::launch_ggml_q4k_linear_q8_in(lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_v_, total_B, KVD, H, stream);
+                if (!ok) linear_f32(lw.wv, d_conv_, d_v_, total_B, KVD, H);
+            } else {
+                linear_f32(lw.wv, d_conv_, d_v_, total_B, KVD, H);
+            }
         } else if (total_B >= 16 && lw.wq.type == 12 && lw.wk.type == 12 && lw.wv.type == 12 && (H & 63) == 0 &&
                    !lw.wq.is_q4k_t16 && !lw.wk.is_q4k_t16 && !lw.wv.is_q4k_t16) {
             mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.attn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
@@ -2479,30 +2553,10 @@ void MuseGlimmerDFlash2::run_draft_layers(
                                                     d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
         } else {
             mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.attn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
-            if (lw.wq.is_q4k_t16 || lw.wk.is_q4k_t16 || lw.wv.is_q4k_t16) {
-                ggml_q::launch_f32_to_bf16(d_conv_, d_x_bf16_, size_t(total_B) * size_t(H), stream);
-            }
-            if (lw.wq.is_q4k_t16) {
-                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wq.ptr, d_x_bf16_, d_q_, total_B, QD, H,
-                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wq.is_q4k_t16_kmaj, lw.wq.is_q4k_uniform);
-            } else {
-                ggml_q::launch_ggml_linear(lw.wq.type, lw.wq.ptr, d_conv_, d_q_, total_B, QD, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-            }
-            if (lw.wk.is_q4k_t16) {
-                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wk.ptr, d_x_bf16_, d_k_, total_B, KVD, H,
-                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wk.is_q4k_t16_kmaj, lw.wk.is_q4k_uniform);
-            } else {
-                ggml_q::launch_ggml_linear(lw.wk.type, lw.wk.ptr, d_conv_, d_k_, total_B, KVD, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-            }
-            if (lw.wv.is_q4k_t16) {
-                ggml_q::launch_ggml_q4k_t16_linear_bf16_in(lw.wv.ptr, d_x_bf16_, d_v_, total_B, KVD, H,
-                                                           d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, lw.wv.is_q4k_t16_kmaj, lw.wv.is_q4k_uniform);
-            } else {
-                ggml_q::launch_ggml_linear(lw.wv.type, lw.wv.ptr, d_conv_, d_v_, total_B, KVD, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-            }
+            ggml_q::launch_f32_to_bf16(d_conv_, d_x_bf16_, size_t(total_B) * size_t(H), stream);
+            linear_bf16_in(lw.wq, d_x_bf16_, d_q_, total_B, QD, H);
+            linear_bf16_in(lw.wk, d_x_bf16_, d_k_, total_B, KVD, H);
+            linear_bf16_in(lw.wv, d_x_bf16_, d_v_, total_B, KVD, H);
         }
 
         if (do_prof) (void)cudaEventRecord(ev2, stream);
@@ -2573,8 +2627,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, total_B, H, QD, stream);
             }
         } else {
-            ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, total_B, H, QD,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            linear_f32(lw.wo, d_attn_out_, d_res_, total_B, H, QD);
         }
         mg_df2_conv_post_add_kernel<<<total_B, 256, 0, stream>>>(d_res_, d_dyn_, lw.attn_conv_base, d_x_, total_B, H, conv_group_, K_per_slot);
         if (do_prof) (void)cudaEventRecord(ev4, stream);
@@ -2589,8 +2642,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 : ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                                                        d_dyn_, total_B, DYN, H, stream);
             if (!fconv_ok) {
-                ggml_q::launch_ggml_linear(lw.ffn_conv_proj.type, lw.ffn_conv_proj.ptr, d_x_norm_, d_dyn_,
-                                           total_B, DYN, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_f32(lw.ffn_conv_proj, d_x_norm_, d_dyn_, total_B, DYN, H);
             }
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         } else if (lw.ffn_conv_proj.is_i8_t16 && total_B <= 16 && (DYN & 15) == 0 && (H & 255) == 0) {
@@ -2615,47 +2667,64 @@ void MuseGlimmerDFlash2::run_draft_layers(
 #endif
         } else {
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, total_B, H, rms_eps_, stream);
-            ggml_q::launch_ggml_linear(lw.ffn_conv_proj.type, lw.ffn_conv_proj.ptr, d_x_norm_, d_dyn_,
-                                       total_B, DYN, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            linear_f32(lw.ffn_conv_proj, d_x_norm_, d_dyn_, total_B, DYN, H);
         }
 
         if (do_prof) (void)cudaEventRecord(ev5, stream);
 
-        if (use_q8in && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && lw.ffn_down.type == 12 && (FF & 255) == 0) {
+        if (use_q8in && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && (FF & 255) == 0) {
             const bool gu_t16_ok = lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
                                    lw.ffn_gate.is_q4k_t16_kmaj && (lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj);
             const bool gu_unif = lw.ffn_gate.is_q4k_uniform && lw.ffn_up.is_q4k_uniform;
             const bool gu_x128 = allow_x128 && gu_t16_ok && gu_unif;
             mg_df2_conv_pre_i8_kernel<<<total_B, 256, 0, stream>>>(
                 d_x_norm_, d_dyn_, lw.ffn_conv_base, d_x_i8_, d_x_scale_, d_x_sum_, total_B, H, conv_group_, K_per_slot, gu_x128);
-            bool ffn_down_done = false;
-            if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
-                bool gus_ok = false;
-                if (total_B <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
-                    gus_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
-                        lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
-                        d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj, gu_unif, gu_x128);
-                }
-                if (!gus_ok) {
-                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(
-                        lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, total_B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform, gu_x128);
-                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(
-                        lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, total_B, FF, H, stream, lw.ffn_up.is_q4k_t16_kmaj, lw.ffn_up.is_q4k_uniform, gu_x128);
-                    launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, stream);
-                }
-            } else {
-                bool gus_ok = ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
-                    lw.ffn_gate.ptr, lw.ffn_up.ptr,
-                    d_x_i8_, d_x_scale_, d_x_sum_,
-                    d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, H, stream);
-                if (!gus_ok) {
-                    const bool pair_ok = ggml_q::launch_ggml_q4k_pair_q8_in(
+            if (lw.ffn_down.type == 12) {
+                bool ffn_down_done = false;
+                if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
+                    bool gus_ok = false;
+                    if (total_B <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
+                        gus_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                            lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                            d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj, gu_unif, gu_x128);
+                    }
+                    if (!gus_ok) {
+                        ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                            lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, total_B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform, gu_x128);
+                        ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                            lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, total_B, FF, H, stream, lw.ffn_up.is_q4k_t16_kmaj, lw.ffn_up.is_q4k_uniform, gu_x128);
+                        launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, stream);
+                    }
+                } else {
+                    bool gus_ok = ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr,
                         d_x_i8_, d_x_scale_, d_x_sum_,
-                        d_ffn_gate_, d_ffn_up_, total_B, FF, H, stream);
-                    if (pair_ok) {
-                        launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, stream);
-                    } else {
+                        d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, H, stream);
+                    if (!gus_ok) {
+                        const bool pair_ok = ggml_q::launch_ggml_q4k_pair_q8_in(
+                            lw.ffn_gate.ptr, lw.ffn_up.ptr,
+                            d_x_i8_, d_x_scale_, d_x_sum_,
+                            d_ffn_gate_, d_ffn_up_, total_B, FF, H, stream);
+                        if (pair_ok) {
+                            launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, stream);
+                        } else {
+                            mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
+                            ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
+                                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                            ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_conv_, d_ffn_up_, total_B, FF, H,
+                                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                            launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
+                            ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
+                                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                            ffn_down_done = true;
+                        }
+                    }
+                }
+                if (!ffn_down_done) {
+                    if (lw.ffn_down.is_q4k_t16) {
+                        ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
+                                                                 d_res_, total_B, H, FF, stream, lw.ffn_down.is_q4k_t16_kmaj, lw.ffn_down.is_q4k_uniform);
+                    } else if (!ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, total_B, H, FF, stream)) {
                         mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
                         ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
                                                    d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
@@ -2664,50 +2733,55 @@ void MuseGlimmerDFlash2::run_draft_layers(
                         launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
                         ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
                                                    d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-                        ffn_down_done = true;
                     }
                 }
-            }
-            if (!ffn_down_done) {
-                if (lw.ffn_down.is_q4k_t16) {
-                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
-                                                             d_res_, total_B, H, FF, stream, lw.ffn_down.is_q4k_t16_kmaj, lw.ffn_down.is_q4k_uniform);
-                } else if (!ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, total_B, H, FF, stream)) {
-                    mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
-                    ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-                    ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_conv_, d_ffn_up_, total_B, FF, H,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-                    launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
-                    ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
-                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            } else {
+                // Mixed FFN (e.g., Q4_K gate/up + Q6_K ffn_down): keep fast Q4K_T16 Q8-in for gate+up,
+                // then dispatch ffn_down via linear_f32 (handles Q6_K / BF16 / any quant).
+                bool gu_fused = false;
+                if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 && (lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj)) {
+                    gu_fused = ggml_q::launch_ggml_q4k_t16_quad_q8_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr, nullptr, nullptr,
+                        d_x_i8_, d_x_scale_, d_x_sum_,
+                        d_ffn_gate_, d_ffn_up_, nullptr, nullptr,
+                        total_B, FF, FF, 0, 0, H, stream, lw.ffn_gate.is_q4k_t16_kmaj, gu_unif, gu_x128);
                 }
+                if (!gu_fused) {
+                    bool g_ok = lw.ffn_gate.is_q4k_t16
+                        ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, total_B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform, gu_x128)
+                        : ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, total_B, FF, H, stream);
+                    bool u_ok = lw.ffn_up.is_q4k_t16
+                        ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, total_B, FF, H, stream, lw.ffn_up.is_q4k_t16_kmaj, lw.ffn_up.is_q4k_uniform, gu_x128)
+                        : ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, total_B, FF, H, stream);
+                    if (!g_ok || !u_ok) {
+                        mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
+                        if (!g_ok) linear_f32(lw.ffn_gate, d_conv_, d_ffn_gate_, total_B, FF, H);
+                        if (!u_ok) linear_f32(lw.ffn_up, d_conv_, d_ffn_up_, total_B, FF, H);
+                    }
+                }
+                launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
+                linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, total_B, H, FF);
             }
-        } else if (total_B >= 9 && total_B <= 16 && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && (H & 63) == 0) {
+        } else if (total_B >= 9 && total_B <= 16 && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && (H & 63) == 0 &&
+                   !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16) {
             mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
             ggml_q::launch_f32_to_bf16(d_conv_, d_x_bf16_, size_t(total_B) * size_t(H), stream);
             if (ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, total_B, FF, H, stream)) {
-                ggml_q::launch_ggml_linear_bf16_in(lw.ffn_down.type, lw.ffn_down.ptr, d_y_bf16_, d_res_, total_B, H, FF,
-                                                   d_w_bf16_, w_bf16_elems_, d_x_bf16_, cublas, stream);
+                linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, total_B, H, FF, d_x_bf16_);
             } else {
-                ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-                ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_conv_, d_ffn_up_, total_B, FF, H,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_bf16_in(lw.ffn_gate, d_x_bf16_, d_ffn_gate_, total_B, FF, H);
+                linear_bf16_in(lw.ffn_up, d_x_bf16_, d_ffn_up_, total_B, FF, H);
                 launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
-                ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
-                                           d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, total_B, H, FF);
             }
         } else {
             mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
-            ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
-            ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_conv_, d_ffn_up_, total_B, FF, H,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            ggml_q::launch_f32_to_bf16(d_conv_, d_x_bf16_, size_t(total_B) * size_t(H), stream);
+            linear_bf16_in(lw.ffn_gate, d_x_bf16_, d_ffn_gate_, total_B, FF, H);
+            linear_bf16_in(lw.ffn_up, d_x_bf16_, d_ffn_up_, total_B, FF, H);
             launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
-            ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
-                                       d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, total_B, H, FF);
         }
         mg_df2_conv_post_add_kernel<<<total_B, 256, 0, stream>>>(d_res_, d_dyn_, lw.ffn_conv_base, d_x_, total_B, H, conv_group_, K_per_slot);
         if (do_prof) {
@@ -2811,8 +2885,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 : ggml_q::launch_ggml_q4k_linear_q8_in(w_sel_hidden_.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                                                        d_sel_feat_, n_pred, selector_dim_, H, stream);
             if (!sh_ok) {
-                ggml_q::launch_ggml_linear(w_sel_hidden_.type, w_sel_hidden_.ptr, d_x_norm_, d_sel_feat_,
-                                           n_pred, selector_dim_, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                linear_f32(w_sel_hidden_, d_x_norm_, d_sel_feat_, n_pred, selector_dim_, H);
             }
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         } else if (w_sel_hidden_.type == 30u && n_pred <= 16 && (selector_dim_ & 15) == 0 && (H & 255) == 0) {
@@ -2826,8 +2899,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
                                                n_pred, selector_dim_, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
-            ggml_q::launch_ggml_linear(w_sel_hidden_.type, w_sel_hidden_.ptr, d_x_norm_, d_sel_feat_,
-                                       n_pred, selector_dim_, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            linear_f32(w_sel_hidden_, d_x_norm_, d_sel_feat_, n_pred, selector_dim_, H);
         }
 
         if (target_->is_exl3()) {

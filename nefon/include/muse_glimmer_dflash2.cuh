@@ -141,6 +141,8 @@ private:
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32(const std::string& name, size_t expected_elems);
+    void linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M, int N, int K);
+    void linear_bf16_in(const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M, int N, int K, __nv_bfloat16* y_bf16_scratch = nullptr);
     void run_draft_layers(int B_slots, int K_per_slot, int total_B, int past_len_hint, bool use_graph, bool compute_top2, bool lattice_only = false);
 
     GgufLoader gguf_;
