@@ -3176,7 +3176,8 @@ void launch_mg_gqa_attention(
                     M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
                 mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
-                    d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum);
+                    d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
+                    0, 0, nullptr, 0, 0, nullptr, out_i8_per128);
                 return;
             }
 #endif
@@ -3196,7 +3197,7 @@ void launch_mg_gqa_attention(
                         out_i8 ? (out_i8 + q_off) : nullptr,
                         out_scale ? (out_scale + (q_off >> 5)) : nullptr,
                         out_sum ? (out_sum + (q_off >> 5)) : nullptr,
-                        d_kv_logit_bias);
+                        d_kv_logit_bias, out_i8_per128);
                 }
                 return;
             }
