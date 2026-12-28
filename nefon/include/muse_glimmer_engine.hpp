@@ -351,6 +351,7 @@ private:
         bool is_q4k_t16 = false;
         bool is_q4k_t16_kmaj = false;
         bool is_q4k_uniform = false;
+        bool is_q3_u16  = false;
         bool is_iq_t32  = false;
     };
 

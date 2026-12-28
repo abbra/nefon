@@ -551,5 +551,49 @@ bool launch_ggml_u16_gate_up_silu_q8_prefill(
     int8_t* out_i8, float* out_scale, float* out_sum,
     int M, int N, int K, cudaStream_t stream);
 
+// ============================================================================
+// ALU-Free Zero-LUT Uniform 3-Bit (`Q3_U16`, 3.25 bpw, per-128 FP16 scales)
+// Tile layout: 16 rows x 256 cols = 1,664 bytes (kmaj 64-tile bands):
+//   Two symmetric 832B halves (h=0: cols 0..127, h=1: cols 128..255):
+//     [0..63]    16 x half2(ds, dm)
+//     [64..319]  16 x uint4 lo2_01 (2-bit low planes for groups 4h+0, 4h+1)
+//     [320..575] 16 x uint4 lo2_23 (2-bit low planes for groups 4h+2, 4h+3)
+//     [576..831] 16 x uint4 hi1_03 (1-bit high planes for groups 4h+0..3)
+// ============================================================================
+constexpr size_t kQ3U16TileBytes = 1664ULL;
+
+bool launch_ggml_q4k_to_q3_u16(
+    const void* src_q4k, void* dst_q3_u16,
+    int N, int K, cudaStream_t stream,
+    const float* d_col_imp = nullptr);
+
+bool launch_ggml_q3_u16_linear_q8_in(
+    const void* W_q3,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K,
+    cudaStream_t stream, bool x128 = false);
+
+bool launch_ggml_q3_u16_quad_q8_in(
+    const void* W0_q3, const void* W1_q3, const void* W2_q3, const void* W3_q3,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K,
+    cudaStream_t stream, bool x128 = false);
+
+bool launch_ggml_q3_u16_gate_up_silu_q8_in(
+    const void* W_gate_q3, const void* W_up_q3,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K,
+    cudaStream_t stream, bool x128 = false);
+
+void launch_ggml_q3_u16_linear_bf16_in(
+    const void* W_q3,
+    const __nv_bfloat16* x_bf16_buf, float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas,
+    cudaStream_t stream);
+
 } // namespace ggml_q
 } // namespace hf
