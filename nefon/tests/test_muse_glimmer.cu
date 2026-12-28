@@ -4980,6 +4980,8 @@ int main() {
         }
 
         // Verify deep verbatim chain grafting inside MuseDraftPlanner::build (reaches depth >= 10 even with uniform dummy neural lattice)
+        // Re-sync echo to history ending BEFORE anchor_tok=51 (matching live server invariant: echo holds tokens before anchor).
+        planner.echo.follow(hist.data(), hist.size());
         std::vector<int32_t> dummy_ids(15 * 16, 0);
         std::vector<float> dummy_scores(15 * 16 * 16, 0.0f);
         for (int r = 0; r < 15; ++r) {
@@ -5184,6 +5186,72 @@ int main() {
         cudaFree(d_xi8); cudaFree(d_xsc); cudaFree(d_xsum);
         cudaFree(d_xbf16); cudaFree(d_wbf16); cudaFree(d_ybf16); cudaFree(d_uflag);
         cublasDestroy(cublas34);
+    }
+
+    // 35. Track 5: Shared CorpusDraftIndex (workspace suffix index + fast-path + no cross-file bleed + clear preserves corpus)
+    {
+        auto corpus = std::make_shared<CorpusDraftIndex>();
+        std::vector<int64_t> file_a;
+        for (int i = 0; i < 40; ++i) file_a.push_back(1000 + i);
+        std::vector<int64_t> file_b;
+        for (int i = 0; i < 40; ++i) file_b.push_back(2000 + i);
+        corpus->add_tokens(file_a.data(), file_a.size());
+        corpus->add_tokens(file_b.data(), file_b.size());
+
+        MuseDraftPlanner planner;
+        planner.echo.set_corpus(corpus);
+        // Session history only has the 8-token prefix of file_a (NOT the continuation 1008..1039!)
+        std::vector<int64_t> sess = {1000, 1001, 1002, 1003, 1004, 1005, 1006};
+        planner.echo.follow(sess.data(), sess.size());
+
+        // Fast-path B=32 must match verbatim from corpus with 8-token lock (1000..1007 -> 1008..1038)
+        int64_t blk[32] = {};
+        if (!planner.echo.try_corpus_fastpath(1007, 32, blk, 16, 8) || blk[0] != 1007 || blk[1] != 1008 || blk[31] != 1038) {
+            std::fprintf(stderr, "FAIL: Test 35 corpus fast-path B=32 failed (blk[0..2]=%lld,%lld,%lld)\n",
+                         (long long)blk[0], (long long)blk[1], (long long)blk[2]);
+            return 1;
+        }
+        // Must NOT bleed across file boundary sentinel (-1) at end of file_a (1035..1039)
+        std::vector<int64_t> end_a = {1032, 1033, 1034, 1035, 1036, 1037, 1038};
+        planner.echo.follow(end_a.data(), end_a.size());
+        if (planner.echo.try_corpus_fastpath(1039, 16, blk, 4, 6)) {
+            std::fprintf(stderr, "FAIL: Test 35 corpus fast-path bled across file boundary\n");
+            return 1;
+        }
+        // Session clear() must preserve corpus_, and echo.ask() must fall back to corpus
+        planner.reset();
+        if (!planner.echo.corpus() || planner.echo.corpus()->num_files() != 2) {
+            std::fprintf(stderr, "FAIL: Test 35 reset() cleared shared corpus\n");
+            return 1;
+        }
+        std::vector<int64_t> sess_b = {2000, 2001, 2002, 2003, 2004, 2005};
+        planner.echo.follow(sess_b.data(), sess_b.size());
+        const auto cv = planner.echo.ask({});
+        if (cv.token != 2006 || cv.length < 6.0f || cv.share < 0.99f) {
+            std::fprintf(stderr, "FAIL: Test 35 corpus echo.ask failed (tok=%d len=%.1f share=%.2f)\n",
+                         cv.token, cv.length, cv.share);
+            return 1;
+        }
+        // Tree builder must graft deep corpus chain (depth >= 10) even with dummy neural lattice
+        std::vector<int32_t> dummy_ids(15 * 16, 0);
+        std::vector<float> dummy_scores(15 * 16 * 16, 0.0f);
+        for (int r = 0; r < 15; ++r) {
+            for (int k = 0; k < 16; ++k) dummy_ids[r * 16 + k] = 9000 + r * 16 + k;
+        }
+        uint64_t rng35 = 3501ULL;
+        const auto tree = planner.build(2006, dummy_ids.data(), dummy_scores.data(), 0.196116f, 0.0, 16, rng35);
+        int depth = 0, cur = 0;
+        for (int k = 0; k < 14; ++k) {
+            int nxt = tree.find_child(cur, 2007 + k);
+            if (nxt < 0) break;
+            cur = nxt;
+            depth = tree.nodes[size_t(cur)].depth;
+        }
+        if (depth < 10) {
+            std::fprintf(stderr, "FAIL: Test 35 corpus tree graft reached only depth=%d (< 10)\n", depth);
+            return 1;
+        }
+        std::printf("[test_muse_glimmer] 35 Track5 CorpusDraftIndex (B=32 fastpath, no cross-file bleed, tree depth=%d): OK\n", depth);
     }
 
     cudaStreamDestroy(stream);

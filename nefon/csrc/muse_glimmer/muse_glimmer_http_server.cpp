@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <httplib.h>
 #include <json.hpp>
 #include <numeric>
@@ -790,6 +792,104 @@ struct MuseGlimmerHttpServer::BatchRequest {
     bool done = false;
 };
 
+std::shared_ptr<const CorpusDraftIndex> build_workspace_draft_corpus(
+    const std::string& path_spec,
+    const MuseGlimmerTokenizer& tok)
+{
+    if (path_spec.empty()) return nullptr;
+    namespace fs = std::filesystem;
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t max_tokens = 2000000;
+    if (const char* env_mt = std::getenv("NEFON_DRAFT_CORPUS_MAX_TOKENS"); env_mt && env_mt[0] != '\0') {
+        const long long v = std::atoll(env_mt);
+        if (v >= 1024) max_tokens = static_cast<size_t>(v);
+    }
+    constexpr size_t kMaxFileBytes = 256ULL * 1024ULL;
+    auto is_skip_dir = [](const std::string& name) -> bool {
+        return name == ".git" || name == "node_modules" || name == "__pycache__" ||
+               name == "target" || name == "models" || name == ".cache" || name == ".venv" ||
+               name == "venv" || name.rfind("build", 0) == 0 || name == "dist" || name == ".idea";
+    };
+    auto is_text_ext = [](const fs::path& p) -> bool {
+        const std::string ext = p.extension().string();
+        if (ext.empty()) {
+            const std::string fn = p.filename().string();
+            return fn == "Makefile" || fn == "CMakeLists.txt" || fn == "Dockerfile" || fn == "LICENSE";
+        }
+        static const char* const kExts[] = {
+            ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", ".hip",
+            ".py", ".rs", ".go", ".js", ".ts", ".tsx", ".jsx", ".java", ".kt", ".swift", ".rb",
+            ".sh", ".bash", ".zsh", ".cmake", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+            ".md", ".txt", ".sql", ".html", ".css", ".xml", ".proto", ".jinja", ".sculta"
+        };
+        for (const char* e : kExts) {
+            if (ext == e) return true;
+        }
+        return false;
+    };
+
+    auto idx = std::make_shared<CorpusDraftIndex>();
+    auto ingest_file = [&](const fs::path& fp) {
+        if (idx->num_tokens() >= max_tokens) return;
+        std::error_code ec;
+        const auto fsz = fs::file_size(fp, ec);
+        if (ec || fsz < 16 || fsz > kMaxFileBytes) return;
+        std::ifstream ifs(fp, std::ios::binary);
+        if (!ifs) return;
+        std::string content(static_cast<size_t>(fsz), '\0');
+        ifs.read(content.data(), static_cast<std::streamsize>(fsz));
+        const size_t got = static_cast<size_t>(ifs.gcount());
+        content.resize(got);
+        if (content.find('\0') != std::string::npos) return; // skip binary
+        std::vector<int64_t> ids = tok.encode(content, false);
+        if (ids.size() >= 4) {
+            if (idx->num_tokens() + ids.size() > max_tokens) {
+                ids.resize(max_tokens - idx->num_tokens());
+            }
+            if (ids.size() >= 4) idx->add_tokens(ids.data(), ids.size());
+        }
+    };
+
+    size_t pos = 0;
+    while (pos <= path_spec.size()) {
+        size_t comma = path_spec.find(',', pos);
+        if (comma == std::string::npos) comma = path_spec.size();
+        std::string item = path_spec.substr(pos, comma - pos);
+        pos = comma + 1;
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+        if (item.empty()) continue;
+
+        std::error_code ec;
+        fs::path root(item);
+        if (!fs::exists(root, ec)) continue;
+        if (fs::is_regular_file(root, ec)) {
+            ingest_file(root);
+        } else if (fs::is_directory(root, ec)) {
+            fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+            fs::recursive_directory_iterator end;
+            for (; it != end && !ec && idx->num_tokens() < max_tokens; it.increment(ec)) {
+                const auto& entry = *it;
+                std::error_code e2;
+                if (entry.is_directory(e2)) {
+                    if (is_skip_dir(entry.path().filename().string())) {
+                        it.disable_recursion_pending();
+                    }
+                    continue;
+                }
+                if (entry.is_regular_file(e2) && is_text_ext(entry.path())) {
+                    ingest_file(entry.path());
+                }
+            }
+        }
+    }
+    if (idx->empty()) return nullptr;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[MuseGlimmerHttpServer] Indexed draft corpus '%s' (%zu files, %zu tokens in %.1f ms)\n",
+                 path_spec.c_str(), idx->num_files(), idx->num_tokens(), ms);
+    return idx;
+}
+
 MuseGlimmerHttpServer::MuseGlimmerHttpServer(
     MuseGlimmerEngine& engine,
     const MuseGlimmerTokenizer& tokenizer,
@@ -800,6 +900,18 @@ MuseGlimmerHttpServer::MuseGlimmerHttpServer(
     : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash), mtp1_(mtp1), vision_(vision)
 {
     svr_ = std::make_unique<httplib::Server>();
+    std::string corpus_path = cfg_.draft_corpus_path;
+    if (corpus_path.empty()) {
+        if (const char* env_dc = std::getenv("NEFON_DRAFT_CORPUS"); env_dc && env_dc[0] != '\0') {
+            corpus_path = env_dc;
+        }
+    }
+    if (!corpus_path.empty()) {
+        draft_corpus_ = build_workspace_draft_corpus(corpus_path, tok_);
+        if (draft_corpus_) {
+            solo_planner_.echo.set_corpus(draft_corpus_);
+        }
+    }
     if (engine_.max_batch_slots() > 1) {
         batch_thread_ = std::thread(&MuseGlimmerHttpServer::batch_loop, this);
     }
@@ -1012,6 +1124,9 @@ void MuseGlimmerHttpServer::batch_loop() {
         int mtp_hidden_row = -1;
     };
     std::vector<ActiveSlot> slots(static_cast<size_t>(max_slots));
+    if (draft_corpus_) {
+        for (auto& sl : slots) sl.planner.echo.set_corpus(draft_corpus_);
+    }
     std::vector<float> logits_single(static_cast<size_t>(vocab_size));
     std::vector<float> logits_batch(static_cast<size_t>(max_slots) * static_cast<size_t>(vocab_size));
     std::vector<int32_t> batch_topk_ids(32ULL * 64ULL);
@@ -2663,6 +2778,20 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 verify_B = B_df2;
                             }
                         }
+                        if (!ngram_hit && draft_corpus_ && df2_greedy) {
+                            if (as.planner_rid != as.req->rid && as.req->prompt_ids != nullptr) {
+                                as.planner.echo.follow(as.req->prompt_ids->data(), as.req->prompt_ids->size());
+                                for (int64_t gt : as.req->res.gen_ids) as.planner.echo.push_token(gt);
+                                as.planner_rid = as.req->rid;
+                            }
+                            if (want_ngram_b32 && as.planner.echo.try_corpus_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, /*min_match=*/8)) {
+                                ngram_hit = true;
+                                verify_B = 32;
+                            } else if (as.planner.echo.try_corpus_fastpath(as.next_tok, B_df2, draft_block, /*min_avail=*/8, /*min_match=*/6)) {
+                                ngram_hit = true;
+                                verify_B = B_df2;
+                            }
+                        }
                         const bool can_tree = (B_df2 == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
                                               (use_df2_dyn_tree && dflash_->has_selector() ? kvarn_fits_8 : kvarn_fits_16);
                         bool used_dyn_tree = false;
@@ -4183,7 +4312,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             ngram.follow(prompt_ids.data(), prompt_ids.size());
         }
         MuseDraftPlanner& planner = solo_planner_;
-        if (use_dyn_tree) {
+        if (use_dyn_tree || draft_corpus_) {
             planner.echo.follow(prompt_ids.data(), prompt_ids.size());
         }
         double dbg_draft_ms = 0.0, dbg_verify_ms = 0.0, dbg_accept_ms = 0.0;
@@ -4225,6 +4354,15 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                     ngram_hit = true;
                     verify_B = 32;
                 } else if (ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8, 4)) {
+                    ngram_hit = true;
+                    verify_B = B;
+                }
+            }
+            if (!ngram_hit && draft_corpus_ && greedy) {
+                if (want_ngram_b32 && planner.echo.try_corpus_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, /*min_match=*/8)) {
+                    ngram_hit = true;
+                    verify_B = 32;
+                } else if (planner.echo.try_corpus_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8, /*min_match=*/6)) {
                     ngram_hit = true;
                     verify_B = B;
                 }

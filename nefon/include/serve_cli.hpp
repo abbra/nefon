@@ -506,6 +506,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.hc_quant = q;
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
+        else if (a == "--draft-corpus") opt.scfg.draft_corpus_path = next();
         else if (a == "--mtp1-model") opt.mtp1_model_path = next();
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
@@ -644,7 +645,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..32>] [--moe-ram-gib <GiB>] "
                 "[--vram-experts <0..256>] [--hot-experts <path>] "
-                "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
+                "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--draft-corpus <dir>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
                 "       Offline exact FP32 logit / PPL evaluation: [--eval-logits <prompts.jsonl> --out <logits.bin> [--eval-logits-topk <0=full|1024>] [--eval-ppl]]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search] [--ext-tools <script>]\n"

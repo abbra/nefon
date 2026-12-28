@@ -247,6 +247,7 @@ private:
     std::chrono::steady_clock::time_point active_start_{};
     hf::NgramDraftMatcher solo_ngram_;
     MuseDraftPlanner solo_planner_;
+    std::shared_ptr<const CorpusDraftIndex> draft_corpus_;
 };
 
 } // namespace muse_glimmer

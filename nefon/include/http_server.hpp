@@ -42,6 +42,7 @@ struct ServerConfig {
     // placeholder tokens through a text-only model.
     bool vision_enabled = true;
     bool ngram_draft = true;                // --no-ngram-draft: prompt-lookup drafting off (bit-reproducible greedy)
+    std::string draft_corpus_path;          // --draft-corpus <dir_or_file>: workspace suffix-index corpus for zero-KL drafting
     int vision_max_attachments = 16;       // --vision-max-attachments (per request)
     bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
     bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths

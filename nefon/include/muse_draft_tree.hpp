@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -11,7 +12,197 @@
 namespace hf {
 namespace muse_glimmer {
 
-// Suffix-match echo predictor over prompt + generated tokens.
+struct MuseDraftEchoVote {
+    int32_t token  = -1;
+    float share    = 0.0f;
+    int32_t token2 = -1;
+    float share2   = 0.0f;
+    float length   = 0.0f;
+    float count    = 0.0f;
+};
+
+// Shared, immutable workspace/repo-wide suffix index for zero-KL speculative drafting.
+// Indexes tokenized source files separated by sentinel `-1` (preventing cross-file bleed)
+// into a bounded 4-gram table (`places4_`). Safe to share concurrently across all sessions.
+class CorpusDraftIndex {
+public:
+    static constexpr int kReach = 32;
+    static constexpr int kMaxHitsPerQuad = 32;
+
+    static uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = static_cast<uint32_t>(a);
+        h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(b);
+        h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(c);
+        h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(d);
+        h ^= h >> 30;
+        return h;
+    }
+
+    void clear() {
+        tokens_.clear();
+        places4_.clear();
+        num_files_ = 0;
+    }
+
+    void add_tokens(const int64_t* ids, size_t n) {
+        if (ids == nullptr || n < 4) return;
+        const size_t base = tokens_.size();
+        tokens_.reserve(base + n + 1);
+        for (size_t i = 0; i < n; ++i) {
+            tokens_.push_back(static_cast<int32_t>(ids[i]));
+        }
+        tokens_.push_back(-1); // file boundary sentinel
+        for (size_t i = base + 3; i < base + n; ++i) {
+            auto& vec = places4_[quad_key(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], tokens_[i])];
+            if (static_cast<int>(vec.size()) < kMaxHitsPerQuad) {
+                vec.push_back(static_cast<int32_t>(i));
+            }
+        }
+        ++num_files_;
+    }
+
+    bool empty() const { return tokens_.empty(); }
+    size_t num_tokens() const { return tokens_.size(); }
+    size_t num_files() const { return num_files_; }
+
+    MuseDraftEchoVote ask(const int32_t* tail, int tail_len) const {
+        MuseDraftEchoVote out;
+        if (tail == nullptr || tail_len < 4 || tokens_.empty()) return out;
+        const auto it = places4_.find(quad_key(
+            tail[tail_len - 4], tail[tail_len - 3], tail[tail_len - 2], tail[tail_len - 1]));
+        if (it == places4_.end()) return out;
+
+        const int cn = static_cast<int>(tokens_.size());
+        std::array<std::pair<int32_t, float>, 16> votes{};
+        int n_votes = 0;
+        float weight_sum = 0.0f;
+        int n_used = 0;
+
+        for (int at : it->second) {
+            if (at + 1 >= cn || at < 3) continue;
+            const int32_t next_tok = tokens_[size_t(at + 1)];
+            if (next_tok < 0) continue; // file boundary
+            bool ok = true;
+            for (int k = 0; k < 4; ++k) {
+                if (tokens_[size_t(at - k)] != tail[tail_len - 1 - k]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            int len = 4;
+            const int max_len = std::min({kReach, tail_len, at + 1});
+            while (len < max_len) {
+                const int32_t ct = tokens_[size_t(at - len)];
+                if (ct < 0 || ct != tail[tail_len - 1 - len]) break;
+                ++len;
+            }
+            const float w = static_cast<float>(len * len);
+            int slot = -1;
+            for (int v = 0; v < n_votes; ++v) {
+                if (votes[size_t(v)].first == next_tok) { slot = v; break; }
+            }
+            if (slot >= 0) {
+                votes[size_t(slot)].second += w;
+            } else if (n_votes < 16) {
+                votes[size_t(n_votes++)] = {next_tok, w};
+            }
+            weight_sum += w;
+            if (static_cast<float>(len) > out.length) out.length = static_cast<float>(len);
+            ++n_used;
+            out.count = static_cast<float>(n_used);
+        }
+
+        if (weight_sum > 0.0f) {
+            float best_w = 0.0f, second_w = 0.0f;
+            for (int v = 0; v < n_votes; ++v) {
+                const float w = votes[size_t(v)].second;
+                if (w > best_w) {
+                    second_w = best_w;
+                    out.token2 = out.token;
+                    best_w = w;
+                    out.token = votes[size_t(v)].first;
+                } else if (w > second_w) {
+                    second_w = w;
+                    out.token2 = votes[size_t(v)].first;
+                }
+            }
+            out.share = best_w / weight_sum;
+            out.share2 = (out.token2 >= 0) ? (second_w / weight_sum) : 0.0f;
+        }
+        return out;
+    }
+
+    // Fast-path linear chain draft when the tail suffix `(ctx..., anchor_tok)` has a strong
+    // verbatim match (>= min_match) in the workspace corpus with >= min_avail following tokens.
+    bool try_match_fastpath(
+        const int32_t* ctx, int ctx_len, int64_t anchor_tok,
+        int B, int64_t* out_block, int min_avail = 8, int min_match = 6) const
+    {
+        if (tokens_.empty() || out_block == nullptr || B < 2 || ctx == nullptr) return false;
+        const int total = ctx_len + 1;
+        if (total < std::max(4, min_match)) return false;
+        const int32_t a32 = static_cast<int32_t>(anchor_tok);
+        auto tail_at = [&](int back) -> int32_t {
+            return (back == 0) ? a32 : ctx[ctx_len - back];
+        };
+        const auto it = places4_.find(quad_key(tail_at(3), tail_at(2), tail_at(1), tail_at(0)));
+        if (it == places4_.end()) return false;
+
+        const int cn = static_cast<int>(tokens_.size());
+        int best_at = -1;
+        int best_len = 0;
+        int best_avail = 0;
+        float best_w = 0.0f;
+        float tot_w = 0.0f;
+        int32_t best_next = -1;
+
+        for (int at : it->second) {
+            if (at + 1 >= cn || at < min_match - 1) continue;
+            if (tokens_[size_t(at + 1)] < 0) continue;
+            int len = 0;
+            const int max_len = std::min({kReach, total, at + 1});
+            while (len < max_len) {
+                const int32_t ct = tokens_[size_t(at - len)];
+                if (ct < 0 || ct != tail_at(len)) break;
+                ++len;
+            }
+            if (len < min_match) continue;
+            int avail = 0;
+            while (avail < B - 1 && at + 1 + avail < cn && tokens_[size_t(at + 1 + avail)] >= 0) {
+                ++avail;
+            }
+            if (avail < min_avail) continue;
+            const float w = static_cast<float>(len * len);
+            tot_w += w;
+            if (len > best_len || (len == best_len && avail > best_avail)) {
+                best_len = len;
+                best_at = at;
+                best_avail = avail;
+                best_next = tokens_[size_t(at + 1)];
+                best_w = w;
+            } else if (tokens_[size_t(at + 1)] == best_next) {
+                best_w += w;
+            }
+        }
+        if (best_at < 0) return false;
+        // Require either a long verbatim lock (>= 8 tok) or >= 90% agreement across corpus hits
+        const float share = (tot_w > 0.0f) ? (best_w / tot_w) : 0.0f;
+        if (best_len < 8 && share < 0.90f) return false;
+
+        out_block[0] = anchor_tok;
+        for (int j = 0; j < B - 1; ++j) {
+            out_block[j + 1] = (j < best_avail)
+                ? static_cast<int64_t>(tokens_[size_t(best_at + 1 + j)])
+                : anchor_tok;
+        }
+        return true;
+    }
+
+private:
+    std::vector<int32_t> tokens_;
+    std::unordered_map<uint64_t, std::vector<int32_t>> places4_;
+    size_t num_files_ = 0;
+};
+
+// Suffix-match echo predictor over prompt + generated tokens (plus optional shared workspace corpus).
 // Indexes every bigram (tok[i-1], tok[i]) -> positions i and votes for tok[i+1]
 // weighted by match_len^2, recovering exact code/edit/JSON repetitions even if
 // the neural drafter misses them.
@@ -20,14 +211,17 @@ public:
     static constexpr int kReach = 24;
     static constexpr int kMaxHitsPerBigram = 64;
 
-    struct Vote {
-        int32_t token  = -1;
-        float share    = 0.0f;
-        int32_t token2 = -1;
-        float share2   = 0.0f;
-        float length   = 0.0f;
-        float count    = 0.0f;
-    };
+    using Vote = MuseDraftEchoVote;
+
+    void set_corpus(std::shared_ptr<const CorpusDraftIndex> corpus) {
+        corpus_ = std::move(corpus);
+    }
+    const std::shared_ptr<const CorpusDraftIndex>& corpus() const { return corpus_; }
+
+    bool try_corpus_fastpath(int64_t anchor_tok, int B, int64_t* out_block, int min_avail = 8, int min_match = 6) const {
+        if (!corpus_ || corpus_->empty()) return false;
+        return corpus_->try_match_fastpath(text_.data(), static_cast<int>(text_.size()), anchor_tok, B, out_block, min_avail, min_match);
+    }
 
     void clear() {
         places_.clear();
@@ -146,9 +340,20 @@ public:
             const auto it4 = places4_.find(quad_key(word(total - 4), word(total - 3), word(total - 2), word(total - 1)));
             if (it4 != places4_.end()) {
                 scan_hits(it4->second, 4, best);
-                if (best.token >= 0) return best;
             }
         }
+        if (corpus_ && !corpus_->empty() && total >= 4 && best.length < 8.0f) {
+            const int tail_n = std::min(total, CorpusDraftIndex::kReach);
+            std::array<int32_t, CorpusDraftIndex::kReach> tail_buf{};
+            for (int k = 0; k < tail_n; ++k) {
+                tail_buf[size_t(k)] = word(total - tail_n + k);
+            }
+            const Vote cv = corpus_->ask(tail_buf.data(), tail_n);
+            if (cv.token >= 0 && (best.token < 0 || cv.length > best.length + 1.0f)) {
+                return cv;
+            }
+        }
+        if (best.token >= 0) return best;
         const auto it = places_.find(pair_key(word(total - 2), word(total - 1)));
         if (it == places_.end()) return best;
         scan_hits(it->second, 2, best);
@@ -161,17 +366,13 @@ private:
                static_cast<uint64_t>(static_cast<uint32_t>(b));
     }
     static uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) {
-        uint64_t h = static_cast<uint32_t>(a);
-        h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(b);
-        h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(c);
-        h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(d);
-        h ^= h >> 30;
-        return h;
+        return CorpusDraftIndex::quad_key(a, b, c, d);
     }
 
     std::unordered_map<uint64_t, std::vector<int32_t>> places_;
     std::unordered_map<uint64_t, std::vector<int32_t>> places4_;
     std::vector<int32_t> text_;
+    std::shared_ptr<const CorpusDraftIndex> corpus_;
 };
 
 struct MuseDraftTreeNode {
@@ -433,8 +634,8 @@ public:
             b.reach = reach;
             if (parent >= 0) {
                 b.words = branches[size_t(parent)].words;
-                b.words.push_back(tok);
             }
+            b.words.push_back(tok);
             if (node.depth < kRows) {
                 weigh_branch(b, node.depth, before_idx);
                 refresh_offer(b);
