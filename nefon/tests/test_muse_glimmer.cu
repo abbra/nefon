@@ -4,6 +4,7 @@
 #include "muse_glimmer_disk_spill.hpp"
 #include "muse_glimmer_kernels.cuh"
 #include "muse_glimmer_mtp1.cuh"
+#include "ngram_draft_matcher.hpp"
 #include "ggml_quants.cuh"
 
 #include <algorithm>
@@ -4617,6 +4618,340 @@ int main() {
             std::fprintf(stderr, "FAIL: Test 40b parity failed\n");
             return 1;
         }
+    }
+
+    // 29. Phase 2 BM=32 parity: Q4_K T16/U16/X128 (linear, quad, gate_up_silu), 32-node tree attn, overlapping-slot compaction
+    {
+        // 29a: Q4_K T16/U16/X128 M=24 & M=32 parity vs M=16/M=8 slices
+        if (ggml_q::has_fused_moe_wmma()) {
+            const int N = 128, K = 512;
+            const int n_sb = K / 256;
+            const size_t q4k_bytes = size_t(N) * size_t(n_sb) * 144ULL;
+            const size_t t16_bytes = size_t(N / 16) * size_t(n_sb) * 2304ULL;
+            const size_t u16_bytes = size_t(N / 16) * size_t(n_sb) * 2176ULL;
+            auto make_q4k_host = [&](uint32_t seed, bool uniform) {
+                std::mt19937 rng(seed);
+                std::vector<uint8_t> buf(q4k_bytes, 0);
+                for (int r = 0; r < N; ++r) {
+                    for (int sb = 0; sb < n_sb; ++sb) {
+                        uint8_t* p = buf.data() + (size_t(r) * size_t(n_sb) + size_t(sb)) * 144ULL;
+                        __half d_h = __float2half(0.02f + 0.005f * float((r + sb) % 5));
+                        __half dm_h = __float2half(0.01f + 0.003f * float((r + 2 * sb) % 4));
+                        std::memcpy(p + 0, &d_h, 2);
+                        std::memcpy(p + 2, &dm_h, 2);
+                        if (uniform) {
+                            // Uniform sc=4, m=2 across all 8 sub-blocks
+                            const uint8_t sc = 4, mn = 2;
+                            for (int i = 0; i < 4; ++i) p[4 + i] = sc;
+                            for (int i = 0; i < 4; ++i) p[8 + i] = mn;
+                            for (int i = 0; i < 4; ++i) p[12 + i] = uint8_t(sc | (mn << 4));
+                        } else {
+                            for (int i = 0; i < 12; ++i) p[4 + i] = uint8_t(rng() & 0x3F);
+                        }
+                        for (int i = 0; i < 128; ++i) p[16 + i] = uint8_t(rng() & 0xFF);
+                    }
+                }
+                return buf;
+            };
+
+            auto hw0 = make_q4k_host(2901, true);
+            auto hw1 = make_q4k_host(2902, true);
+            auto hw_nu = make_q4k_host(2903, false);
+
+            void *dw0_q4k = nullptr, *dw1_q4k = nullptr, *dwnu_q4k = nullptr;
+            void *dw0_u16 = nullptr, *dw1_u16 = nullptr, *dwnu_t16 = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dw0_q4k, q4k_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dw1_q4k, q4k_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dwnu_q4k, q4k_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dw0_u16, u16_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dw1_u16, u16_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dwnu_t16, t16_bytes));
+            HF_CUDA_CHECK(cudaMemcpy(dw0_q4k, hw0.data(), q4k_bytes, cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dw1_q4k, hw1.data(), q4k_bytes, cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dwnu_q4k, hw_nu.data(), q4k_bytes, cudaMemcpyHostToDevice));
+
+            if (!ggml_q::launch_ggml_q4k_repack_t16(dw0_q4k, dw0_u16, N, K, stream, true, true) ||
+                !ggml_q::launch_ggml_q4k_repack_t16(dw1_q4k, dw1_u16, N, K, stream, true, true) ||
+                !ggml_q::launch_ggml_q4k_repack_t16(dwnu_q4k, dwnu_t16, N, K, stream, true, false)) {
+                std::fprintf(stderr, "FAIL: Test 29a repack_t16 failed!\n");
+                return 1;
+            }
+
+            const int M = 32;
+            const int n_blk_k = K / 32;
+            const int n_blk_n = N / 32;
+            std::mt19937 rngx(2910);
+            std::uniform_real_distribution<float> udx(-1.0f, 1.0f);
+            std::vector<float> hx(size_t(M) * K);
+            for (auto& v : hx) v = udx(rngx);
+
+            float *dx = nullptr, *dx_sc = nullptr, *dx_sm = nullptr;
+            int8_t *dx_i8 = nullptr, *dy_i8 = nullptr, *dy_i8_ref = nullptr;
+            float *dy_sc = nullptr, *dy_sm = nullptr, *dy_sc_ref = nullptr, *dy_sm_ref = nullptr;
+            float *dy0 = nullptr, *dy1 = nullptr, *dy_ref = nullptr, *dy_nu = nullptr, *dy_nu_ref = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dx_i8, size_t(M) * K * sizeof(int8_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dx_sc, size_t(M) * n_blk_k * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dx_sm, size_t(M) * n_blk_k * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_i8, size_t(M) * N * sizeof(int8_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_sc, size_t(M) * n_blk_n * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_sm, size_t(M) * n_blk_n * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_i8_ref, size_t(M) * N * sizeof(int8_t)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_sc_ref, size_t(M) * n_blk_n * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_sm_ref, size_t(M) * n_blk_n * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy0, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy1, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_ref, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_nu, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_nu_ref, size_t(M) * N * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            // Test M=24 and M=32
+            for (int cur_m : {24, 32}) {
+                // Uniform + X128 linear, quad, and gate_up_silu
+                launch_mg_f32_to_i8(dx, dx_i8, dx_sc, dx_sm, cur_m, K, stream, true);
+                bool ok = ggml_q::launch_ggml_q4k_t16_linear_q8_in(dw0_u16, dx_i8, dx_sc, dx_sm, dy0, cur_m, N, K, stream, true, true, true);
+                ok = ok && ggml_q::launch_ggml_q4k_t16_linear_q8_in(dw0_u16, dx_i8, dx_sc, dx_sm, dy_ref, 16, N, K, stream, true, true, true);
+                ok = ok && ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                    dw0_u16, dx_i8 + 16 * K, dx_sc + 16 * n_blk_k, dx_sm + 16 * n_blk_k,
+                    dy_ref + 16 * N, cur_m - 16, N, K, stream, true, true, true);
+
+                // Quad (2 outputs)
+                ok = ok && ggml_q::launch_ggml_q4k_t16_quad_q8_in(
+                    dw0_u16, dw1_u16, nullptr, nullptr, dx_i8, dx_sc, dx_sm,
+                    dy1, dy_nu, nullptr, nullptr, cur_m, N, N, 0, 0, K, stream, true, true, true);
+
+                // Fused gate_up_silu
+                ok = ok && ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                    dw0_u16, dw1_u16, dx_i8, dx_sc, dx_sm, dy_i8, dy_sc, dy_sm, cur_m, N, K, stream, true, true, true);
+                ok = ok && ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                    dw0_u16, dw1_u16, dx_i8, dx_sc, dx_sm, dy_i8_ref, dy_sc_ref, dy_sm_ref, 16, N, K, stream, true, true, true);
+                ok = ok && ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                    dw0_u16, dw1_u16, dx_i8 + 16 * K, dx_sc + 16 * n_blk_k, dx_sm + 16 * n_blk_k,
+                    dy_i8_ref + 16 * N, dy_sc_ref + 16 * n_blk_n, dy_sm_ref + 16 * n_blk_n,
+                    cur_m - 16, N, K, stream, true, true, true);
+                if (!ok) {
+                    std::fprintf(stderr, "FAIL: Test 29a BM=%d kernel launch returned false!\n", cur_m);
+                    return 1;
+                }
+
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> h0(size_t(cur_m) * N), h1(size_t(cur_m) * N), href(size_t(cur_m) * N);
+                std::vector<int8_t> hgi(size_t(cur_m) * N), hgi_ref(size_t(cur_m) * N);
+                std::vector<float> hgsc(size_t(cur_m) * n_blk_n), hgsc_ref(size_t(cur_m) * n_blk_n);
+                HF_CUDA_CHECK(cudaMemcpy(h0.data(), dy0, h0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(h1.data(), dy1, h1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(href.data(), dy_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hgi.data(), dy_i8, hgi.size() * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hgi_ref.data(), dy_i8_ref, hgi_ref.size() * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hgsc.data(), dy_sc, hgsc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hgsc_ref.data(), dy_sc_ref, hgsc_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                float lin_err = 0.0f, quad_err = 0.0f, gu_err = 0.0f;
+                for (size_t i = 0; i < h0.size(); ++i) {
+                    lin_err = std::max(lin_err, std::fabs(h0[i] - href[i]));
+                    quad_err = std::max(quad_err, std::fabs(h1[i] - href[i]));
+                    const size_t b = i / 32;
+                    gu_err = std::max(gu_err, std::fabs(float(hgi[i]) * hgsc[b] - float(hgi_ref[i]) * hgsc_ref[b]));
+                }
+
+                // Non-uniform Q4K_T16 (x128=false)
+                launch_mg_f32_to_i8(dx, dx_i8, dx_sc, dx_sm, cur_m, K, stream, false);
+                bool ok_nu = ggml_q::launch_ggml_q4k_t16_linear_q8_in(dwnu_t16, dx_i8, dx_sc, dx_sm, dy_nu, cur_m, N, K, stream, true, false, false);
+                ok_nu = ok_nu && ggml_q::launch_ggml_q4k_t16_linear_q8_in(dwnu_t16, dx_i8, dx_sc, dx_sm, dy_nu_ref, 16, N, K, stream, true, false, false);
+                ok_nu = ok_nu && ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                    dwnu_t16, dx_i8 + 16 * K, dx_sc + 16 * n_blk_k, dx_sm + 16 * n_blk_k,
+                    dy_nu_ref + 16 * N, cur_m - 16, N, K, stream, true, false, false);
+                if (!ok_nu) {
+                    std::fprintf(stderr, "FAIL: Test 29a BM=%d non-uniform launch returned false!\n", cur_m);
+                    return 1;
+                }
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                HF_CUDA_CHECK(cudaMemcpy(h0.data(), dy_nu, h0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(href.data(), dy_nu_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                float nu_err = 0.0f;
+                for (size_t i = 0; i < h0.size(); ++i) nu_err = std::max(nu_err, std::fabs(h0[i] - href[i]));
+
+                std::printf("[test_muse_glimmer] 29a BM=%d Q4K_T16/U16/X128 parity: lin=%.2e quad=%.2e gu=%.2e nonunif=%.2e\n",
+                            cur_m, lin_err, quad_err, gu_err, nu_err);
+                if (lin_err > 1e-4f || quad_err > 1e-4f || gu_err > 1e-4f || nu_err > 1e-4f) {
+                    std::fprintf(stderr, "FAIL: Test 29a BM=%d parity mismatch!\n", cur_m);
+                    return 1;
+                }
+            }
+
+            cudaFree(dw0_q4k); cudaFree(dw1_q4k); cudaFree(dwnu_q4k);
+            cudaFree(dw0_u16); cudaFree(dw1_u16); cudaFree(dwnu_t16);
+            cudaFree(dx); cudaFree(dx_i8); cudaFree(dx_sc); cudaFree(dx_sm);
+            cudaFree(dy_i8); cudaFree(dy_sc); cudaFree(dy_sm);
+            cudaFree(dy_i8_ref); cudaFree(dy_sc_ref); cudaFree(dy_sm_ref);
+            cudaFree(dy0); cudaFree(dy1); cudaFree(dy_ref); cudaFree(dy_nu); cudaFree(dy_nu_ref);
+        }
+
+        // 29b & 29c: 32-node tree attention + race-free overlapping-slot KV & taps compaction
+        {
+            const int HQ = 32, HKV = 2, D = 128, QD = HQ * D, KVD = HKV * D;
+            const int past = 160, M = 32, cap = 512;
+            uint32_t hmask[32] = {};
+            int32_t hdepth[32] = {};
+            // Build a 32-node tree: main chain 0->1->...->15, alt chain 0->1->2->3->4->25 (depth 5, mirrors node 5!)
+            for (int i = 0; i < 16; ++i) {
+                hmask[i] = (i == 0) ? 1u : (hmask[i - 1] | (1u << uint32_t(i)));
+                hdepth[i] = i;
+            }
+            for (int i = 16; i < 32; ++i) {
+                hmask[i] = hmask[4] | (1u << uint32_t(i));
+                hdepth[i] = 5;
+            }
+
+            std::mt19937 rngt(2932);
+            std::uniform_real_distribution<float> udt(-0.5f, 0.5f);
+            std::vector<float> hq(size_t(M) * QD);
+            std::vector<__half> hk(size_t(cap) * KVD, __float2half(0.0f));
+            std::vector<__half> hv(size_t(cap) * KVD, __float2half(0.0f));
+            for (auto& v : hq) v = udt(rngt);
+            for (int t = 0; t < past + M; ++t) {
+                for (int d = 0; d < KVD; ++d) {
+                    hk[size_t(t) * KVD + size_t(d)] = __float2half(udt(rngt));
+                    hv[size_t(t) * KVD + size_t(d)] = __float2half(udt(rngt));
+                }
+            }
+            // Mirror node 5's Q/K/V into node 25 so node 25 must produce identical attention output to node 5!
+            std::copy(hq.begin() + 5 * QD, hq.begin() + 6 * QD, hq.begin() + 25 * QD);
+            std::copy(hk.begin() + (past + 5) * KVD, hk.begin() + (past + 6) * KVD, hk.begin() + (past + 25) * KVD);
+            std::copy(hv.begin() + (past + 5) * KVD, hv.begin() + (past + 6) * KVD, hv.begin() + (past + 25) * KVD);
+
+            float *dq = nullptr, *dout = nullptr, *dpart = nullptr, *dtaps = nullptr;
+            __half *dk = nullptr, *dv = nullptr;
+            uint32_t* dmask = nullptr;
+            int32_t *ddepth = nullptr, *dslots = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dk, hk.size() * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dv, hv.size() * sizeof(__half)));
+            HF_CUDA_CHECK(cudaMalloc(&dout, size_t(M) * QD * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dpart, 32ULL * HQ * 32ULL * (D + 2) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dmask, sizeof(hmask)));
+            HF_CUDA_CHECK(cudaMalloc(&ddepth, sizeof(hdepth)));
+            HF_CUDA_CHECK(cudaMalloc(&dslots, 6 * sizeof(int32_t)));
+            const int H_tap = 256;
+            HF_CUDA_CHECK(cudaMalloc(&dtaps, 5ULL * size_t(M) * size_t(H_tap) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dmask, hmask, sizeof(hmask), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(ddepth, hdepth, sizeof(hdepth), cudaMemcpyHostToDevice));
+
+            launch_mg_gqa_attention(dq, dk, dv, dout, past, M, HQ, HKV, D, 2048, cap, stream,
+                                    nullptr, dpart, nullptr, nullptr, nullptr, nullptr, dmask, ddepth);
+            std::vector<float> hout(size_t(M) * QD);
+            HF_CUDA_CHECK(cudaMemcpyAsync(hout.data(), dout, hout.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            float diff25 = 0.0f;
+            for (int i = 0; i < QD; ++i) {
+                diff25 = std::max(diff25, std::fabs(hout[25 * QD + i] - hout[5 * QD + i]));
+            }
+
+            // 29c: Overlapping-slot compaction {0, 2, 3, 4, 5, 25} (every dst_i < src_i, with src_i == next dst_i!)
+            std::vector<__half> hk2 = hk, hv2 = hv;
+            std::vector<float> htaps(5ULL * size_t(M) * size_t(H_tap), 0.0f);
+            for (int s = 0; s < M; ++s) {
+                const float val = float(s + 1) * 0.25f;
+                for (int d = 0; d < KVD; ++d) {
+                    hk2[size_t(past + s) * KVD + size_t(d)] = __float2half(val);
+                    hv2[size_t(past + s) * KVD + size_t(d)] = __float2half(-val);
+                }
+                for (int t = 0; t < 5; ++t) {
+                    for (int h = 0; h < H_tap; ++h) {
+                        htaps[(size_t(t) * size_t(M) + size_t(s)) * size_t(H_tap) + size_t(h)] = val + float(t) * 10.0f;
+                    }
+                }
+            }
+            const int32_t ov_slots[6] = {0, 2, 3, 4, 5, 25};
+            HF_CUDA_CHECK(cudaMemcpy(dk, hk2.data(), hk2.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dv, hv2.data(), hv2.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dtaps, htaps.data(), htaps.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HF_CUDA_CHECK(cudaMemcpy(dslots, ov_slots, sizeof(ov_slots), cudaMemcpyHostToDevice));
+
+            launch_mg_compact_tree_kv_f16(dk, dv, 1, size_t(cap) * KVD, 0, 0, past, cap, dslots, 6, KVD, nullptr, stream);
+            launch_mg_compact_tree_taps(dtaps, 5, M, H_tap, dslots, 6, stream);
+            HF_CUDA_CHECK(cudaMemcpyAsync(hk2.data(), dk, hk2.size() * sizeof(__half), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(hv2.data(), dv, hv2.size() * sizeof(__half), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(htaps.data(), dtaps, htaps.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            float ov_kv_err = 0.0f, ov_tap_err = 0.0f;
+            for (int di = 0; di < 6; ++di) {
+                const float exp_v = float(ov_slots[di] + 1) * 0.25f;
+                for (int d = 0; d < KVD; ++d) {
+                    ov_kv_err = std::max(ov_kv_err, std::fabs(__half2float(hk2[size_t(past + di) * KVD + size_t(d)]) - exp_v));
+                    ov_kv_err = std::max(ov_kv_err, std::fabs(__half2float(hv2[size_t(past + di) * KVD + size_t(d)]) - (-exp_v)));
+                }
+                for (int t = 0; t < 5; ++t) {
+                    for (int h = 0; h < H_tap; ++h) {
+                        const float got = htaps[(size_t(t) * size_t(M) + size_t(di)) * size_t(H_tap) + size_t(h)];
+                        ov_tap_err = std::max(ov_tap_err, std::fabs(got - (exp_v + float(t) * 10.0f)));
+                    }
+                }
+            }
+            std::printf("[test_muse_glimmer] 29b/29c M=32 tree attn + overlapping compact: diff25=%.2e ov_kv=%.2e ov_tap=%.2e\n",
+                        diff25, ov_kv_err, ov_tap_err);
+            if (diff25 > 1e-4f || ov_kv_err > 1e-5f || ov_tap_err > 1e-5f) {
+                std::fprintf(stderr, "FAIL: Test 29b/29c M=32 tree parity failed!\n");
+                return 1;
+            }
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dpart);
+            cudaFree(dmask); cudaFree(ddepth); cudaFree(dslots); cudaFree(dtaps);
+        }
+    }
+
+    // 30. Unit test: NgramDraftMatcher 128K 2-way associative buckets, 6-gram B=32 gating, streak, and incremental follow()
+    {
+        hf::NgramDraftMatcher nm;
+        std::vector<int64_t> hist;
+        // Build a 100-token sequence containing a 40-token verbatim block at offset 10
+        for (int i = 0; i < 100; ++i) hist.push_back(1000 + i);
+        // Append a short 4-token decoy of the same 4-gram near the end (only 2 continuation tokens)
+        hist.push_back(1010); hist.push_back(1011); hist.push_back(1012); hist.push_back(1013);
+        hist.push_back(9991); hist.push_back(9992);
+        // Now append prefix ending right before 1013 (1008, 1009, 1010, 1011, 1012)
+        hist.push_back(1008); hist.push_back(1009); hist.push_back(1010); hist.push_back(1011); hist.push_back(1012);
+        nm.follow(hist.data(), hist.size());
+
+        int64_t blk[32] = {};
+        // 2-way bucket must skip the too-short decoy at p0 and recover the 40-token span at p1 for B=32 with min_match_len=6!
+        const bool hit32 = nm.try_match_fastpath(1013, 32, blk, /*min_avail=*/16, /*min_match_len=*/6);
+        if (!hit32 || blk[0] != 1013 || blk[1] != 1014 || blk[31] != 1044) {
+            std::fprintf(stderr, "FAIL: Test 30 2-way 6-gram B=32 recovery failed (hit=%d blk1=%lld blk31=%lld)\n",
+                         hit32 ? 1 : 0, (long long)blk[1], (long long)blk[31]);
+            return 1;
+        }
+        // Verify streak tracking and incremental follow()
+        nm.note_fastpath_result(16);
+        if (!nm.has_streak()) {
+            std::fprintf(stderr, "FAIL: Test 30 streak not set after k_acc=16\n");
+            return 1;
+        }
+        const size_t prev_sz = nm.size();
+        hist.push_back(1013);
+        hist.push_back(1014);
+        nm.follow(hist.data(), hist.size());
+        if (nm.size() != prev_sz + 2) {
+            std::fprintf(stderr, "FAIL: Test 30 incremental follow size mismatch (%zu vs %zu)\n", nm.size(), prev_sz + 2);
+            return 1;
+        }
+        // Verify 6-gram rejects a bare 4-gram match when prefix[n-5..n-4] differs
+        std::vector<int64_t> hist2 = hist;
+        hist2.push_back(7777); hist2.push_back(7778); hist2.push_back(1010); hist2.push_back(1011); hist2.push_back(1012);
+        nm.follow(hist2.data(), hist2.size());
+        if (nm.try_match_fastpath(1013, 32, blk, /*min_avail=*/16, /*min_match_len=*/6)) {
+            std::fprintf(stderr, "FAIL: Test 30 6-gram guard should have rejected bare 4-gram match\n");
+            return 1;
+        }
+        if (!nm.try_match_fastpath(1013, 16, blk, /*min_avail=*/8, /*min_match_len=*/4)) {
+            std::fprintf(stderr, "FAIL: Test 30 4-gram B=16 match should have succeeded\n");
+            return 1;
+        }
+        std::printf("[test_muse_glimmer] 30 NgramDraftMatcher 128K 2-way + 6-gram B=32 + follow: OK\n");
     }
 
     cudaStreamDestroy(stream);

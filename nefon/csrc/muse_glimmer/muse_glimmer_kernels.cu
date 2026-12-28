@@ -3724,7 +3724,7 @@ void launch_mg_gqa_attention_i8(
     }
     if (M > 1 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
-        if (M > 16 && d_past_len == nullptr && std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
+        if (M > 16 && d_past_len == nullptr && d_tree_mask == nullptr && std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
             if (M >= 256 || d_partial == nullptr || (past_len + M) < 128) {
                 dim3 grid((M + 7) / 8, n_kv_heads, 1);
                 mg_gqa_attention_d128_gqa16_wmma_m8_kernel<true, true><<<grid, 256, 0, stream>>>(
@@ -3745,7 +3745,7 @@ void launch_mg_gqa_attention_i8(
         }
 #endif
         if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
-            d_partial != nullptr && d_past_len == nullptr) {
+            d_partial != nullptr && d_past_len == nullptr && d_tree_mask == nullptr) {
             for (int m0 = 0; m0 < M; m0 += 16) {
                 const int mc = (M - m0 < 16) ? (M - m0) : 16;
                 const size_t q_off = size_t(m0) * size_t(n_q_heads) * 128ULL;
@@ -3764,7 +3764,7 @@ void launch_mg_gqa_attention_i8(
             return;
         }
         if (M >= 2) {
-            if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
+            if (M <= 32 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                 if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
                     const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
@@ -3943,7 +3943,7 @@ void launch_mg_gqa_attention(
             }
 #endif
             if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
-                d_partial != nullptr && d_past_len == nullptr) {
+                d_partial != nullptr && d_past_len == nullptr && d_tree_mask == nullptr) {
                 for (int m0 = 0; m0 < M; m0 += 16) {
                     const int mc = (M - m0 < 16) ? (M - m0) : 16;
                     const size_t q_off = size_t(m0) * size_t(n_q_heads) * 128ULL;
@@ -3963,7 +3963,7 @@ void launch_mg_gqa_attention(
                 return;
             }
             if (M >= 4) {
-                if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
+                if (M <= 32 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                     if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
                         static const int swa_cu_sk = []() -> int {
@@ -7547,7 +7547,7 @@ void launch_mg_gqa_attention_kvarn(
 #endif
     if (M > 16 && total_full_pages >= 4 &&
         n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
-        d_past_len == nullptr) {
+        d_past_len == nullptr && d_tree_mask == nullptr) {
         // NOTE: Do not recursively chunk M into M<=16 sub-calls. Sub-calls with (past_len + m0, mc=16)
         // compute total_full_pages = (past_len + m0 + 16) >> 7 instead of (past_len + M) >> 7, which
         // mis-indexes k_tail/v_tail whenever (past_len + M) crosses a 128-token page boundary.
@@ -7566,7 +7566,7 @@ void launch_mg_gqa_attention_kvarn(
         finish_i8_fallback();
         return;
     }
-    if (M >= 2 && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
+    if (M >= 2 && M <= 32 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
         d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
         static const bool allow_sk32 = []() {
             if (std::getenv("NEFON_NO_KVARN_SK32") != nullptr) return false;
@@ -7650,7 +7650,7 @@ void launch_mg_gqa_attention_kvarn(
             0, 0, nullptr, 0, 0, nullptr, out_i8_per128);
         return;
     }
-    if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
+    if (M <= 32 && d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
         const int split_k = d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
         dim3 grid(M, n_q_heads, split_k);
         if (v_bits == 2) {
@@ -7784,24 +7784,26 @@ void mg_compact_tree_kv_f16_kernel(
     size_t layer_stride,
     int base_pos, int cache_cap,
     const int32_t* __restrict__ d_src_slots,
-    int kvd,
+    int k_acc, int kvd,
     const int32_t* __restrict__ d_page_table)
 {
     const int layer = int(blockIdx.x);
-    const int dst_i = int(blockIdx.y) + 1;
-    const int src_i = d_src_slots[dst_i];
-    if (src_i == dst_i) return;
-
-    const int src_slot = mg_kv_slot_index(base_pos + src_i, cache_cap, d_page_table);
-    const int dst_slot = mg_kv_slot_index(base_pos + dst_i, cache_cap, d_page_table);
     const size_t l_off = size_t(layer) * layer_stride;
     __half* kc = k_cache + l_off;
     __half* vc = v_cache + l_off;
-    const size_t s_off = size_t(src_slot) * size_t(kvd);
-    const size_t d_off = size_t(dst_slot) * size_t(kvd);
-    for (int d = int(threadIdx.x); d < kvd; d += 256) {
-        kc[d_off + d] = kc[s_off + d];
-        vc[d_off + d] = vc[s_off + d];
+    for (int dst_i = 1; dst_i < k_acc; ++dst_i) {
+        const int src_i = d_src_slots[dst_i];
+        if (src_i != dst_i) {
+            const int src_slot = mg_kv_slot_index(base_pos + src_i, cache_cap, d_page_table);
+            const int dst_slot = mg_kv_slot_index(base_pos + dst_i, cache_cap, d_page_table);
+            const size_t s_off = size_t(src_slot) * size_t(kvd);
+            const size_t d_off = size_t(dst_slot) * size_t(kvd);
+            for (int d = int(threadIdx.x); d < kvd; d += 256) {
+                kc[d_off + d] = kc[s_off + d];
+                vc[d_off + d] = vc[s_off + d];
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -7815,9 +7817,8 @@ void launch_mg_compact_tree_kv_f16(
     (void)slot_kv_stride;
     (void)slot_id;
     if (num_layers <= 0 || k_acc <= 1 || kvd <= 0) return;
-    dim3 grid(num_layers, k_acc - 1);
-    mg_compact_tree_kv_f16_kernel<<<grid, 256, 0, stream>>>(
-        k_cache, v_cache, layer_stride, base_pos, cache_cap, d_src_slots, kvd, d_page_table);
+    mg_compact_tree_kv_f16_kernel<<<num_layers, 256, 0, stream>>>(
+        k_cache, v_cache, layer_stride, base_pos, cache_cap, d_src_slots, k_acc, kvd, d_page_table);
 }
 
 __global__ __launch_bounds__(256)
@@ -7830,32 +7831,34 @@ void mg_compact_tree_kv_i8_kernel(
     size_t s_stride,
     int base_pos, int cache_cap,
     const int32_t* __restrict__ d_src_slots,
-    int kvd, int n_kv_heads,
+    int k_acc, int kvd, int n_kv_heads,
     const int32_t* __restrict__ d_page_table)
 {
     const int layer = int(blockIdx.x);
-    const int dst_i = int(blockIdx.y) + 1;
-    const int src_i = d_src_slots[dst_i];
-    if (src_i == dst_i) return;
-
-    const int src_slot = mg_kv_slot_index(base_pos + src_i, cache_cap, d_page_table);
-    const int dst_slot = mg_kv_slot_index(base_pos + dst_i, cache_cap, d_page_table);
     const size_t l_off = size_t(layer) * layer_stride;
+    const size_t ls_off = size_t(layer) * s_stride;
     int8_t* kc = k_cache + l_off;
     int8_t* vc = v_cache + l_off;
-    const size_t s_off = size_t(src_slot) * size_t(kvd);
-    const size_t d_off = size_t(dst_slot) * size_t(kvd);
-    for (int d = int(threadIdx.x); d < kvd; d += 256) {
-        kc[d_off + d] = kc[s_off + d];
-        vc[d_off + d] = vc[s_off + d];
-    }
     const int tid = int(threadIdx.x);
-    if (tid < n_kv_heads) {
-        const size_t ls_off = size_t(layer) * s_stride;
-        k_scale[ls_off + size_t(dst_slot) * size_t(n_kv_heads) + tid] =
-            k_scale[ls_off + size_t(src_slot) * size_t(n_kv_heads) + tid];
-        v_scale[ls_off + size_t(dst_slot) * size_t(n_kv_heads) + tid] =
-            v_scale[ls_off + size_t(src_slot) * size_t(n_kv_heads) + tid];
+    for (int dst_i = 1; dst_i < k_acc; ++dst_i) {
+        const int src_i = d_src_slots[dst_i];
+        if (src_i != dst_i) {
+            const int src_slot = mg_kv_slot_index(base_pos + src_i, cache_cap, d_page_table);
+            const int dst_slot = mg_kv_slot_index(base_pos + dst_i, cache_cap, d_page_table);
+            const size_t s_off = size_t(src_slot) * size_t(kvd);
+            const size_t d_off = size_t(dst_slot) * size_t(kvd);
+            for (int d = tid; d < kvd; d += 256) {
+                kc[d_off + d] = kc[s_off + d];
+                vc[d_off + d] = vc[s_off + d];
+            }
+            if (tid < n_kv_heads) {
+                k_scale[ls_off + size_t(dst_slot) * size_t(n_kv_heads) + tid] =
+                    k_scale[ls_off + size_t(src_slot) * size_t(n_kv_heads) + tid];
+                v_scale[ls_off + size_t(dst_slot) * size_t(n_kv_heads) + tid] =
+                    v_scale[ls_off + size_t(src_slot) * size_t(n_kv_heads) + tid];
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -7867,28 +7870,30 @@ void launch_mg_compact_tree_kv_i8(
     const int32_t* d_page_table, cudaStream_t stream)
 {
     if (num_layers <= 0 || k_acc <= 1 || kvd <= 0) return;
-    dim3 grid(num_layers, k_acc - 1);
-    mg_compact_tree_kv_i8_kernel<<<grid, 256, 0, stream>>>(
+    mg_compact_tree_kv_i8_kernel<<<num_layers, 256, 0, stream>>>(
         k_cache, v_cache, k_scale, v_scale, layer_stride, s_stride,
-        base_pos, cache_cap, d_src_slots, kvd, n_kv_heads, d_page_table);
+        base_pos, cache_cap, d_src_slots, k_acc, kvd, n_kv_heads, d_page_table);
 }
 
 __global__ __launch_bounds__(256)
 void mg_compact_tree_taps_kernel(
     float* __restrict__ d_taps,
     int taps_stride, int H,
-    const int32_t* __restrict__ d_src_slots)
+    const int32_t* __restrict__ d_src_slots,
+    int k_acc)
 {
     const int tap = int(blockIdx.x);
-    const int dst_i = int(blockIdx.y) + 1;
-    const int src_i = d_src_slots[dst_i];
-    if (src_i == dst_i) return;
-
     float* base = d_taps + size_t(tap) * size_t(taps_stride) * size_t(H);
-    const float* src = base + size_t(src_i) * size_t(H);
-    float* dst = base + size_t(dst_i) * size_t(H);
-    for (int d = int(threadIdx.x); d < H; d += 256) {
-        dst[d] = src[d];
+    for (int dst_i = 1; dst_i < k_acc; ++dst_i) {
+        const int src_i = d_src_slots[dst_i];
+        if (src_i != dst_i) {
+            const float* src = base + size_t(src_i) * size_t(H);
+            float* dst = base + size_t(dst_i) * size_t(H);
+            for (int d = int(threadIdx.x); d < H; d += 256) {
+                dst[d] = src[d];
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -7897,8 +7902,7 @@ void launch_mg_compact_tree_taps(
     const int32_t* d_src_slots, int k_acc, cudaStream_t stream)
 {
     if (num_taps <= 0 || k_acc <= 1 || H <= 0) return;
-    dim3 grid(num_taps, k_acc - 1);
-    mg_compact_tree_taps_kernel<<<grid, 256, 0, stream>>>(d_taps, taps_stride, H, d_src_slots);
+    mg_compact_tree_taps_kernel<<<num_taps, 256, 0, stream>>>(d_taps, taps_stride, H, d_src_slots, k_acc);
 }
 
 template <bool GATHER, bool VEC16>

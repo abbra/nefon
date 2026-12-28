@@ -203,7 +203,8 @@ public:
         double temperature,
         int max_nodes,
         uint64_t& rng_state,
-        float expand_floor = 0.08f)
+        float expand_floor = 0.08f,
+        float expand_floor_8 = 0.0f)
     {
         MuseDraftTree tree;
         if (max_nodes < 2) max_nodes = 2;
@@ -230,10 +231,22 @@ public:
         std::vector<Branch> branches;
         branches.reserve(static_cast<size_t>(max_nodes));
 
-        // Raw selector lattice scores (`output @ z + selector`) are already calibrated in natural
-        // log-probability units (matching DFlash-2 training, NOT pre-multiplied by logit_scale).
-        (void)logit_scale;
-        const double inv_temp = (temperature > 0.0) ? (1.0 / std::max(temperature, 0.25)) : 1.0;
+        // Raw selector lattice scores (`output @ z + selector`) are unscaled logits; optionally
+        // calibrate temperature scaling via `NEFON_DF2_TREE_SCALE` (or `logit_scale` for T > 0).
+        const double scale_mult = [&]() -> double {
+            if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE"); es && es[0] != '\0') {
+                const double v = std::atof(es);
+                if (v > 0.0) return v;
+            }
+            if (temperature > 0.0 && logit_scale > 0.0f) {
+                if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE_TS"); es && es[0] != '\0') {
+                    const double v = std::atof(es);
+                    if (v > 0.0) return v;
+                }
+            }
+            return 1.0;
+        }();
+        const double inv_temp = ((temperature > 0.0) ? (1.0 / std::max(temperature, 0.25)) : 1.0) * scale_mult;
 
         auto refresh_offer = [&](Branch& b) {
             b.next_c = -1;
@@ -379,6 +392,7 @@ public:
                 }
             }
             if (best_at < 0 || best_worth <= 0.0f) break;
+            if (count == 8 && expand_floor_8 > 0.0f && best_worth <= expand_floor_8) break;
             if (count == 16 && best_worth <= expand_floor) break;
 
             Branch& b = branches[size_t(best_at)];
