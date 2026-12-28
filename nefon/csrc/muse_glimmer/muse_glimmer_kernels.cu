@@ -957,7 +957,7 @@ void mg_gqa_attention_d128_splitk_kernel(
         p_out[0] = m_max;
         p_out[1] = l_sum;
     }
-    reinterpret_cast<float4*>(p_out + 2)[lane] = acc;
+    mg_store_f4_a8(p_out + 2 + 4 * lane, acc);
 }
 
 __global__ __launch_bounds__(128)
@@ -984,7 +984,7 @@ void mg_gqa_attention_d128_combine_kernel(
         const float a0 = __expf(m_max - new_max);
         const float a1 = __expf(m_s - new_max);
         l_sum = l_sum * a0 + l_s * a1;
-        const float4 v4 = reinterpret_cast<const float4*>(p_in + 2)[lane];
+        const float4 v4 = mg_load_f4_a8(p_in + 2 + 4 * lane);
         acc.x = acc.x * a0 + v4.x * a1;
         acc.y = acc.y * a0 + v4.y * a1;
         acc.z = acc.z * a0 + v4.z * a1;
@@ -1890,7 +1890,7 @@ void mg_gqa_attention_d128_splitk_i8_kernel(
     }
 
     if (lane == 0) { p_out[0] = m_max; p_out[1] = l_sum; }
-    reinterpret_cast<float4*>(p_out + 2)[lane] = acc;
+    mg_store_f4_a8(p_out + 2 + 4 * lane, acc);
 }
 
 __global__ __launch_bounds__(128)
@@ -2157,7 +2157,7 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
                                          acc[mi][qi].z * inv_l, acc[mi][qi].w * inv_l);
                 if constexpr (SPLIT_K) {
                     const size_t p_off = ((size_t(m) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(sp)) * 130;
-                    reinterpret_cast<float4*>(d_partial + p_off)[lane] = res;
+                    mg_store_f4_a8(d_partial + p_off + 4 * lane, res);
                     if (lane == 0) {
                         d_partial[p_off + 128] = m_max[mi][qi];
                         d_partial[p_off + 129] = l_sum[mi][qi];
@@ -2245,7 +2245,7 @@ void mg_gqa_attention_d128_m_combine_kernel(
         const float l_sp = p[129];
         if (l_sp > 0.0f) {
             const float w = l_sp * __expf(p[128] - m_glob);
-            const float4 v = reinterpret_cast<const float4*>(p)[lane];
+            const float4 v = mg_load_f4_a8(p + 4 * lane);
             acc.x += w * v.x;
             acc.y += w * v.y;
             acc.z += w * v.z;
@@ -3499,7 +3499,7 @@ void mg_gqa_attention_d128_batched_gqa16_f16_kernel(
         float* dst = d_partial + idx * 130;
         const float inv = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
         acc.x *= inv; acc.y *= inv; acc.z *= inv; acc.w *= inv;
-        reinterpret_cast<float4*>(dst)[lane] = acc;
+        mg_store_f4_a8(dst + 4 * lane, acc);
         if (lane == 0) {
             dst[128] = mx;
             dst[129] = ls;
@@ -3667,7 +3667,7 @@ void mg_gqa_attention_d128_batched_gqa16_i8_kernel(
         float* dst = d_partial + idx * 130;
         const float inv = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
         acc.x *= inv; acc.y *= inv; acc.z *= inv; acc.w *= inv;
-        reinterpret_cast<float4*>(dst)[lane] = acc;
+        mg_store_f4_a8(dst + 4 * lane, acc);
         if (lane == 0) {
             dst[128] = mx;
             dst[129] = ls;

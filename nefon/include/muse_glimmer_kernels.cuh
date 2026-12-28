@@ -13,6 +13,22 @@ static constexpr int MG_KV_PAGE_SHIFT = 7;
 static constexpr int MG_KV_PAGE_SIZE  = 1 << MG_KV_PAGE_SHIFT;
 static constexpr int MG_KV_PAGE_MASK  = MG_KV_PAGE_SIZE - 1;
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+// Split-K attention partials are 130-float records ([m, l, acc[128]] or [acc[128], m, l]), so
+// a record's float4 slots are only 8-byte aligned (130 * 4 = 520 bytes is not a multiple of 16).
+// NVIDIA GPUs fault on misaligned 16-byte global accesses ("misaligned address"); AMD tolerates
+// them. Move these slots as two float2 (always 8-byte aligned) instead of one float4.
+__device__ __forceinline__ void mg_store_f4_a8(float* p, const float4 v) {
+    reinterpret_cast<float2*>(p)[0] = make_float2(v.x, v.y);
+    reinterpret_cast<float2*>(p)[1] = make_float2(v.z, v.w);
+}
+__device__ __forceinline__ float4 mg_load_f4_a8(const float* p) {
+    const float2 a = reinterpret_cast<const float2*>(p)[0];
+    const float2 b = reinterpret_cast<const float2*>(p)[1];
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+#endif
+
 // out[m, d] = x[m, d] * rsqrt(mean(x[m, :]^2) + eps) * w[d]
 void launch_mg_rmsnorm(
     const float* x,
