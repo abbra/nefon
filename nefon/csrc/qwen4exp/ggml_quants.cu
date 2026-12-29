@@ -3194,6 +3194,13 @@ void launch_linear_quant_bm16_bf16in_gfx11_impl(
     int M, int N, int K, cudaStream_t stream);
 #endif
 
+#if !defined(__HIP_PLATFORM_AMD__)
+static bool cuda_can_use_bf16_mma();
+static bool launch_ggml_bf16_linear_m16_cuda(
+    const void* W_dev, const __nv_bfloat16* x_bf16, float* y_f32,
+    int M, int N, int K, cudaStream_t stream);
+#endif
+
 void launch_ggml_linear(
     uint32_t type, const void* W_dev, const float* x_f32, float* y_f32,
     int M, int N, int K,
@@ -3208,6 +3215,22 @@ void launch_ggml_linear(
         launch_ggml_gemv_f32(type, W_dev, x_f32, y_f32, N, K, stream, false, 1.0f);
         return;
     }
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (type == uint32_t(GgmlType::BF16) && M >= 2 && M <= 16 && (N & 15) == 0 && (K & 127) == 0 &&
+        x_bf16_buf != nullptr && ((reinterpret_cast<uintptr_t>(W_dev) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x_bf16_buf) & 15u) == 0) && cuda_can_use_bf16_mma()) {
+        const size_t x_elems = size_t(M) * size_t(K);
+        if ((x_elems & 3ULL) == 0) {
+            const size_t n4 = x_elems >> 2;
+            f32_to_bf16_vec4_kernel<<<int((n4 + 255) / 256), 256, 0, stream>>>(
+                reinterpret_cast<const float4*>(x_f32), reinterpret_cast<uint2*>(x_bf16_buf), n4);
+        } else {
+            f32_to_bf16_kernel<<<int((x_elems + 255) / 256), 256, 0, stream>>>(x_f32, x_bf16_buf, x_elems);
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        if (launch_ggml_bf16_linear_m16_cuda(W_dev, x_bf16_buf, y_f32, M, N, K, stream)) return;
+    }
+#endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (M >= 9 && M <= 16 && (K & 63) == 0 && (type == uint32_t(GgmlType::Q4_K)) &&
         (std::getenv("NEFON_NO_WMMA_LINEAR") == nullptr)) {
@@ -3275,6 +3298,11 @@ void launch_ggml_linear_bf16_in(
         (std::getenv("NEFON_NO_WMMA_LINEAR") == nullptr)) {
         DISPATCH_GGML_TYPE(type, launch_linear_quant_bm16_bf16in_gfx11_impl, W_dev, x_bf16_buf, y_f32, M, N, K, stream);
         return;
+    }
+#endif
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (type == uint32_t(GgmlType::BF16) && M >= 1 && M <= 16 && (N & 15) == 0 && (K & 127) == 0) {
+        if (launch_ggml_bf16_linear_m16_cuda(W_dev, x_bf16_buf, y_f32, M, N, K, stream)) return;
     }
 #endif
     if (M <= 16 && (K & 31) == 0) {
@@ -16716,12 +16744,58 @@ __device__ __forceinline__ void decode_q4k_scale_min_pair_u32(
     }
 }
 
+__device__ __forceinline__ void cuda_cp_async_16b(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+__device__ __forceinline__ void cuda_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void cuda_cp_async_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void cuda_prefetch_l1(const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("prefetch.global.L1 [%0];\n" :: "l"(gmem_ptr));
+#else
+    (void)gmem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void cuda_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
 // sm_80+ INT8 Tensor Core Q4_K linear / pair kernel:
 //   - 256 threads = 8 warps, each warp computes a 16x8 output tile (4 float acc regs/thread).
 //   - IS_PAIR=false: BN=64 (8 warps x 8 rows of W0) -> 16x less X_i8 L2 traffic vs BN=4.
 //   - IS_PAIR=true : BN=32 (warps 0..3 -> 32 rows of W0, warps 4..7 -> matching 32 rows of W1).
-//   - s_A[16][272] (stride 272 B = 68 banks == 4 mod 32) -> 0-way bank conflicts on both
-//     coalesced uint4 staging stores and 8-row x 4-bank mma fragment loads.
+//   - Double-buffered cp.async s_A[2][16][272] + packed float2 s_xsm[2][16][9] (11.0 KB total ->
+//     keeps 4 CTAs/SM), halving barriers to 1/super-block, halving scale/sum LDS MIO traffic,
+//     issuing all 8 qs loads upfront, and L1-prefetching super-block sb+1 weights.
 template <bool IS_PAIR, bool SPLIT_K>
 __global__ __launch_bounds__(256, 4)
 void ggml_linear_q4k_pair_q8in_tc_cuda_kernel(
@@ -16735,9 +16809,8 @@ void ggml_linear_q4k_pair_q8in_tc_cuda_kernel(
     int M, int N, int K, size_t rbytes)
 {
     struct alignas(16) Staging {
-        int8_t s_A[16][272];
-        float  s_xs[16][9];
-        float  s_xsum[16][9];
+        int8_t s_A[2][16][272];
+        float2 s_xsm[2][16][9];
     };
     __shared__ Staging smem;
 
@@ -16775,17 +16848,47 @@ void ggml_linear_q4k_pair_q8in_tc_cuda_kernel(
     const int src_c0 = (t4 * 2 + 0) * 4;
     const int src_c1 = (t4 * 2 + 1) * 4;
 
-    for (int sb = sb_start; sb < sb_end; ++sb) {
-        *reinterpret_cast<uint4*>(&smem.s_A[a_r][a_u * 16]) =
-            *reinterpret_cast<const uint4*>(x_row + size_t(sb) * 256ULL + size_t(a_u) * 16ULL);
+    if (sb_start < sb_end) {
+        cuda_cp_async_16b(&smem.s_A[0][a_r][a_u * 16], x_row + size_t(sb_start) * 256ULL + size_t(a_u) * 16ULL);
+        cuda_cp_async_commit();
         if (a_u < 8) {
-            smem.s_xs[a_r][a_u]   = xs_row[size_t(sb) * 8ULL + size_t(a_u)];
-            smem.s_xsum[a_r][a_u] = xsum_row[size_t(sb) * 8ULL + size_t(a_u)];
+            smem.s_xsm[0][a_r][a_u] = make_float2(
+                xs_row[size_t(sb_start) * 8ULL + size_t(a_u)],
+                xsum_row[size_t(sb_start) * 8ULL + size_t(a_u)]);
         }
+        cuda_cp_async_wait_all();
         __syncthreads();
+    }
+
+    for (int sb = sb_start; sb < sb_end; ++sb) {
+        const int cur = (sb - sb_start) & 1;
+        const int nxt = cur ^ 1;
+        const bool has_next = (sb + 1 < sb_end);
+        if (has_next) {
+            cuda_cp_async_16b(&smem.s_A[nxt][a_r][a_u * 16], x_row + size_t(sb + 1) * 256ULL + size_t(a_u) * 16ULL);
+            cuda_cp_async_commit();
+            if (a_u < 8) {
+                smem.s_xsm[nxt][a_r][a_u] = make_float2(
+                    xs_row[size_t(sb + 1) * 8ULL + size_t(a_u)],
+                    xsum_row[size_t(sb + 1) * 8ULL + size_t(a_u)]);
+            }
+        }
 
         const uint8_t* blk = w_row + size_t(sb) * 144ULL;
         const uint32_t hw = __ldg(reinterpret_cast<const uint32_t*>(blk) + t4);
+        uint32_t q0_all[4], q1_all[4];
+        #pragma unroll
+        for (int gp = 0; gp < 4; ++gp) {
+            const uint8_t* qp = blk + 16 + gp * 32;
+            q0_all[gp] = __ldg(reinterpret_cast<const uint32_t*>(qp + t4 * 4));
+            q1_all[gp] = __ldg(reinterpret_cast<const uint32_t*>(qp + 16 + t4 * 4));
+        }
+        if (has_next) {
+            const uint8_t* blk_next = blk + 144;
+            cuda_prefetch_l1(blk_next + t4 * 32);
+            if (t4 == 0) cuda_prefetch_l1(blk_next + 128);
+        }
+
         const uint32_t hx = __shfl_sync(0xFFFFFFFFu, hw, g_base_lane + 0);
         const uint32_t hy = __shfl_sync(0xFFFFFFFFu, hw, g_base_lane + 1);
         const uint32_t hz = __shfl_sync(0xFFFFFFFFu, hw, g_base_lane + 2);
@@ -16811,46 +16914,48 @@ void ggml_linear_q4k_pair_q8in_tc_cuda_kernel(
             const float ds1_c1 = __shfl_sync(0xFFFFFFFFu, ds1_r, src_c1);
             const float dm1_c1 = __shfl_sync(0xFFFFFFFFu, dm1_r, src_c1);
 
-            const uint8_t* qp = blk + 16 + gp * 32;
-            const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(qp + t4 * 4));
-            const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(qp + 16 + t4 * 4));
+            const uint32_t q0 = q0_all[gp];
+            const uint32_t q1 = q1_all[gp];
 
             // Sub-group g0 (low nibbles)
             {
                 const int32_t b0 = int32_t(q0 & 0x0F0F0F0Fu);
                 const int32_t b1 = int32_t(q1 & 0x0F0F0F0Fu);
-                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid    ][g0 * 32 + t4 * 4]);
-                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid + 8][g0 * 32 + t4 * 4]);
-                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid    ][g0 * 32 + 16 + t4 * 4]);
-                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid + 8][g0 * 32 + 16 + t4 * 4]);
+                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid    ][g0 * 32 + t4 * 4]);
+                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid + 8][g0 * 32 + t4 * 4]);
+                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid    ][g0 * 32 + 16 + t4 * 4]);
+                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid + 8][g0 * 32 + 16 + t4 * 4]);
                 int32_t d0, d1, d2, d3;
                 cuda_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-                const float xs_m0 = smem.s_xs[gid    ][g0], xs_m1 = smem.s_xs[gid + 8][g0];
-                const float xm_m0 = smem.s_xsum[gid  ][g0], xm_m1 = smem.s_xsum[gid + 8][g0];
-                acc0 = fmaf(float(d0), xs_m0 * ds0_c0, fmaf(-dm0_c0, xm_m0, acc0));
-                acc1 = fmaf(float(d1), xs_m0 * ds0_c1, fmaf(-dm0_c1, xm_m0, acc1));
-                acc2 = fmaf(float(d2), xs_m1 * ds0_c0, fmaf(-dm0_c0, xm_m1, acc2));
-                acc3 = fmaf(float(d3), xs_m1 * ds0_c1, fmaf(-dm0_c1, xm_m1, acc3));
+                const float2 xm0 = smem.s_xsm[cur][gid    ][g0];
+                const float2 xm1 = smem.s_xsm[cur][gid + 8][g0];
+                acc0 = fmaf(float(d0), xm0.x * ds0_c0, fmaf(-dm0_c0, xm0.y, acc0));
+                acc1 = fmaf(float(d1), xm0.x * ds0_c1, fmaf(-dm0_c1, xm0.y, acc1));
+                acc2 = fmaf(float(d2), xm1.x * ds0_c0, fmaf(-dm0_c0, xm1.y, acc2));
+                acc3 = fmaf(float(d3), xm1.x * ds0_c1, fmaf(-dm0_c1, xm1.y, acc3));
             }
             // Sub-group g1 (high nibbles)
             {
                 const int32_t b0 = int32_t((q0 >> 4) & 0x0F0F0F0Fu);
                 const int32_t b1 = int32_t((q1 >> 4) & 0x0F0F0F0Fu);
-                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid    ][g1 * 32 + t4 * 4]);
-                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid + 8][g1 * 32 + t4 * 4]);
-                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid    ][g1 * 32 + 16 + t4 * 4]);
-                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s_A[gid + 8][g1 * 32 + 16 + t4 * 4]);
+                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid    ][g1 * 32 + t4 * 4]);
+                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid + 8][g1 * 32 + t4 * 4]);
+                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid    ][g1 * 32 + 16 + t4 * 4]);
+                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s_A[cur][gid + 8][g1 * 32 + 16 + t4 * 4]);
                 int32_t d0, d1, d2, d3;
                 cuda_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-                const float xs_m0 = smem.s_xs[gid    ][g1], xs_m1 = smem.s_xs[gid + 8][g1];
-                const float xm_m0 = smem.s_xsum[gid  ][g1], xm_m1 = smem.s_xsum[gid + 8][g1];
-                acc0 = fmaf(float(d0), xs_m0 * ds1_c0, fmaf(-dm1_c0, xm_m0, acc0));
-                acc1 = fmaf(float(d1), xs_m0 * ds1_c1, fmaf(-dm1_c1, xm_m0, acc1));
-                acc2 = fmaf(float(d2), xs_m1 * ds1_c0, fmaf(-dm1_c0, xm_m1, acc2));
-                acc3 = fmaf(float(d3), xs_m1 * ds1_c1, fmaf(-dm1_c1, xm_m1, acc3));
+                const float2 xm0 = smem.s_xsm[cur][gid    ][g1];
+                const float2 xm1 = smem.s_xsm[cur][gid + 8][g1];
+                acc0 = fmaf(float(d0), xm0.x * ds1_c0, fmaf(-dm1_c0, xm0.y, acc0));
+                acc1 = fmaf(float(d1), xm0.x * ds1_c1, fmaf(-dm1_c1, xm0.y, acc1));
+                acc2 = fmaf(float(d2), xm1.x * ds1_c0, fmaf(-dm1_c0, xm1.y, acc2));
+                acc3 = fmaf(float(d3), xm1.x * ds1_c1, fmaf(-dm1_c1, xm1.y, acc3));
             }
         }
-        __syncthreads();
+        if (has_next) {
+            cuda_cp_async_wait_all();
+            __syncthreads();
+        }
     }
 
     float* Yp = is_w1 ? Y1_f32 : Y0_f32;
@@ -16870,6 +16975,7 @@ void ggml_linear_q4k_pair_q8in_tc_cuda_kernel(
 
 // sm_80+ fused Q4_K Gate + Up + SiLU -> Q8_32 Tensor Core kernel (BN=32, 256 threads).
 // Eliminates FP32 gate/up HBM round-trips and the separate silu_mul_i8 launch across all 52 FFNs.
+// Double-buffered cp.async s_A[2][16][272] + float2 s_xsm[2][16][9] + upfront qs loads + L1 prefetch.
 __global__ __launch_bounds__(256, 4)
 void ggml_q4k_gate_up_silu_tc_cuda_kernel(
     const uint8_t* __restrict__ W_gate_dev,
@@ -16883,9 +16989,8 @@ void ggml_q4k_gate_up_silu_tc_cuda_kernel(
     int M, int N, int K, size_t rbytes)
 {
     struct Staging {
-        int8_t s_A[16][272];
-        float  s_xs[16][9];
-        float  s_xsum[16][9];
+        int8_t s_A[2][16][272];
+        float2 s_xsm[2][16][9];
     };
     struct Epi {
         float g[16][33];
@@ -16924,17 +17029,45 @@ void ggml_q4k_gate_up_silu_tc_cuda_kernel(
     const int src_c0 = (t4 * 2 + 0) * 4;
     const int src_c1 = (t4 * 2 + 1) * 4;
 
-    for (int sb = 0; sb < n_sb; ++sb) {
-        *reinterpret_cast<uint4*>(&smem.s.s_A[a_r][a_u * 16]) =
-            *reinterpret_cast<const uint4*>(x_row + size_t(sb) * 256ULL + size_t(a_u) * 16ULL);
+    if (n_sb > 0) {
+        cuda_cp_async_16b(&smem.s.s_A[0][a_r][a_u * 16], x_row + size_t(a_u) * 16ULL);
+        cuda_cp_async_commit();
         if (a_u < 8) {
-            smem.s.s_xs[a_r][a_u]   = xs_row[size_t(sb) * 8ULL + size_t(a_u)];
-            smem.s.s_xsum[a_r][a_u] = xsum_row[size_t(sb) * 8ULL + size_t(a_u)];
+            smem.s.s_xsm[0][a_r][a_u] = make_float2(xs_row[size_t(a_u)], xsum_row[size_t(a_u)]);
         }
+        cuda_cp_async_wait_all();
         __syncthreads();
+    }
+
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const int cur = sb & 1;
+        const int nxt = cur ^ 1;
+        const bool has_next = (sb + 1 < n_sb);
+        if (has_next) {
+            cuda_cp_async_16b(&smem.s.s_A[nxt][a_r][a_u * 16], x_row + size_t(sb + 1) * 256ULL + size_t(a_u) * 16ULL);
+            cuda_cp_async_commit();
+            if (a_u < 8) {
+                smem.s.s_xsm[nxt][a_r][a_u] = make_float2(
+                    xs_row[size_t(sb + 1) * 8ULL + size_t(a_u)],
+                    xsum_row[size_t(sb + 1) * 8ULL + size_t(a_u)]);
+            }
+        }
 
         const uint8_t* blk = w_row + size_t(sb) * 144ULL;
         const uint32_t hw = __ldg(reinterpret_cast<const uint32_t*>(blk) + t4);
+        uint32_t q0_all[4], q1_all[4];
+        #pragma unroll
+        for (int gp = 0; gp < 4; ++gp) {
+            const uint8_t* qp = blk + 16 + gp * 32;
+            q0_all[gp] = __ldg(reinterpret_cast<const uint32_t*>(qp + t4 * 4));
+            q1_all[gp] = __ldg(reinterpret_cast<const uint32_t*>(qp + 16 + t4 * 4));
+        }
+        if (has_next) {
+            const uint8_t* blk_next = blk + 144;
+            cuda_prefetch_l1(blk_next + t4 * 32);
+            if (t4 == 0) cuda_prefetch_l1(blk_next + 128);
+        }
+
         const uint32_t hx = __shfl_sync(0xFFFFFFFFu, hw, g_base_lane + 0);
         const uint32_t hy = __shfl_sync(0xFFFFFFFFu, hw, g_base_lane + 1);
         const uint32_t hz = __shfl_sync(0xFFFFFFFFu, hw, g_base_lane + 2);
@@ -16960,45 +17093,49 @@ void ggml_q4k_gate_up_silu_tc_cuda_kernel(
             const float ds1_c1 = __shfl_sync(0xFFFFFFFFu, ds1_r, src_c1);
             const float dm1_c1 = __shfl_sync(0xFFFFFFFFu, dm1_r, src_c1);
 
-            const uint8_t* qp = blk + 16 + gp * 32;
-            const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(qp + t4 * 4));
-            const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(qp + 16 + t4 * 4));
+            const uint32_t q0 = q0_all[gp];
+            const uint32_t q1 = q1_all[gp];
 
             {
                 const int32_t b0 = int32_t(q0 & 0x0F0F0F0Fu);
                 const int32_t b1 = int32_t(q1 & 0x0F0F0F0Fu);
-                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid    ][g0 * 32 + t4 * 4]);
-                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid + 8][g0 * 32 + t4 * 4]);
-                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid    ][g0 * 32 + 16 + t4 * 4]);
-                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid + 8][g0 * 32 + 16 + t4 * 4]);
+                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid    ][g0 * 32 + t4 * 4]);
+                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid + 8][g0 * 32 + t4 * 4]);
+                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid    ][g0 * 32 + 16 + t4 * 4]);
+                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid + 8][g0 * 32 + 16 + t4 * 4]);
                 int32_t d0, d1, d2, d3;
                 cuda_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-                const float xs_m0 = smem.s.s_xs[gid    ][g0], xs_m1 = smem.s.s_xs[gid + 8][g0];
-                const float xm_m0 = smem.s.s_xsum[gid  ][g0], xm_m1 = smem.s.s_xsum[gid + 8][g0];
-                acc0 = fmaf(float(d0), xs_m0 * ds0_c0, fmaf(-dm0_c0, xm_m0, acc0));
-                acc1 = fmaf(float(d1), xs_m0 * ds0_c1, fmaf(-dm0_c1, xm_m0, acc1));
-                acc2 = fmaf(float(d2), xs_m1 * ds0_c0, fmaf(-dm0_c0, xm_m1, acc2));
-                acc3 = fmaf(float(d3), xs_m1 * ds0_c1, fmaf(-dm0_c1, xm_m1, acc3));
+                const float2 xm0 = smem.s.s_xsm[cur][gid    ][g0];
+                const float2 xm1 = smem.s.s_xsm[cur][gid + 8][g0];
+                acc0 = fmaf(float(d0), xm0.x * ds0_c0, fmaf(-dm0_c0, xm0.y, acc0));
+                acc1 = fmaf(float(d1), xm0.x * ds0_c1, fmaf(-dm0_c1, xm0.y, acc1));
+                acc2 = fmaf(float(d2), xm1.x * ds0_c0, fmaf(-dm0_c0, xm1.y, acc2));
+                acc3 = fmaf(float(d3), xm1.x * ds0_c1, fmaf(-dm0_c1, xm1.y, acc3));
             }
             {
                 const int32_t b0 = int32_t((q0 >> 4) & 0x0F0F0F0Fu);
                 const int32_t b1 = int32_t((q1 >> 4) & 0x0F0F0F0Fu);
-                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid    ][g1 * 32 + t4 * 4]);
-                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid + 8][g1 * 32 + t4 * 4]);
-                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid    ][g1 * 32 + 16 + t4 * 4]);
-                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[gid + 8][g1 * 32 + 16 + t4 * 4]);
+                const int32_t a0 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid    ][g1 * 32 + t4 * 4]);
+                const int32_t a1 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid + 8][g1 * 32 + t4 * 4]);
+                const int32_t a2 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid    ][g1 * 32 + 16 + t4 * 4]);
+                const int32_t a3 = *reinterpret_cast<const int32_t*>(&smem.s.s_A[cur][gid + 8][g1 * 32 + 16 + t4 * 4]);
                 int32_t d0, d1, d2, d3;
                 cuda_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-                const float xs_m0 = smem.s.s_xs[gid    ][g1], xs_m1 = smem.s.s_xs[gid + 8][g1];
-                const float xm_m0 = smem.s.s_xsum[gid  ][g1], xm_m1 = smem.s.s_xsum[gid + 8][g1];
-                acc0 = fmaf(float(d0), xs_m0 * ds1_c0, fmaf(-dm1_c0, xm_m0, acc0));
-                acc1 = fmaf(float(d1), xs_m0 * ds1_c1, fmaf(-dm1_c1, xm_m0, acc1));
-                acc2 = fmaf(float(d2), xs_m1 * ds1_c0, fmaf(-dm1_c0, xm_m1, acc2));
-                acc3 = fmaf(float(d3), xs_m1 * ds1_c1, fmaf(-dm1_c1, xm_m1, acc3));
+                const float2 xm0 = smem.s.s_xsm[cur][gid    ][g1];
+                const float2 xm1 = smem.s.s_xsm[cur][gid + 8][g1];
+                acc0 = fmaf(float(d0), xm0.x * ds1_c0, fmaf(-dm1_c0, xm0.y, acc0));
+                acc1 = fmaf(float(d1), xm0.x * ds1_c1, fmaf(-dm1_c1, xm0.y, acc1));
+                acc2 = fmaf(float(d2), xm1.x * ds1_c0, fmaf(-dm1_c0, xm1.y, acc2));
+                acc3 = fmaf(float(d3), xm1.x * ds1_c1, fmaf(-dm1_c1, xm1.y, acc3));
             }
         }
-        __syncthreads();
+        if (has_next) {
+            cuda_cp_async_wait_all();
+            __syncthreads();
+        }
     }
+    // Synchronize before aliasing union smem.s with smem.epi!
+    __syncthreads();
 
     const int col0 = wn * 8 + t4 * 2 + 0;
     const int col1 = wn * 8 + t4 * 2 + 1;
@@ -17032,6 +17169,120 @@ void ggml_q4k_gate_up_silu_tc_cuda_kernel(
         if (lane == 0) {
             out_scale[size_t(m) * size_t(ng_out) + size_t(bx)] = xs;
             out_sum[size_t(m) * size_t(ng_out) + size_t(bx)]   = qsum * xs;
+        }
+    }
+}
+
+// sm_80+ direct BF16 M<=16 Tensor Core GEMM (mma.sync m16n8k16, FP32 acc, zero cuBLAS, CUDA-Graph safe):
+//   - Replaces scalar ggml_gemm_small_m_kernel<30, float, 16> on DFlash-2 conv_proj (10x 1664x6656) & selector.
+//   - 256 threads = 8 warps = 2 N-warps (BN=16) x 4 K-slices (BK=128 = 256B/row).
+//   - Double-buffered cp.async s_A[2][16][136] (8,704 B -> 4 CTAs/SM, 0 bank conflicts) + L1 prefetch.
+template <bool SPLIT_K>
+__global__ __launch_bounds__(256, 4)
+void ggml_bf16_linear_m16_tc_cuda_kernel(
+    const __nv_bfloat16* __restrict__ W_bf16, // [N, K]
+    const __nv_bfloat16* __restrict__ X_bf16, // [M, K]
+    float* __restrict__ Y_f32,                // [M, N]
+    int M, int N, int K)
+{
+    union alignas(16) Smem {
+        __nv_bfloat16 s_A[2][16][136]; // 2 * 16 * 136 * 2B = 8,704 B (272 B stride = 68 banks = 4 mod 32)
+        float red[4][16][17];          // 4 * 16 * 17 * 4B = 4,352 B
+    };
+    __shared__ Smem smem;
+
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;  // 0..7
+    const int lane = tid & 31;
+    const int gid  = lane >> 2; // 0..7
+    const int t4   = lane & 3;  // 0..3
+
+    const int wn = warp & 1;    // 0..1 (2 x 8 rows = 16 output rows)
+    const int wk = warp >> 1;   // 0..3 (4 K-slices of 32 BF16 each = 128 K/iter)
+    const int n_base = int(blockIdx.x) * 16;
+    const int n_row  = min(n_base + wn * 8 + gid, N - 1);
+    const __nv_bfloat16* w_row = W_bf16 + size_t(n_row) * size_t(K);
+
+    const int a_r = tid >> 4;   // 0..15
+    const int a_u = tid & 15;   // 0..15 (8 BF16 = 16 bytes each = 128 BF16/row)
+    const int m_clamped = min(a_r, M - 1);
+    const __nv_bfloat16* x_row = X_bf16 + size_t(m_clamped) * size_t(K);
+
+    const int n_kb = K >> 7;
+    int kb_start = 0, kb_end = n_kb;
+    if constexpr (SPLIT_K) {
+        const int sid = int(blockIdx.y), ns = int(gridDim.y);
+        kb_start = (sid * n_kb) / ns;
+        kb_end   = ((sid + 1) * n_kb) / ns;
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    if (kb_start < kb_end) {
+        cuda_cp_async_16b(&smem.s_A[0][a_r][a_u * 8], x_row + size_t(kb_start) * 128ULL + size_t(a_u) * 8ULL);
+        cuda_cp_async_commit();
+        cuda_cp_async_wait_all();
+        __syncthreads();
+    }
+
+    for (int kb = kb_start; kb < kb_end; ++kb) {
+        const int cur = (kb - kb_start) & 1;
+        const int nxt = cur ^ 1;
+        const bool has_next = (kb + 1 < kb_end);
+        if (has_next) {
+            cuda_cp_async_16b(&smem.s_A[nxt][a_r][a_u * 8], x_row + size_t(kb + 1) * 128ULL + size_t(a_u) * 8ULL);
+            cuda_cp_async_commit();
+        }
+
+        const size_t k_off = size_t(kb) * 128ULL + size_t(wk) * 32ULL;
+        const __nv_bfloat16* wp = w_row + k_off;
+        const uint32_t b0_0 = __ldg(reinterpret_cast<const uint32_t*>(wp + t4 * 2));
+        const uint32_t b1_0 = __ldg(reinterpret_cast<const uint32_t*>(wp + 8 + t4 * 2));
+        const uint32_t b0_1 = __ldg(reinterpret_cast<const uint32_t*>(wp + 16 + t4 * 2));
+        const uint32_t b1_1 = __ldg(reinterpret_cast<const uint32_t*>(wp + 24 + t4 * 2));
+        if (has_next && t4 < 2) {
+            cuda_prefetch_l1(wp + 128 + t4 * 16);
+        }
+
+        const int kl0 = wk * 32 + t4 * 2;
+        const uint32_t a0_0 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid    ][kl0]);
+        const uint32_t a1_0 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid + 8][kl0]);
+        const uint32_t a2_0 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid    ][kl0 + 8]);
+        const uint32_t a3_0 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid + 8][kl0 + 8]);
+        cuda_mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, a0_0, a1_0, a2_0, a3_0, b0_0, b1_0);
+
+        const int kl1 = wk * 32 + 16 + t4 * 2;
+        const uint32_t a0_1 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid    ][kl1]);
+        const uint32_t a1_1 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid + 8][kl1]);
+        const uint32_t a2_1 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid    ][kl1 + 8]);
+        const uint32_t a3_1 = *reinterpret_cast<const uint32_t*>(&smem.s_A[cur][gid + 8][kl1 + 8]);
+        cuda_mma_m16n8k16_bf16(acc0, acc1, acc2, acc3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1);
+
+        if (has_next) {
+            cuda_cp_async_wait_all();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const int col0 = wn * 8 + t4 * 2 + 0;
+    const int col1 = wn * 8 + t4 * 2 + 1;
+    smem.red[wk][gid    ][col0] = acc0;
+    smem.red[wk][gid    ][col1] = acc1;
+    smem.red[wk][gid + 8][col0] = acc2;
+    smem.red[wk][gid + 8][col1] = acc3;
+    __syncthreads();
+
+    const int out_m = tid >> 4; // 0..15
+    const int out_c = tid & 15; // 0..15
+    const int out_n = n_base + out_c;
+    if (out_m < M && out_n < N) {
+        const float sum = smem.red[0][out_m][out_c] + smem.red[1][out_m][out_c] +
+                          smem.red[2][out_m][out_c] + smem.red[3][out_m][out_c];
+        if constexpr (SPLIT_K) {
+            atomicAdd(&Y_f32[size_t(out_m) * size_t(N) + size_t(out_n)], sum);
+        } else {
+            Y_f32[size_t(out_m) * size_t(N) + size_t(out_n)] = sum;
         }
     }
 }
@@ -17220,6 +17471,63 @@ static inline bool cuda_can_use_int8_tc() {
     return ok;
 }
 
+static bool cuda_can_use_bf16_mma() {
+    if (std::getenv("NEFON_NO_CUDA_BF16_MMA") != nullptr) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static std::atomic<int> cc_cache[32]{};
+    if (dev >= 0 && dev < 32) {
+        const int cached = cc_cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0) return cached > 0;
+    }
+    int major = 0;
+    bool ok = false;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major >= 8) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(
+                ggml_bf16_linear_m16_tc_cuda_kernel<false>)) == cudaSuccess &&
+            attr.binaryVersion >= 80) {
+            ok = true;
+        }
+    }
+    if (dev >= 0 && dev < 32) {
+        cc_cache[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+    }
+    return ok;
+}
+
+static bool launch_ggml_bf16_linear_m16_cuda(
+    const void* W_dev, const __nv_bfloat16* x_bf16, float* y_f32,
+    int M, int N, int K, cudaStream_t stream)
+{
+    if (!W_dev || !x_bf16 || !y_f32 || M <= 0 || M > 16 || N <= 0 || (N & 15) != 0 || (K & 127) != 0 ||
+        ((reinterpret_cast<uintptr_t>(W_dev) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) != 0) ||
+        !cuda_can_use_bf16_mma()) {
+        return false;
+    }
+    const int n_ctas = N >> 4;
+    const int n_kb = K >> 7;
+    int sk = 1;
+    if (std::getenv("NEFON_CUDA_NO_SPLITK") == nullptr) {
+        if (n_ctas <= 32 && n_kb >= 16) sk = 4;
+        else if (n_ctas <= 128 && n_kb >= 16) sk = 2;
+    }
+    if (sk > 1) {
+        HF_CUDA_CHECK(cudaMemsetAsync(y_f32, 0, size_t(M) * size_t(N) * sizeof(float), stream));
+        dim3 grid(n_ctas, sk);
+        ggml_bf16_linear_m16_tc_cuda_kernel<true><<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(W_dev), x_bf16, y_f32, M, N, K);
+    } else {
+        dim3 grid(n_ctas);
+        ggml_bf16_linear_m16_tc_cuda_kernel<false><<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(W_dev), x_bf16, y_f32, M, N, K);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+
 template <bool IS_PAIR>
 static inline void launch_q4k_dp4a_cuda_dispatch(
     const void* W0_dev, const void* W1_dev,
@@ -17232,9 +17540,12 @@ static inline void launch_q4k_dp4a_cuda_dispatch(
         const int n_ctas = (N + BN - 1) / BN;
         const int n_sb = K >> 8;
         int sk = 1;
-        if (n_ctas <= 16 && n_sb >= 16) sk = 8;
-        else if (n_ctas <= 40 && n_sb >= 8) sk = 4;
-        else if (n_ctas < 96 && n_sb >= 8) sk = 2;
+        if (std::getenv("NEFON_CUDA_NO_SPLITK") == nullptr) {
+            if (n_ctas <= 16 && n_sb >= 16) sk = 8;
+            else if (n_ctas <= 64 && n_sb >= 16) sk = 4;
+            else if (n_ctas <= 128 && n_sb >= 32) sk = 4;
+            else if (n_ctas <= 128 && n_sb >= 8) sk = 2;
+        }
         if (sk > 1) {
             HF_CUDA_CHECK(cudaMemsetAsync(y0_f32, 0, size_t(M) * size_t(N) * sizeof(float), stream));
             if constexpr (IS_PAIR) {

@@ -2213,6 +2213,76 @@ int main() {
 #else
         if (!run_q4k_q8in_suite("hip-default")) return 1;
 #endif
+
+        // Cross-platform BF16 M<=16 linear_bf16_in parity (exercises CUDA sm_80+ m16n8k16 TC + split-K & HIP WMMA)
+        {
+            struct BfCase { int M; int N; int K; };
+            const BfCase bf_cases[] = {
+                {1,  128,  512},
+                {3,  128,  512},
+                {13, 128,  2048}, // split-K sk=4 on CUDA (n_ctas=8, n_kb=16)
+                {16, 1664, 4096}, // DFlash-2 conv_proj shape: split-K sk=2 on CUDA (n_ctas=104, n_kb=32)
+            };
+            double worst_bf = 0.0;
+            for (const auto& c : bf_cases) {
+                std::mt19937 rng_bf(71000u + uint32_t(c.M * 97 + c.N));
+                std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+                std::vector<__nv_bfloat16> hw(size_t(c.N) * size_t(c.K));
+                std::vector<__nv_bfloat16> hx(size_t(c.M) * size_t(c.K));
+                std::vector<float> hxf(size_t(c.M) * size_t(c.K));
+                for (auto& v : hw) v = __float2bfloat16(dist(rng_bf));
+                for (size_t i = 0; i < hx.size(); ++i) {
+                    hx[i] = __float2bfloat16(dist(rng_bf));
+                    hxf[i] = __bfloat162float(hx[i]);
+                }
+                std::vector<int> check_rows = {0};
+                if (c.M > 1) check_rows.push_back(c.M - 1);
+                std::vector<std::vector<float>> ref(check_rows.size());
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    ref[ri].resize(size_t(c.N));
+                    gemv_cpu(uint32_t(GgmlType::BF16), hw.data(), hxf.data() + size_t(check_rows[ri]) * size_t(c.K),
+                             ref[ri].data(), c.N, c.K);
+                }
+                __nv_bfloat16 *dw = nullptr, *dx = nullptr;
+                float* dy = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dw, hw.size() * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dy, size_t(c.M) * size_t(c.N) * sizeof(float)));
+                HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                std::vector<uint32_t> qnan(size_t(c.M) * size_t(c.N), 0x7FC00000u);
+                HF_CUDA_CHECK(cudaMemcpy(dy, qnan.data(), qnan.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                launch_ggml_linear_bf16_in(uint32_t(GgmlType::BF16), dw, dx, dy, c.M, c.N, c.K,
+                                           d_w_bf, size_t(N) * size_t(K), d_y_bf, cublas, nullptr);
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> hy(size_t(c.M) * size_t(c.N));
+                HF_CUDA_CHECK(cudaMemcpy(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < hy.size(); ++i) {
+                    if (!std::isfinite(hy[i])) {
+                        std::fprintf(stderr, "FAIL bf16_m16 non-finite M=%d N=%d K=%d idx=%zu\n", c.M, c.N, c.K, i);
+                        return 1;
+                    }
+                }
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    const int m = check_rows[ri];
+                    double e2 = 0.0, r2 = 1e-12;
+                    for (int n = 0; n < c.N; ++n) {
+                        const double d = double(hy[size_t(m) * size_t(c.N) + size_t(n)]) - double(ref[ri][size_t(n)]);
+                        e2 += d * d;
+                        r2 += double(ref[ri][size_t(n)]) * double(ref[ri][size_t(n)]);
+                    }
+                    const double rel = std::sqrt(e2 / r2);
+                    worst_bf = std::max(worst_bf, rel);
+                    if (rel > 5e-4) {
+                        std::fprintf(stderr, "FAIL bf16_m16 M=%d N=%d K=%d m=%d rms_rel=%.3e\n", c.M, c.N, c.K, m, rel);
+                        return 1;
+                    }
+                }
+                (void)cudaFree(dw); (void)cudaFree(dx); (void)cudaFree(dy);
+            }
+            std::printf("  [PASS] BF16 M<=16 linear_bf16_in parity (incl. conv_proj 1664x4096): worst_rms_rel=%.2e\n", worst_bf);
+        }
     }
 
     cublasDestroy(cublas);

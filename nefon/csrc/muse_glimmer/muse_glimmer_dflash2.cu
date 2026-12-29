@@ -2365,6 +2365,13 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 d_x_, lw.attn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
             mg_df2_bf16_linear_m16_wmma_gfx11_kernel<<<DYN / 16, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(lw.attn_conv_proj.ptr), d_x_bf16_, d_dyn_, total_B, DYN, H);
+#elif !defined(__HIP_PLATFORM_AMD__)
+        } else if (lw.attn_conv_proj.type == 30 && total_B <= 16 && (DYN & 15) == 0 && (H & 127) == 0 &&
+                   std::getenv("NEFON_DF2_NO_WMMA_CONV") == nullptr) {
+            mg_df2_rmsnorm_f32_bf16_kernel<<<total_B, 256, 0, stream>>>(
+                d_x_, lw.attn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
+            ggml_q::launch_ggml_linear_bf16_in(lw.attn_conv_proj.type, lw.attn_conv_proj.ptr, d_x_bf16_, d_dyn_,
+                                               total_B, DYN, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, total_B, H, rms_eps_, stream);
@@ -2545,6 +2552,13 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 d_x_, lw.ffn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
             mg_df2_bf16_linear_m16_wmma_gfx11_kernel<<<DYN / 16, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(lw.ffn_conv_proj.ptr), d_x_bf16_, d_dyn_, total_B, DYN, H);
+#elif !defined(__HIP_PLATFORM_AMD__)
+        } else if (lw.ffn_conv_proj.type == 30 && total_B <= 16 && (DYN & 15) == 0 && (H & 127) == 0 &&
+                   std::getenv("NEFON_DF2_NO_WMMA_CONV") == nullptr) {
+            mg_df2_rmsnorm_f32_bf16_kernel<<<total_B, 256, 0, stream>>>(
+                d_x_, lw.ffn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
+            ggml_q::launch_ggml_linear_bf16_in(lw.ffn_conv_proj.type, lw.ffn_conv_proj.ptr, d_x_bf16_, d_dyn_,
+                                               total_B, DYN, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, total_B, H, rms_eps_, stream);
@@ -2752,6 +2766,11 @@ void MuseGlimmerDFlash2::run_draft_layers(
             ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(n_pred) * size_t(H), stream);
             mg_df2_bf16_linear_m16_wmma_gfx11_kernel<<<selector_dim_ / 16, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(w_sel_hidden_.ptr), d_x_bf16_, d_sel_feat_, n_pred, selector_dim_, H);
+#elif !defined(__HIP_PLATFORM_AMD__)
+        } else if (w_sel_hidden_.type == 30u && n_pred <= 16 && (selector_dim_ & 15) == 0 && (H & 127) == 0) {
+            ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(n_pred) * size_t(H), stream);
+            ggml_q::launch_ggml_linear_bf16_in(w_sel_hidden_.type, w_sel_hidden_.ptr, d_x_bf16_, d_sel_feat_,
+                                               n_pred, selector_dim_, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
             ggml_q::launch_ggml_linear(w_sel_hidden_.type, w_sel_hidden_.ptr, d_x_norm_, d_sel_feat_,
