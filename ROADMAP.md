@@ -16,7 +16,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#30](https://github.com/catonooka/nefon/issues/30) | **P0** | DONE (`PR #117`) | `performance`, `memory` | perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables |
 | [#31](https://github.com/catonooka/nefon/issues/31) | **P1** | DONE (`PR #43, #44`) | `enhancement`, `memory`, `long-context` | feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context |
 | [#32](https://github.com/catonooka/nefon/issues/32) | **P2** | TODO in `v0.4.13` | `experiment`, `memory`, `prefix-cache` | feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills |
-| [#33](https://github.com/catonooka/nefon/issues/33) | **P1** | 75% DONE in `v0.4.13` | `enhancement`, `speculative-decoding` | feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix |
+| [#33](https://github.com/catonooka/nefon/issues/33) | **P1** | DONE (`v0.7.16`, [PR #126](https://github.com/catonooka/nefon/pull/126)) | `enhancement`, `speculative-decoding` | feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix |
 | [#34](https://github.com/catonooka/nefon/issues/34) | **P1** | PARTIAL in `v0.4.13` | `experiment`, `speculative-decoding`, `performance` | perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification |
 | [#35](https://github.com/catonooka/nefon/issues/35) | **P2** | DONE (`v0.7.15`, [PR #125](https://github.com/catonooka/nefon/pull/125)) | `enhancement`, `serving`, `performance` | feat(serving): Add Copy-on-Write GDN state and refcounted paged QSA KV to continuous micro-batching (`B=2..8`) |
 | [#36](https://github.com/catonooka/nefon/issues/36) | **P1** | DONE (`PR #76`) | `enhancement`, `tool-calling`, `serving` | feat(serving): Integrate zero-overhead CPU-async FSM constrained decoding for JSON Schema and tool calls |
@@ -61,7 +61,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 
 ## 4. Speculative Decoding, Native MTP & Drafter Calibration
 
-- [ ] **[#33](https://github.com/catonooka/nefon/issues/33) — [P1] feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix** *(75% DONE in `v0.4.13`)*
+- [x] **[#33](https://github.com/catonooka/nefon/issues/33) — [P1] feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix** *(DONE in `v0.7.16`, [PR #126](https://github.com/catonooka/nefon/pull/126))*
   - **Labels:** `P1`, `enhancement`, `speculative-decoding`
   - **Target:** Load standalone `~430 MB` EXL3 MTP sidecars cleanly on any checkpoint and publish measured wall-clock `tok/s` + acceptance-rate gains across codegen and `<think>` workloads on CUDA & HIP.
 - [ ] **[#34](https://github.com/catonooka/nefon/issues/34) — [P1] perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification** *(PARTIAL in `v0.4.13`)*
