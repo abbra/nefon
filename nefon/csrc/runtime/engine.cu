@@ -1022,6 +1022,18 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_ngram_inv_     = sb.alloc_typed<int32_t>(static_cast<size_t>(MC) * ModelConfig::PLE_NUM_HEADS);
     d_ngram_heads_   = sb.alloc_typed<int32_t>(static_cast<size_t>(MC) * ModelConfig::PLE_NUM_HEADS);
     d_streams_       = sb.alloc_typed<float>(static_cast<size_t>(MC) * ModelConfig::HC_FLAT_DIM);
+    const HcStreamMode hc_mode = hc_fp8_streams_mode();
+    use_hc_fp8_streams_ = (hc_mode != HcStreamMode::OFF);
+    if (use_hc_fp8_streams_) {
+        const size_t elem_bytes = (hc_mode == HcStreamMode::FP16) ? sizeof(half) : sizeof(uint8_t);
+        d_streams_fp8_.data   = sb.alloc_typed<uint8_t>(static_cast<size_t>(MC) * ModelConfig::HC_FLAT_DIM * elem_bytes);
+        d_streams_fp8_.scales = (hc_mode == HcStreamMode::FP16)
+            ? nullptr
+            : sb.alloc_typed<half>(static_cast<size_t>(MC) * ModelConfig::HC_MULT * HcFp8Streams::NUM_GROUPS);
+        d_streams_fp8_.mode   = hc_mode;
+    } else {
+        d_streams_fp8_ = {};
+    }
     d_mixed_         = sb.alloc_typed<half>(static_cast<size_t>(MC) * ModelConfig::HIDDEN_SIZE);
     d_sublayer_y_    = sb.alloc_typed<float>(static_cast<size_t>(MC) * ModelConfig::HIDDEN_SIZE);
     d_post_a_        = sb.alloc_typed<float>(static_cast<size_t>(MC) * ModelConfig::HC_MULT);
@@ -1370,6 +1382,7 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
     qsa_bd.slot_kv_cap    = slot_kv_cap_;
     qsa_bd.d_slot_ids     = d_batch_pkt_->slot_ids;
 
+    const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr);
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
             if (pend_y != nullptr) {
@@ -1384,12 +1397,22 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
                 d_work_scratch_, cublas_, B, stream_compute_,
                 /*reset_per_64=*/false, 0xFFFFFFFFu, nullptr,
                 d_batch_pkt_->ple_conv_ptrs);
+            if (use_fp8) {
+                launch_pack_streams_f32_to_fp8(d_streams_, d_streams_fp8_, B, stream_compute_);
+            }
         }
 
         const auto& lw = weights_.layers[l];
-        launch_gated_residual_mix(
-            d_streams_, lw.attn_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
+        const bool layer_fp8 = use_fp8 && (l >= ModelConfig::PLE_LAYER_IDX);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
+        }
 
         if (lw.is_qsa) {
             launch_qsa_forward(
@@ -1412,9 +1435,15 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
 
-        launch_gated_residual_mix(
-            d_streams_, lw.mlp_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
+        }
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, B, stream_compute_,
                            stream_aux_, ev_fork_, ev_join_);
         pend_y = d_sublayer_y_;
@@ -1422,9 +1451,15 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
         std::swap(cur_post, alt_post);
     }
 
-    launch_gated_residual_mix(
-        d_streams_, weights_.final_mixer, pend_y, pend_post,
-        d_mixed_, nullptr, d_work_scratch_, cublas_, B, stream_compute_);
+    if (use_fp8) {
+        launch_gated_residual_mix_fp8(
+            d_streams_fp8_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, B, stream_compute_);
+    } else {
+        launch_gated_residual_mix(
+            d_streams_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, B, stream_compute_);
+    }
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, B, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
@@ -1449,6 +1484,7 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     float* cur_post = d_post_a_;
     float* alt_post = d_post_b_;
 
+    const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr);
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
             if (pend_y != nullptr) {
@@ -1462,12 +1498,22 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                 state_, /*speculative_verify=*/true,
                 d_work_scratch_, cublas_, M, stream_compute_,
                 /*reset_per_64=*/false, 0xFFFFFFFFu, &d_ver_pkt_->branch_b_idx);
+            if (use_fp8) {
+                launch_pack_streams_f32_to_fp8(d_streams_, d_streams_fp8_, M, stream_compute_);
+            }
         }
 
         const auto& lw = weights_.layers[l];
-        launch_gated_residual_mix(
-            d_streams_, lw.attn_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        const bool layer_fp8 = use_fp8 && (l >= ModelConfig::PLE_LAYER_IDX);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        }
 
         if (lw.is_qsa) {
             launch_qsa_forward(
@@ -1489,9 +1535,15 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
 
-        launch_gated_residual_mix(
-            d_streams_, lw.mlp_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        }
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
                            stream_aux_, ev_fork_, ev_join_);
         pend_y = d_sublayer_y_;
@@ -1500,17 +1552,27 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
         if (dflash2_.loaded()) {
             const int tap_slot = dflash2_.tap_slot_for_layer(l);
             if (tap_slot >= 0) {
+                if (layer_fp8) {
+                    launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_streams_, M, stream_compute_);
+                }
                 dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, M, stream_compute_);
             }
         }
     }
 
-    launch_gated_residual_mix(
-        d_streams_, weights_.final_mixer, pend_y, pend_post,
-        d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_verify_streams_, d_streams_,
-                                  static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
-                                  cudaMemcpyDeviceToDevice, stream_compute_));
+    if (use_fp8) {
+        launch_gated_residual_mix_fp8(
+            d_streams_fp8_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
+        launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_verify_streams_, M, stream_compute_);
+    } else {
+        launch_gated_residual_mix(
+            d_streams_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_verify_streams_, d_streams_,
+                                      static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream_compute_));
+    }
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
@@ -1543,6 +1605,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
     float* cur_post = d_post_a_;
     float* alt_post = d_post_b_;
 
+    const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr);
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
             if (pend_y != nullptr) {
@@ -1555,12 +1618,22 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
                 d_m1_packet_->ngram_rows, d_m1_seq16_, d_m1_seq16_, ModelConfig::PLE_NUM_HEADS,
                 state_, /*speculative_verify=*/false,
                 d_work_scratch_, cublas_, 1, stream_compute_);
+            if (use_fp8) {
+                launch_pack_streams_f32_to_fp8(d_streams_, d_streams_fp8_, 1, stream_compute_);
+            }
         }
 
         const auto& lw = weights_.layers[l];
-        launch_gated_residual_mix(
-            d_streams_, lw.attn_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
+        const bool layer_fp8 = use_fp8 && (l >= ModelConfig::PLE_LAYER_IDX);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
+        }
 
         if (lw.is_qsa) {
             launch_qsa_forward(
@@ -1579,9 +1652,15 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
 
-        launch_gated_residual_mix(
-            d_streams_, lw.mlp_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
+        }
 
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, 1, stream_compute_,
                            stream_aux_, ev_fork_, ev_join_);
@@ -1591,14 +1670,23 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
         if (dflash2_.loaded()) {
             const int tap_slot = dflash2_.tap_slot_for_layer(l);
             if (tap_slot >= 0) {
+                if (layer_fp8) {
+                    launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_streams_, 1, stream_compute_);
+                }
                 dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, 1, stream_compute_);
             }
         }
     }
 
-    launch_gated_residual_mix(
-        d_streams_, weights_.final_mixer, pend_y, pend_post,
-        d_mixed_, nullptr, d_work_scratch_, cublas_, 1, stream_compute_);
+    if (use_fp8) {
+        launch_gated_residual_mix_fp8(
+            d_streams_fp8_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, 1, stream_compute_);
+    } else {
+        launch_gated_residual_mix(
+            d_streams_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, 1, stream_compute_);
+    }
     HF_CUDA_CHECK(cudaMemcpyAsync(d_last_mixed_, d_mixed_,
                                   ModelConfig::HIDDEN_SIZE * sizeof(half),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
@@ -2325,6 +2413,7 @@ const float* HyperFoldEngine::forward_tokens(
         };
 
         // 3. Run all 40 backbone layers!
+        const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr) && !(hooks && hooks->on_snap);
         for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
             // PLE executes BEFORE 0-indexed Layer 1 (flush any deferred L0 residual update first!)
             if (l == ModelConfig::PLE_LAYER_IDX) {
@@ -2348,15 +2437,25 @@ const float* HyperFoldEngine::forward_tokens(
                     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
                     hooks->on_snap("layers.1.ple", d_streams_, static_cast<size_t>(chunk) * ModelConfig::HC_FLAT_DIM, false);
                 }
+                if (use_fp8) {
+                    launch_pack_streams_f32_to_fp8(d_streams_, d_streams_fp8_, chunk, stream_compute_);
+                }
             }
 
             const auto& lw = weights_.layers[l];
+            const bool layer_fp8 = use_fp8 && (l >= ModelConfig::PLE_LAYER_IDX);
 
             // --- Sublayer A: Attn / GDN ---
             prof_begin();
-            launch_gated_residual_mix(
-                d_streams_, lw.attn_hc, pend_y, pend_post,
-                d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            if (layer_fp8) {
+                launch_gated_residual_mix_fp8(
+                    d_streams_fp8_, lw.attn_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            } else {
+                launch_gated_residual_mix(
+                    d_streams_, lw.attn_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            }
             prof_end(t_hc_ms);
 
             if (lw.is_qsa) {
@@ -2397,9 +2496,15 @@ const float* HyperFoldEngine::forward_tokens(
 
             // --- Sublayer B: 256-Expert MoE + Shared Expert ---
             prof_begin();
-            launch_gated_residual_mix(
-                d_streams_, lw.mlp_hc, pend_y, pend_post,
-                d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            if (layer_fp8) {
+                launch_gated_residual_mix_fp8(
+                    d_streams_fp8_, lw.mlp_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            } else {
+                launch_gated_residual_mix(
+                    d_streams_, lw.mlp_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            }
             prof_end(t_hc_ms);
 
             prof_begin();
@@ -2412,6 +2517,9 @@ const float* HyperFoldEngine::forward_tokens(
             if (need_df2_taps) {
                 const int tap_slot = dflash2_.tap_slot_for_layer(l);
                 if (tap_slot >= 0) {
+                    if (layer_fp8) {
+                        launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_streams_, chunk, stream_compute_);
+                    }
                     dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, chunk, stream_compute_);
                 }
             }
@@ -2437,16 +2545,30 @@ const float* HyperFoldEngine::forward_tokens(
 
         // Flush final residual apply before final combine-less hyper_connection_mixer
         if (is_last_chunk && compute_logits) {
-            launch_gated_residual_mix(
-                d_streams_, weights_.final_mixer, pend_y, pend_post,
-                d_mixed_, nullptr, d_work_scratch_, cublas_, chunk, stream_compute_);
+            if (use_fp8) {
+                launch_gated_residual_mix_fp8(
+                    d_streams_fp8_, weights_.final_mixer, pend_y, pend_post,
+                    d_mixed_, nullptr, d_work_scratch_, cublas_, chunk, stream_compute_);
+                launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_streams_, chunk, stream_compute_);
+            } else {
+                launch_gated_residual_mix(
+                    d_streams_, weights_.final_mixer, pend_y, pend_post,
+                    d_mixed_, nullptr, d_work_scratch_, cublas_, chunk, stream_compute_);
+            }
 
             if (hooks && hooks->on_snap) {
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
                 hooks->on_snap("hyper_connection_mixer", d_mixed_, static_cast<size_t>(chunk) * ModelConfig::HIDDEN_SIZE, true);
             }
         } else if (pend_y != nullptr) {
-            launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
+            if (use_fp8) {
+                if (weights_.mtp.loaded) {
+                    launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_streams_, chunk, stream_compute_);
+                    launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
+                }
+            } else {
+                launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
+            }
         }
 
         // Prefill MTP QSA KV cache BEFORE overwriting d_prev_streams_ with R[past_len + chunk - 1]
@@ -2602,6 +2724,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
         float* cur_post = d_post_a_;
         float* alt_post = d_post_b_;
 
+        const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr);
         for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
             if (l == ModelConfig::PLE_LAYER_IDX) {
                 if (pend_y != nullptr) {
@@ -2617,12 +2740,22 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                     d_work_scratch_, cublas_, chunk, stream_compute_);
                 HF_CUDA_CHECK(cudaEventRecord(ev_ple_done_, stream_compute_));
                 ple_dma_in_flight_ = true;
+                if (use_fp8) {
+                    launch_pack_streams_f32_to_fp8(d_streams_, d_streams_fp8_, chunk, stream_compute_);
+                }
             }
 
             const auto& lw = weights_.layers[l];
-            launch_gated_residual_mix(
-                d_streams_, lw.attn_hc, pend_y, pend_post,
-                d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            const bool layer_fp8 = use_fp8 && (l >= ModelConfig::PLE_LAYER_IDX);
+            if (layer_fp8) {
+                launch_gated_residual_mix_fp8(
+                    d_streams_fp8_, lw.attn_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            } else {
+                launch_gated_residual_mix(
+                    d_streams_, lw.attn_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            }
 
             if (lw.is_qsa) {
                 launch_qsa_forward(
@@ -2640,9 +2773,15 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
 
-            launch_gated_residual_mix(
-                d_streams_, lw.mlp_hc, pend_y, pend_post,
-                d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            if (layer_fp8) {
+                launch_gated_residual_mix_fp8(
+                    d_streams_fp8_, lw.mlp_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            } else {
+                launch_gated_residual_mix(
+                    d_streams_, lw.mlp_hc, pend_y, pend_post,
+                    d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
+            }
             launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
                                nullptr, nullptr, nullptr, -1, cublas_);
             pend_y = d_sublayer_y_;
@@ -2651,13 +2790,19 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
         }
 
         if (is_last_chunk && compute_logits) {
-            launch_gated_residual_mix(
-                d_streams_, weights_.final_mixer, pend_y, pend_post,
-                d_mixed_, nullptr, d_work_scratch_, cublas_, chunk, stream_compute_);
+            if (use_fp8) {
+                launch_gated_residual_mix_fp8(
+                    d_streams_fp8_, weights_.final_mixer, pend_y, pend_post,
+                    d_mixed_, nullptr, d_work_scratch_, cublas_, chunk, stream_compute_);
+            } else {
+                launch_gated_residual_mix(
+                    d_streams_, weights_.final_mixer, pend_y, pend_post,
+                    d_mixed_, nullptr, d_work_scratch_, cublas_, chunk, stream_compute_);
+            }
             const half* last_hidden = d_mixed_ + static_cast<size_t>(chunk - 1) * ModelConfig::HIDDEN_SIZE;
             launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
             last_logits_ptr = d_logits_;
-        } else if (pend_y != nullptr) {
+        } else if (pend_y != nullptr && !use_fp8) {
             launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
         }
 
@@ -6011,6 +6156,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         }
     };
 
+    const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr);
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         if (l == ModelConfig::PLE_LAYER_IDX) {
             pb();
@@ -6027,14 +6173,24 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
                 d_work_scratch_, cublas_, M, stream_compute_);
             HF_CUDA_CHECK(cudaEventRecord(ev_ple_done_, stream_compute_));
             ple_dma_in_flight_ = true;
+            if (use_fp8) {
+                launch_pack_streams_f32_to_fp8(d_streams_, d_streams_fp8_, M, stream_compute_);
+            }
             pe(t_ple);
         }
 
         const auto& lw = weights_.layers[l];
+        const bool layer_fp8 = use_fp8 && (l >= ModelConfig::PLE_LAYER_IDX);
         pb();
-        launch_gated_residual_mix(
-            d_streams_, lw.attn_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.attn_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        }
         pe(t_hc);
 
         pb();
@@ -6058,9 +6214,15 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         std::swap(cur_post, alt_post);
 
         pb();
-        launch_gated_residual_mix(
-            d_streams_, lw.mlp_hc, pend_y, pend_post,
-            d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        if (layer_fp8) {
+            launch_gated_residual_mix_fp8(
+                d_streams_fp8_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        } else {
+            launch_gated_residual_mix(
+                d_streams_, lw.mlp_hc, pend_y, pend_post,
+                d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
+        }
         pe(t_hc);
 
         pb();
@@ -6073,21 +6235,29 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (dflash2_.loaded()) {
             const int tap_slot = dflash2_.tap_slot_for_layer(l);
             if (tap_slot >= 0) {
+                if (layer_fp8) {
+                    launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_streams_, M, stream_compute_);
+                }
                 dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, M, stream_compute_);
             }
         }
     }
 
     pb();
-    launch_gated_residual_mix(
-        d_streams_, weights_.final_mixer, pend_y, pend_post,
-        d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
+    if (use_fp8) {
+        launch_gated_residual_mix_fp8(
+            d_streams_fp8_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
+        launch_unpack_streams_fp8_to_f32(d_streams_fp8_, d_verify_streams_, M, stream_compute_);
+    } else {
+        launch_gated_residual_mix(
+            d_streams_, weights_.final_mixer, pend_y, pend_post,
+            d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_verify_streams_, d_streams_,
+                                      static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream_compute_));
+    }
     pe(t_hc);
-
-    // Preserve all M pre-collapse 4-stream stacks for the drafter's next step!
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_verify_streams_, d_streams_,
-                                  static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
-                                  cudaMemcpyDeviceToDevice, stream_compute_));
 
     // Project ALL M verify positions through 6-bpw lm_head -> d_logits_ [M, 248320]!
     pb();

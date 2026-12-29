@@ -30,6 +30,24 @@
 namespace hf {
 
 // Test-only entry points defined in the corresponding production translation units.
+void test_launch_fp8_e4m3_codec_roundtrip(
+    const float* in_f32,
+    uint8_t* out_fp8,
+    float* out_rt_f32,
+    int n,
+    cudaStream_t stream);
+
+void test_launch_gated_residual_mix_m1_mode(
+    bool use_dp4a,
+    float* streams_f32,
+    const GatedResidualWeights& gr,
+    const float* y_prev_f32,
+    const float* post_prev_f32,
+    half* out_mixed_f16,
+    float* out_post_f32,
+    void* scratch,
+    cudaStream_t stream);
+
 void test_launch_gr_apply_rmsnorm_inject_4h(
     bool singlepass,
     float* streams,
@@ -629,6 +647,252 @@ void test_gdn_prefill_fusion_parity() {
     check_parity("GDN prefill updated gdn_state vs baseline", state_stats, false, 1e-5f, 1e-5f);
 }
 
+// Test 5: Block-scaled FP8 E4M3FN codec + 4-stream HyperConnections parity (Issue #28)
+float ref_fp8_e4m3_decode(uint8_t b) {
+    const bool neg = (b & 0x80u) != 0u;
+    const int e = (b >> 3) & 0x0F;
+    const int m = b & 0x07;
+    if (e == 15 && m == 7) return std::nanf("");
+    float v = (e == 0) ? (static_cast<float>(m) / 512.0f)
+                       : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+    return neg ? -v : v;
+}
+
+void test_hc_fp8_streams_parity() {
+    std::printf("[Test 5] Block-scaled FP8 E4M3FN codec & HC residual stream parity\n");
+    cudaStream_t stream = nullptr;
+    CublasHandle cublas;
+
+    // 5a. Exhaustive 254 finite E4M3FN codepoints round-trip exact bit-for-bit + saturation bounds.
+    {
+        std::vector<float> in_vals;
+        std::vector<uint8_t> exp_codes;
+        for (int b = 0; b < 256; ++b) {
+            if ((b & 0x7F) == 0x7F) continue; // skip NaN
+            in_vals.push_back(ref_fp8_e4m3_decode(static_cast<uint8_t>(b)));
+            exp_codes.push_back(static_cast<uint8_t>(b));
+        }
+        // Add saturation and zero edge cases (keep even length for x2 codec)
+        in_vals.push_back(1000.0f);  exp_codes.push_back(0x7Eu);
+        in_vals.push_back(-1000.0f); exp_codes.push_back(0xFEu);
+
+        const int n = static_cast<int>(in_vals.size());
+        DeviceBuffer<float> d_in(n), d_rt(n);
+        DeviceBuffer<uint8_t> d_fp8(n);
+        d_in.upload(in_vals);
+        test_launch_fp8_e4m3_codec_roundtrip(d_in.ptr, d_fp8.ptr, d_rt.ptr, n, stream);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint8_t> got_codes(n);
+        std::vector<float> got_rt(n);
+        d_fp8.download(got_codes);
+        d_rt.download(got_rt);
+
+        int code_mismatches = 0;
+        int val_mismatches = 0;
+        for (int i = 0; i < n; ++i) {
+            if (got_codes[i] != exp_codes[i]) ++code_mismatches;
+            const float expected_rt = ref_fp8_e4m3_decode(exp_codes[i]);
+            if (got_rt[i] != expected_rt) ++val_mismatches;
+        }
+        check(code_mismatches == 0 && val_mismatches == 0,
+              "FP8 E4M3FN exhaustive 254 finite codepoints + saturation exact round-trip");
+    }
+
+    // 5b. Pack/unpack block-128 fidelity and launch_gated_residual_mix_fp8 vs FP32 baseline across M=1,4,64.
+    constexpr int kMValues[] = {1, 4, 64};
+    constexpr int kRank = ModelConfig::HC_RANK;
+    const auto norm_w_h  = make_f16(kHcFlat, 501, 0.25f);
+    std::vector<half> norm_w_p1_h(kHcFlat);
+    for (int i = 0; i < kHcFlat; ++i) norm_w_p1_h[i] = __float2half_rn(1.0f + __half2float(norm_w_h[i]));
+    const auto down_h   = make_f16(static_cast<size_t>(kRank) * kHcFlat, 502, 0.04f);
+    const auto up_h     = make_f16(static_cast<size_t>(kHcFlat) * kRank, 503, 0.04f);
+    const auto inject_h = make_f16(static_cast<size_t>(kHcMult) * kHcFlat, 504, 0.04f);
+
+    DeviceBuffer<half> d_norm(kHcFlat), d_down(down_h.size()), d_up(up_h.size()), d_inj(inject_h.size());
+    d_norm.upload(norm_w_p1_h);
+    d_down.upload(down_h);
+    d_up.upload(up_h);
+    d_inj.upload(inject_h);
+
+    DeviceBuffer<int8_t> d_down_i8(down_h.size()), d_up_i8(up_h.size());
+    DeviceBuffer<float>  d_down_sc(kRank * 4), d_up_sc(kHcFlat);
+    launch_quantize_hc_f16_to_i8(d_down.ptr, d_down_i8.ptr, d_down_sc.ptr, kRank * 4, kHidden, stream);
+    launch_quantize_hc_f16_to_i8(d_up.ptr, d_up_i8.ptr, d_up_sc.ptr, kHcFlat, kRank, stream);
+
+    GatedResidualWeights gr{};
+    gr.hc_norm_plus1 = d_norm.ptr;
+    gr.down          = d_down.ptr;
+    gr.up            = d_up.ptr;
+    gr.inject        = d_inj.ptr;
+    gr.down_i8       = d_down_i8.ptr;
+    gr.down_scale    = d_down_sc.ptr;
+    gr.up_i8         = d_up_i8.ptr;
+    gr.up_scale      = d_up_sc.ptr;
+    gr.has_inject    = true;
+
+    DeviceBuffer<uint8_t> d_scratch(192ULL << 20);
+
+    struct ModeSpec {
+        HcStreamMode mode;
+        const char* name;
+        size_t elem_bytes;
+        double min_pack_cos;
+        double min_mix_cos;
+    };
+    const ModeSpec specs[] = {
+        {HcStreamMode::INT8_B128, "INT8_B128", 1, 0.9999, 0.9995},
+        {HcStreamMode::FP8_E4M3,  "FP8_E4M3",  1, 0.9990, 0.9980},
+        {HcStreamMode::FP16,      "FP16",      2, 0.99999, 0.9995},
+    };
+
+    for (const auto& sp : specs) {
+        for (int M : kMValues) {
+            const size_t s_elems = static_cast<size_t>(M) * kHcFlat;
+            const size_t g_elems = static_cast<size_t>(M) * kHcMult * HcFp8Streams::NUM_GROUPS;
+            const auto s_init = make_f32(s_elems, 600 + M, 1.5f);
+            const auto y_prev = make_f32(static_cast<size_t>(M) * kHidden, 610 + M, 0.35f);
+            const auto p_prev = make_f32(static_cast<size_t>(M) * kHcMult, 620 + M, 0.8f);
+
+            DeviceBuffer<float> d_s_ref(s_elems), d_s_rt(s_elems), d_y(y_prev.size()), d_p(p_prev.size());
+            DeviceBuffer<uint8_t> d_fp8_data(s_elems * sp.elem_bytes);
+            DeviceBuffer<half> d_fp8_sc(g_elems);
+            DeviceBuffer<half> d_mix_ref(static_cast<size_t>(M) * kHidden);
+            DeviceBuffer<half> d_mix_fp8(static_cast<size_t>(M) * kHidden);
+            DeviceBuffer<float> d_post_ref(static_cast<size_t>(M) * kHcMult);
+            DeviceBuffer<float> d_post_fp8(static_cast<size_t>(M) * kHcMult);
+
+            d_s_ref.upload(s_init);
+            d_y.upload(y_prev);
+            d_p.upload(p_prev);
+
+            HcFp8Streams fp8{d_fp8_data.ptr, (sp.mode == HcStreamMode::FP16) ? nullptr : d_fp8_sc.ptr, sp.mode};
+            launch_pack_streams_f32_to_fp8(d_s_ref.ptr, fp8, M, stream);
+            launch_unpack_streams_fp8_to_f32(fp8, d_s_rt.ptr, M, stream);
+
+            launch_gated_residual_mix(
+                d_s_ref.ptr, gr, d_y.ptr, d_p.ptr,
+                d_mix_ref.ptr, d_post_ref.ptr, d_scratch.ptr, cublas.handle, M, stream);
+            launch_gated_residual_mix_fp8(
+                fp8, gr, d_y.ptr, d_p.ptr,
+                d_mix_fp8.ptr, d_post_fp8.ptr, d_scratch.ptr, cublas.handle, M, stream);
+            HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> s_rt(s_elems), post_ref(M * kHcMult), post_fp8(M * kHcMult);
+            d_s_rt.download(s_rt);
+            d_post_ref.download(post_ref);
+            d_post_fp8.download(post_fp8);
+            const auto mix_ref_b = read_half_bits(d_mix_ref.ptr, static_cast<size_t>(M) * kHidden);
+            const auto mix_fp8_b = read_half_bits(d_mix_fp8.ptr, static_cast<size_t>(M) * kHidden);
+
+            double dot_s = 0.0, na_s = 0.0, nb_s = 0.0;
+            for (size_t i = 0; i < s_elems; ++i) {
+                dot_s += double(s_init[i]) * double(s_rt[i]);
+                na_s  += double(s_init[i]) * double(s_init[i]);
+                nb_s  += double(s_rt[i]) * double(s_rt[i]);
+            }
+            const double cos_s = dot_s / (std::sqrt(na_s * nb_s) + 1e-12);
+
+            double dot_m = 0.0, na_m = 0.0, nb_m = 0.0;
+            for (size_t i = 0; i < mix_ref_b.size(); ++i) {
+                const double a = half_bits_to_float(mix_ref_b[i]);
+                const double b = half_bits_to_float(mix_fp8_b[i]);
+                dot_m += a * b; na_m += a * a; nb_m += b * b;
+            }
+            const double cos_m = dot_m / (std::sqrt(na_m * nb_m) + 1e-12);
+
+            float post_max_abs = 0.0f;
+            for (size_t i = 0; i < post_ref.size(); ++i) {
+                post_max_abs = std::max(post_max_abs, std::fabs(post_ref[i] - post_fp8[i]));
+            }
+
+            char lbl[160];
+            std::snprintf(lbl, sizeof(lbl), "[%s] M=%d pack/unpack cos=%.6f (>=%.5f)", sp.name, M, cos_s, sp.min_pack_cos);
+            check(cos_s >= sp.min_pack_cos, lbl);
+            std::snprintf(lbl, sizeof(lbl), "[%s] M=%d HC mix cos=%.6f (>=%.4f) post_max_abs=%.4g (<=0.05)",
+                          sp.name, M, cos_m, sp.min_mix_cos, post_max_abs);
+            check(cos_m >= sp.min_mix_cos && post_max_abs <= 0.05f, lbl);
+        }
+    }
+
+    // 5c. Microbenchmark 81 x M=1 HC calls (full 40-layer token budget) FP32 baseline vs compact+dp4a.
+    {
+        DeviceBuffer<float> d_s(kHcFlat), d_y(kHidden), d_p(kHcMult), d_post(kHcMult);
+        DeviceBuffer<uint8_t> d_c(kHcFlat * 2);
+        DeviceBuffer<half> d_sc(kHcMult * HcFp8Streams::NUM_GROUPS), d_mix(kHidden);
+        d_s.upload(make_f32(kHcFlat, 701, 1.0f));
+        d_y.upload(make_f32(kHidden, 702, 0.2f));
+        d_p.upload(make_f32(kHcMult, 703, 0.5f));
+
+        cudaEvent_t e0, e1;
+        HF_CUDA_CHECK(cudaEventCreate(&e0));
+        HF_CUDA_CHECK(cudaEventCreate(&e1));
+
+        auto bench_81 = [&](auto fn) -> float {
+            for (int w = 0; w < 10; ++w) fn();
+            HF_CUDA_CHECK(cudaDeviceSynchronize());
+            HF_CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int i = 0; i < 81; ++i) fn();
+            HF_CUDA_CHECK(cudaEventRecord(e1, stream));
+            HF_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            HF_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            return ms;
+        };
+
+        const float ms_fp32_legacy = bench_81([&]() {
+            test_launch_gated_residual_mix_m1_mode(false, d_s.ptr, gr, d_y.ptr, d_p.ptr, d_mix.ptr, d_post.ptr,
+                                                   d_scratch.ptr, stream);
+        });
+        const float ms_fp32_dp4a = bench_81([&]() {
+            test_launch_gated_residual_mix_m1_mode(true, d_s.ptr, gr, d_y.ptr, d_p.ptr, d_mix.ptr, d_post.ptr,
+                                                   d_scratch.ptr, stream);
+        });
+        HcFp8Streams s_i8{d_c.ptr, d_sc.ptr, HcStreamMode::INT8_B128};
+        launch_pack_streams_f32_to_fp8(d_s.ptr, s_i8, 1, stream);
+        const float ms_i8 = bench_81([&]() {
+            launch_gated_residual_mix_fp8(s_i8, gr, d_y.ptr, d_p.ptr, d_mix.ptr, d_post.ptr,
+                                          d_scratch.ptr, cublas.handle, 1, stream);
+        });
+        HcFp8Streams s_f16{d_c.ptr, nullptr, HcStreamMode::FP16};
+        launch_pack_streams_f32_to_fp8(d_s.ptr, s_f16, 1, stream);
+        const float ms_f16 = bench_81([&]() {
+            launch_gated_residual_mix_fp8(s_f16, gr, d_y.ptr, d_p.ptr, d_mix.ptr, d_post.ptr,
+                                          d_scratch.ptr, cublas.handle, 1, stream);
+        });
+        std::printf("  [bench 81x M=1 HC] legacy_f32=%.3f ms | f32+dp4a_v128=%.3f ms (%.2fx) | int8+dp4a=%.3f ms (%.2fx) | fp16+dp4a=%.3f ms (%.2fx)\n",
+                    ms_fp32_legacy, ms_fp32_dp4a, ms_fp32_legacy / ms_fp32_dp4a,
+                    ms_i8, ms_fp32_legacy / ms_i8, ms_f16, ms_fp32_legacy / ms_f16);
+
+        // Parity check: M=1 lossless FP32 streams legacy vs dp4a_v128
+        DeviceBuffer<float> d_s_a(kHcFlat), d_s_b(kHcFlat), d_post_a(kHcMult), d_post_b(kHcMult);
+        DeviceBuffer<half> d_mix_a(kHidden), d_mix_b(kHidden);
+        const auto s0 = make_f32(kHcFlat, 711, 1.5f);
+        d_s_a.upload(s0);
+        d_s_b.upload(s0);
+        test_launch_gated_residual_mix_m1_mode(false, d_s_a.ptr, gr, d_y.ptr, d_p.ptr, d_mix_a.ptr, d_post_a.ptr, d_scratch.ptr, stream);
+        test_launch_gated_residual_mix_m1_mode(true,  d_s_b.ptr, gr, d_y.ptr, d_p.ptr, d_mix_b.ptr, d_post_b.ptr, d_scratch.ptr, stream);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> sa(kHcFlat), sb(kHcFlat);
+        d_s_a.download(sa); d_s_b.download(sb);
+        const auto s_st = compare_f32(sa, sb);
+        check_parity("M=1 FP32+dp4a_v128 updated streams bit-exact vs legacy", s_st, false, 1e-5f, 1e-5f);
+        const auto ma = read_half_bits(d_mix_a.ptr, kHidden);
+        const auto mb = read_half_bits(d_mix_b.ptr, kHidden);
+        double dm = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < ma.size(); ++i) {
+            const double a = half_bits_to_float(ma[i]), b = half_bits_to_float(mb[i]);
+            dm += a * b; na += a * a; nb += b * b;
+        }
+        const double cm = dm / (std::sqrt(na * nb) + 1e-12);
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "M=1 FP32+dp4a_v128 mixed_f16 cos=%.6f (>=0.9999)", cm);
+        check(cm >= 0.9999, lbl);
+        HF_CUDA_CHECK(cudaEventDestroy(e0));
+        HF_CUDA_CHECK(cudaEventDestroy(e1));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -638,6 +902,7 @@ int main() {
         test_multi_wht_pair_parity();
         test_mtp_norm_wht_parity();
         test_gdn_prefill_fusion_parity();
+        test_hc_fp8_streams_parity();
     } catch (const std::exception& e) {
         std::printf("[FAIL] uncaught exception: %s\n", e.what());
         return 1;

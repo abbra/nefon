@@ -446,6 +446,58 @@ void launch_gated_residual_mix(
     cudaStream_t stream
 );
 
+// Compact inter-layer residual stream storage modes (Issue #28):
+//   0 = OFF (FP32 baseline, 32,768 B/tok)
+//   1 = INT8_B128 (block-128 symmetric INT8 + FP16 scale, 8,320 B/tok, 3.94x reduction, 7-bit mantissa)
+//   2 = FP8_E4M3  (block-128 OCP E4M3FN + FP16 scale,     8,320 B/tok, 3.94x reduction, hardware sm_89+/gfx1200)
+//   3 = FP16      (direct FP16 streams,                  16,384 B/tok, 2.00x reduction, 10-bit mantissa)
+enum class HcStreamMode : int {
+    OFF       = 0,
+    INT8_B128 = 1,
+    FP8_E4M3  = 2,
+    FP16      = 3,
+};
+
+struct HcFp8Streams {
+    static constexpr int GROUP_SIZE = 128;
+    static constexpr int NUM_GROUPS = ModelConfig::HIDDEN_SIZE / GROUP_SIZE; // 16
+    uint8_t*     data   = nullptr; // [M, 4, 2048] bytes (INT8/FP8) or halfs (FP16)
+    half*        scales = nullptr; // [M, 4, 16]   FP16 per-128 scales (INT8/FP8)
+    HcStreamMode mode   = HcStreamMode::INT8_B128;
+};
+
+// Runtime toggle `NEFON_HC_FP8_STREAMS=0|int8|fp8|fp16` (default OFF=FP32 accumulator;
+// opt-in compact streams). M=1 hardware dp4a/sudot4 HC path is controlled by `NEFON_HC_DP4A=1/0` (default 1).
+HcStreamMode hc_fp8_streams_mode();
+inline bool hc_fp8_streams_enabled() { return hc_fp8_streams_mode() != HcStreamMode::OFF; }
+
+void launch_pack_streams_f32_to_fp8(
+    const float* streams_f32,        // [M, 4, 2048] FP32
+    const HcFp8Streams& streams_fp8, // [M, 4, 2048] E4M3 + [M, 4, 16] FP16 scales
+    int M,
+    cudaStream_t stream
+);
+
+void launch_unpack_streams_fp8_to_f32(
+    const HcFp8Streams& streams_fp8, // [M, 4, 2048] E4M3 + [M, 4, 16] FP16 scales
+    float* streams_f32,              // [M, 4, 2048] FP32
+    int M,
+    cudaStream_t stream
+);
+
+void launch_gated_residual_mix_fp8(
+    const HcFp8Streams& streams_fp8, // [M, 4, 2048] E4M3 updated in-place if y_prev != nullptr
+    const GatedResidualWeights& gr,
+    const float* y_prev_f32,         // optional deferred residual output from prior sublayer [M, 2048]
+    const float* post_prev_f32,      // optional deferred inject gate [M, 4]
+    half* out_mixed_f16,             // [M, 2048] fp16 collapsed output
+    float* out_post_f32,             // [M, 4] fp32 inject gate (ignored if !gr.has_inject)
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream
+);
+
 void launch_gated_residual_apply(
     float* streams_f32,              // [M, 4, 2048] in-place FP32
     const float* y_f32,              // [M, 2048]

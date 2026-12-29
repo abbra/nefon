@@ -453,6 +453,8 @@ private:
     int32_t*       d_ngram_inv_   = nullptr;   // [MAX_CHUNK * 16]
     int32_t*       d_ngram_heads_ = nullptr;   // [MAX_CHUNK * 16]
     float*         d_streams_     = nullptr;   // [MAX_CHUNK, 4, 2048] FP32
+    HcFp8Streams   d_streams_fp8_{};           // [MAX_CHUNK, 4, 2048] E4M3 + [MAX_CHUNK, 4, 16] FP16 scales
+    bool           use_hc_fp8_streams_ = false;
     half*          d_mixed_       = nullptr;   // [MAX_CHUNK, 2048] FP16 (L2-pinned!)
     float*         d_sublayer_y_  = nullptr;   // [MAX_CHUNK, 2048] FP32
     float*         d_post_a_      = nullptr;   // [MAX_CHUNK, 4] FP32 (ping-pong!)
