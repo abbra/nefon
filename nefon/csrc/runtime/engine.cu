@@ -12,7 +12,9 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
@@ -803,6 +805,20 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     if (cfg_.photon_lazy_bursts >= 0) lazy_max_triggers_    = cfg_.photon_lazy_bursts;
     if (cfg_.photon_lazy_tiles  >= 1) lazy_max_tiles_burst_ = cfg_.photon_lazy_tiles;
 
+    // EVICT-lite planner configuration (opt-in; defaults keep upstream behaviour).
+    mtp_evict_enabled_ = false;
+    evict_planner_.alpha = EvictPlanner::DEFAULT_ALPHA;
+    evict_planner_.probe_interval = EvictPlanner::DEFAULT_PROBE_INTERVAL;
+    if (const char* ev = std::getenv("NEFON_MTP_EVICT")) mtp_evict_enabled_ = (std::atoi(ev) != 0);
+    if (const char* ea = std::getenv("NEFON_MTP_EVICT_ALPHA")) {
+        const float v = std::strtof(ea, nullptr);
+        if (std::isfinite(v) && v > 0.0f && v < 1.0f) evict_planner_.alpha = v;
+    }
+    if (const char* ep = std::getenv("NEFON_MTP_EVICT_PROBE")) {
+        const int v = std::atoi(ep);
+        if (v > 0) evict_planner_.probe_interval = v;
+    }
+
     kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
     (void)kvarn::parse_kvarn_mode(cfg_.kv_cache_mode, kv_mode);
     if (kv_mode == kvarn::KVarNMode::OFF) {
@@ -1154,6 +1170,142 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             }
         }
     }
+    init_evict_planner();
+}
+
+void HyperFoldEngine::init_evict_planner() {
+    evict_planner_.reset_cost_curve();
+    if (!mtp_evict_enabled_) return;
+    profile_evict_costs();
+}
+
+void HyperFoldEngine::profile_evict_costs() {
+    // Best-effort startup micro-profiler: a failed measurement must never block
+    // startup, it only leaves the linear default curve in place.
+    bool ok = false;
+    int prof_max_k = 0;
+    float measured[EvictPlanner::MAX_K + 1] = {};
+
+    const bool graphs_ready =
+        initialized_ && weights_.mtp.loaded && kv_.seq_len == 0 && mtp_kv_.seq_len == 0 &&
+        h_ver_pkt_ != nullptr && d_ver_pkt_ != nullptr && host_dma_.has_disjoint_heads();
+    if (graphs_ready) {
+        prof_max_k = std::min(EvictPlanner::MAX_K, DualSlotRecurrentState::MAX_VERIFY_TOK - 1);
+        for (int k = 1; k <= prof_max_k; ++k) {
+            if (graph_ver_exec_[state_.committed][k + 1][0] == nullptr) {
+                prof_max_k = 0; // graph capture off/incomplete -> default curve
+                break;
+            }
+        }
+    }
+
+    if (prof_max_k > 0) {
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+        try {
+            HF_CUDA_CHECK(cudaEventCreate(&ev0));
+            HF_CUDA_CHECK(cudaEventCreate(&ev1));
+            HF_CUDA_CHECK(cudaEventCreate(&ev2));
+
+            // Seed the static verify packet exactly like forward_verify_speculative()
+            // does on a clean session: past_len 0, no branch. The verify graph reads
+            // the COMMITTED state and writes only the WORKING state + replay buffers,
+            // so reset_state() fully undoes a replay.
+            const int64_t hist[3] = {state_.ple_last_ids[0], state_.ple_last_ids[1], 0};
+            for (int i = 0; i <= prof_max_k; ++i) {
+                host_dma_.pack_m1_token_host(
+                    hist,
+                    h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
+                    h_ver_pkt_->ngram_rows +
+                        static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
+            }
+            h_ver_pkt_->past_len = 0;
+            h_ver_pkt_->branch_b_idx = 0;
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket),
+                                         cudaMemcpyHostToDevice, stream_compute_));
+
+            // Zero the FP32 stream buffers so the timing never runs on
+            // uninitialised (possibly denormal/NaN) arena contents.
+            HF_CUDA_CHECK(cudaMemsetAsync(d_prev_streams_, 0,
+                                         sizeof(float) * ModelConfig::HC_FLAT_DIM, stream_compute_));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_mtp_streams_a_, 0,
+                                         sizeof(float) * ModelConfig::HC_FLAT_DIM, stream_compute_));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_mtp_streams_b_, 0,
+                                         sizeof(float) * ModelConfig::HC_FLAT_DIM, stream_compute_));
+
+            // Warm both paths once so first-launch module/entry overhead is not
+            // attributed to k=1, then drop the dirty state again.
+            launch_mtp_single_step(d_prev_streams_, 0, 0, weights_, host_dma_, mtp_kv_, d_mtp_streams_a_,
+                                   d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
+            HF_CUDA_CHECK(cudaGraphLaunch(graph_ver_exec_[state_.committed][prof_max_k + 1][0], stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            reset_state();
+            const SamplingParams greedy{};
+            bool all_finite = true;
+            for (int k = 1; k <= prof_max_k; ++k) {
+                const int slot = state_.committed;
+                if (graph_ver_exec_[slot][k + 1][0] == nullptr) {
+                    all_finite = false;
+                    break;
+                }
+                HF_CUDA_CHECK(cudaEventRecord(ev0, stream_compute_));
+                const float* cur = d_prev_streams_;
+                float* next = d_mtp_streams_a_;
+                float* alt = d_mtp_streams_b_;
+                int64_t tok = 0;
+                for (int j = 0; j < k; ++j) {
+                    launch_mtp_single_step(cur, tok, j, weights_, host_dma_, mtp_kv_, next, d_mtp_logits_,
+                                           d_work_scratch_, cublas_, stream_compute_);
+                    launch_sample_single_248k(d_mtp_logits_, greedy, 0, d_work_scratch_, d_argmax_out_,
+                                              stream_compute_);
+                    HF_CUDA_CHECK(cudaMemcpyAsync(&tok, d_argmax_out_, sizeof(int64_t),
+                                                 cudaMemcpyDeviceToHost, stream_compute_));
+                    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+                    cur = next;
+                    std::swap(next, alt);
+                }
+                HF_CUDA_CHECK(cudaEventRecord(ev1, stream_compute_));
+                HF_CUDA_CHECK(cudaGraphLaunch(graph_ver_exec_[slot][k + 1][0], stream_compute_));
+                HF_CUDA_CHECK(cudaEventRecord(ev2, stream_compute_));
+                HF_CUDA_CHECK(cudaEventSynchronize(ev2));
+                float draft_ms = 0.0f, verify_ms = 0.0f;
+                HF_CUDA_CHECK(cudaEventElapsedTime(&draft_ms, ev0, ev1));
+                HF_CUDA_CHECK(cudaEventElapsedTime(&verify_ms, ev1, ev2));
+                measured[k] = draft_ms + verify_ms;
+                if (!(std::isfinite(measured[k]) && measured[k] > 0.0f)) all_finite = false;
+                // The draft advanced the MTP KV cursor and both paths dirtied
+                // working state: start the next k from a pristine session.
+                reset_state();
+            }
+            ok = all_finite;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[EVICT] startup profiling failed (%s); using default cost curve\n", e.what());
+            ok = false;
+        }
+        if (ev0) (void)cudaEventDestroy(ev0);
+        if (ev1) (void)cudaEventDestroy(ev1);
+        if (ev2) (void)cudaEventDestroy(ev2);
+        reset_state(); // leave a pristine session even when profiling failed
+    }
+
+    if (ok) {
+        for (int k = 1; k <= prof_max_k; ++k) {
+            if (k > 1) measured[k] = std::max(measured[k], measured[k - 1]); // noise clamp
+            evict_planner_.set_cost(k, measured[k]);
+        }
+        // Extrapolate k > prof_max_k from the last measured slope so a longer
+        // draft never looks cheaper than a shorter one.
+        float slope = EvictPlanner::default_cost(1);
+        if (prof_max_k >= 2) slope = std::max(slope, measured[prof_max_k] - measured[prof_max_k - 1]);
+        for (int k = prof_max_k + 1; k <= EvictPlanner::MAX_K; ++k) {
+            evict_planner_.set_cost(k, measured[prof_max_k] + slope * static_cast<float>(k - prof_max_k));
+        }
+    }
+
+    std::fprintf(stderr, "[EVICT] profiled C(k):");
+    for (int k = 1; k <= EvictPlanner::MAX_K; ++k) {
+        std::fprintf(stderr, " k=%d:%.3f", k, evict_planner_.cost(k));
+    }
+    std::fprintf(stderr, " ms%s\n", ok ? "" : " (defaults)");
 }
 
 void HyperFoldEngine::destroy_m1_graphs() {
@@ -6004,7 +6156,17 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     if (!weights_.mtp.loaded) {
         throw std::runtime_error("decode_step_speculative_mtp requires cfg.load_mtp = true");
     }
+    const int avail_toks = total_context_capacity() - kv_.seq_len;
     draft_k = std::max(1, std::min(draft_k, DualSlotRecurrentState::MAX_VERIFY_TOK - 1));
+    if (mtp_evict_enabled_) {
+        // EVICT owns the depth when explicitly enabled: it may look past the
+        // caller's adaptive hint, but never past a hard resource limit. Pure
+        // host arithmetic (no sync): the draft/verify stream work is unchanged.
+        const int eff_max_k = std::max(1, std::min({EvictPlanner::MAX_K,
+                                                   DualSlotRecurrentState::MAX_VERIFY_TOK - 1,
+                                                   avail_toks - 1}));
+        draft_k = evict_planner_.select_k(eff_max_k);
+    }
 
     // 1. Draft K tokens autoregressively with built-in MTP head (greedy draft for M2 validation!)
     int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
@@ -6085,6 +6247,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     res.num_emitted = res.num_accepted_drafts + 1;
     gaad_lite_truncate_emitted(res, stop_token);
+    if (mtp_evict_enabled_) evict_planner_.observe(draft_k, res.num_accepted_drafts);
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
