@@ -3594,12 +3594,13 @@ void MuseGlimmerEngine::forward_layer_impl(
                     linear_bf16_in(lw.wk, d_x_bf16_, d_k_, M);
                     linear_bf16_in(lw.wv, d_x_bf16_, d_v_, M);
                 } else {
+                    const size_t y_bf16_cap = size_t(max_chunk_) * size_t(std::max({H, QD, FF}));
                     ggml_q::launch_ggml_linear_pair_bf16_in(lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
                                                             d_x_bf16_, d_q_, d_gate_, M, QD, H,
-                                                            d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                                            d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, y_bf16_cap);
                     ggml_q::launch_ggml_linear_pair_bf16_in(lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
                                                             d_x_bf16_, d_k_, d_v_, M, KVD, H,
-                                                            d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                                            d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, y_bf16_cap);
                 }
             }
         } else if (is_exl3_) {
@@ -4323,6 +4324,18 @@ void MuseGlimmerEngine::forward_layer_impl(
                            M >= muse_iq_rocblas_min_m() &&
                            std::getenv("NEFON_NO_IQ_BF16_GU") == nullptr &&
                            ggml_q::launch_ggml_iq_t32_gate_up_silu_bf16_in(
+                               lw.ffn_gate.type, lw.ffn_gate.ptr,
+                               lw.ffn_up.type, lw.ffn_up.ptr,
+                               d_x_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_gate_),
+                               M, FF, H, d_w_bf16_, w_bf16_elems_,
+                               d_y_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_up_),
+                               cublas_, stream_)) {
+                    if (do_prof) cudaEventRecord(ev4, stream_);
+                    linear_bf16_in(lw.ffn_down, reinterpret_cast<const __nv_bfloat16*>(d_ffn_gate_), d_res_, M);
+                } else if (M > 16 &&
+                           !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
+                           !lw.ffn_gate.is_iq_t32 && !lw.ffn_up.is_iq_t32 &&
+                           ggml_q::launch_ggml_linear_gate_up_silu_bf16_in(
                                lw.ffn_gate.type, lw.ffn_gate.ptr,
                                lw.ffn_up.type, lw.ffn_up.ptr,
                                d_x_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_gate_),
@@ -5606,12 +5619,13 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 linear_bf16_in(lw.wk, d_x_bf16_, d_k_, cur_m);
                 linear_bf16_in(lw.wv, d_x_bf16_, d_v_, cur_m);
             } else {
+                const size_t y_bf16_cap = size_t(max_chunk_) * size_t(std::max({H, QD, FF}));
                 ggml_q::launch_ggml_linear_pair_bf16_in(lw.wq.type, lw.wq.ptr, lw.wgate.type, lw.wgate.ptr,
                                                         d_x_bf16_, d_q_, d_gate_, cur_m, QD, H,
-                                                        d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                                        d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, y_bf16_cap);
                 ggml_q::launch_ggml_linear_pair_bf16_in(lw.wk.type, lw.wk.ptr, lw.wv.type, lw.wv.ptr,
                                                         d_x_bf16_, d_k_, d_v_, cur_m, KVD, H,
-                                                        d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+                                                        d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_, y_bf16_cap);
             }
         } else if (is_exl3_) {
             launch_mg_rmsnorm_f16(d_x_, lw.attn_norm, d_exl3_x_f16_, cur_m, H, cfg_.rms_norm_eps, stream_);
@@ -5752,6 +5766,17 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
                 linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
+            } else if (cur_m > 16 &&
+                !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
+                !lw.ffn_gate.is_iq_t32 && !lw.ffn_up.is_iq_t32 &&
+                ggml_q::launch_ggml_linear_gate_up_silu_bf16_in(
+                    lw.ffn_gate.type, lw.ffn_gate.ptr,
+                    lw.ffn_up.type, lw.ffn_up.ptr,
+                    d_x_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_gate_),
+                    cur_m, FF, H, d_w_bf16_, w_bf16_elems_,
+                    d_y_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_up_),
+                    cublas_, stream_)) {
+                linear_bf16_in(lw.ffn_down, reinterpret_cast<const __nv_bfloat16*>(d_ffn_gate_), d_res_, cur_m);
             } else {
                 linear_bf16_in(lw.ffn_gate, d_x_bf16_, d_ffn_gate_, cur_m);
                 linear_bf16_in(lw.ffn_up, d_x_bf16_, d_ffn_up_, cur_m);

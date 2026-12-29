@@ -154,7 +154,8 @@ void launch_ggml_linear_bf16_in(
 
 // Fused pair GEMM sharing X_bf16 [M, K]:
 //   y0_f32[M, N] = X_bf16 @ W0[N, K]^T, y1_f32[M, N] = X_bf16 @ W1[N, K]^T.
-// Falls back to two launch_ggml_linear_bf16_in calls when types differ or WMMA pair path is unavailable.
+// Uses tiled fused 2N cublasGemmEx when y_bf16_scratch_elems is provided and sufficient;
+// falls back to two launch_ggml_linear_bf16_in calls otherwise.
 void launch_ggml_linear_pair_bf16_in(
     uint32_t type0,
     const void* W0_dev,
@@ -168,7 +169,21 @@ void launch_ggml_linear_pair_bf16_in(
     size_t w_bf16_scratch_elems,
     __nv_bfloat16* y_bf16_scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    size_t y_bf16_scratch_elems = 0);
+
+// Cross-platform tiled L2-resident fused Gate+Up+SiLU GEMM for any GGML weight type:
+//   y_bf16_out[M, N] = silu(X_bf16 @ W_gate^T) * (X_bf16 @ W_up^T).
+// gate_tile_bf16 and up_tile_bf16 must each hold at least M * min(N, w_bf16_scratch_elems / K) BF16 elems
+// and must not alias x_bf16_buf or y_bf16_out. Returns true if executed, false if caller should fall back.
+bool launch_ggml_linear_gate_up_silu_bf16_in(
+    uint32_t type_gate, const void* W_gate_dev,
+    uint32_t type_up, const void* W_up_dev,
+    const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* gate_tile_bf16, __nv_bfloat16* up_tile_bf16,
+    cublasHandle_t cublas, cudaStream_t stream);
 
 // Fused Q4_K Gate+Up+SiLU WMMA GEMM: out_bf16[M, N] = silu(X_bf16 @ W_gate^T) * (X_bf16 @ W_up^T)
 // Returns true if fused WMMA path executed, false if caller should fall back.

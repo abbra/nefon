@@ -2700,6 +2700,79 @@ void silu_mul_bf16_vec4_kernel(
     out4[idx] = out;
 }
 
+__device__ __forceinline__ uint32_t bf16_silu_mul2(uint32_t gp, uint32_t up) {
+    const __nv_bfloat162 gb = *reinterpret_cast<const __nv_bfloat162*>(&gp);
+    const __nv_bfloat162 ub = *reinterpret_cast<const __nv_bfloat162*>(&up);
+    const float2 gf = __bfloat1622float2(gb);
+    const float2 uf = __bfloat1622float2(ub);
+    const float r0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+    const float r1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+    const __nv_bfloat162 rb = __halves2bfloat162(__float2bfloat16(r0), __float2bfloat16(r1));
+    return *reinterpret_cast<const uint32_t*>(&rb);
+}
+
+__global__ __launch_bounds__(256)
+void bf16_gate_up_silu_strided_vec4_kernel(
+    const uint2* __restrict__ gate_tile,
+    const uint2* __restrict__ up_tile,
+    uint2* __restrict__ dst_bf16,
+    int M, int N4, int n0_4, int tile_N4)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = size_t(M) * size_t(tile_N4);
+    if (idx >= tot) return;
+    const int m = int(idx / size_t(tile_N4));
+    const int j = int(idx - size_t(m) * size_t(tile_N4));
+    const uint2 g2 = gate_tile[idx];
+    const uint2 u2 = up_tile[idx];
+    uint2 out;
+    out.x = bf16_silu_mul2(g2.x, u2.x);
+    out.y = bf16_silu_mul2(g2.y, u2.y);
+    dst_bf16[size_t(m) * size_t(N4) + size_t(n0_4 + j)] = out;
+}
+
+__global__ __launch_bounds__(256)
+void bf16_pair_split_to_f32_strided_vec4_kernel(
+    const uint2* __restrict__ src4,
+    float4* __restrict__ y0_4,
+    float4* __restrict__ y1_4,
+    int M, int N4, int n0_4, int tile_N4)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = size_t(M) * size_t(tile_N4);
+    if (idx >= tot) return;
+    const int m = int(idx / size_t(tile_N4));
+    const int j = int(idx - size_t(m) * size_t(tile_N4));
+    const size_t row_base = size_t(m) * size_t(tile_N4 * 2);
+    const uint2 p0 = src4[row_base + size_t(j)];
+    const uint2 p1 = src4[row_base + size_t(tile_N4 + j)];
+    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p0.x));
+    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p0.y));
+    const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p1.x));
+    const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p1.y));
+    const size_t dst_off = size_t(m) * size_t(N4) + size_t(n0_4 + j);
+    y0_4[dst_off] = make_float4(a0.x, a0.y, a1.x, a1.y);
+    y1_4[dst_off] = make_float4(b0.x, b0.y, b1.x, b1.y);
+}
+
+__global__ __launch_bounds__(256)
+void f32_pair_split_strided_vec4_kernel(
+    const float4* __restrict__ src4,
+    float4* __restrict__ y0_4,
+    float4* __restrict__ y1_4,
+    int M, int N4, int n0_4, int tile_N4)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = size_t(M) * size_t(tile_N4);
+    if (idx >= tot) return;
+    const int m = int(idx / size_t(tile_N4));
+    const int j = int(idx - size_t(m) * size_t(tile_N4));
+    const size_t row_base = size_t(m) * size_t(tile_N4 * 2);
+    const size_t dst_off = size_t(m) * size_t(N4) + size_t(n0_4 + j);
+    y0_4[dst_off] = src4[row_base + size_t(j)];
+    y1_4[dst_off] = src4[row_base + size_t(tile_N4 + j)];
+}
+
 __global__ __launch_bounds__(256)
 void scatter_weighted_add_bf16_atomic_f32_kernel(
     const uint2* __restrict__ src4,
@@ -3219,6 +3292,22 @@ void launch_ggml_linear(
                                w_bf16_scratch, w_bf16_scratch_elems, y_bf16_scratch, cublas, stream);
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
+static inline bool ggml_cuda_has_sm80() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    static int cache[32] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    if (dev < 32 && cache[dev] >= 0) return cache[dev] != 0;
+    int major = 0;
+    const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (major >= 8);
+    if (dev < 32) cache[dev] = ok ? 1 : 0;
+    return ok;
+}
+#endif
+
 void launch_ggml_linear_bf16_in(
     uint32_t type, const void* W_dev, const __nv_bfloat16* x_bf16_buf, float* y_f32,
     int M, int N, int K,
@@ -3256,6 +3345,10 @@ void launch_ggml_linear_bf16_in(
     const size_t rb = row_bytes(type, K);
     const uint8_t* w_base = static_cast<const uint8_t*>(W_dev);
 
+#if !defined(__HIP_PLATFORM_AMD__)
+    const bool cuda_direct_f32 = ggml_cuda_has_sm80() &&
+                                 (std::getenv("NEFON_NO_CUDA_DIRECT_F32_GEMM") == nullptr);
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     for (int n0 = 0; n0 < N; n0 += max_tile_n) {
         const int tn = std::min(max_tile_n, N - n0);
@@ -3267,7 +3360,27 @@ void launch_ggml_linear_bf16_in(
             w_ptr = w_bf16_scratch;
         }
         // Row-major Y[M, tn] = X[M, K] @ W[tn, K]^T  <=>  Col-major Y^T[tn, M] = W^T[tn, K] @ X^T[K, M]
-        // Always output BF16 with CUBLAS_COMPUTE_32F to avoid rocBLAS BF16->F32 fallback on AMD RDNA3!
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (cuda_direct_f32) {
+            // On NVIDIA sm_80+, cuBLAS natively writes FP32 strided directly into y_f32 + n0 (ldc = N),
+            // avoiding the intermediate y_bf16_scratch round-trip and BF16->F32 conversion kernel.
+            cublasStatus_t st = cublasGemmEx(
+                cublas,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                tn, M, K,
+                &alpha,
+                w_ptr, CUDA_R_16BF, K,
+                x_bf16_buf, CUDA_R_16BF, K,
+                &beta,
+                y_f32 + n0, CUDA_R_32F, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("launch_ggml_linear(direct_f32): cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+            }
+            continue;
+        }
+#endif
+        // Output BF16 with CUBLAS_COMPUTE_32F (avoids rocBLAS BF16->F32 fallback on AMD RDNA3).
         cublasStatus_t st = cublasGemmEx(
             cublas,
             CUBLAS_OP_T, CUBLAS_OP_N,
@@ -3305,7 +3418,8 @@ void launch_ggml_linear_pair_bf16_in(
     size_t w_bf16_scratch_elems,
     __nv_bfloat16* y_bf16_scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    size_t y_bf16_scratch_elems)
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
 
@@ -3319,10 +3433,150 @@ void launch_ggml_linear_pair_bf16_in(
     }
 #endif
 
+    // Cross-platform tiled fused 2N cublasGemmEx: dequantizes W0[tn, K] and W1[tn, K] side-by-side
+    // into w_bf16_scratch so X_bf16[M, K] is read ONCE across both projections.
+    if (M > 16 && (N & 3) == 0 && cublas != nullptr &&
+        w_bf16_scratch != nullptr && y_bf16_scratch != nullptr && y_bf16_scratch_elems > 0 &&
+        type0 != uint32_t(GgmlType::BF16) && type1 != uint32_t(GgmlType::BF16) &&
+        std::getenv("NEFON_NO_FUSED_PAIR_BF16") == nullptr) {
+#if !defined(__HIP_PLATFORM_AMD__)
+        const bool cuda_direct_f32 = ggml_cuda_has_sm80() &&
+                                     (std::getenv("NEFON_NO_CUDA_DIRECT_F32_GEMM") == nullptr);
+#else
+        const bool cuda_direct_f32 = false;
+#endif
+        const size_t tn_w = w_bf16_scratch_elems / (2ULL * size_t(K));
+        const size_t y_per_tn = size_t(M) * (cuda_direct_f32 ? 4ULL : 2ULL);
+        const size_t tn_y = y_bf16_scratch_elems / y_per_tn;
+        const int max_tile_n = int(std::min<size_t>(size_t(N), std::min(tn_w, tn_y))) & ~3;
+        if (max_tile_n >= 64) {
+            const size_t rb0 = row_bytes(type0, K);
+            const size_t rb1 = row_bytes(type1, K);
+            const uint8_t* w0_base = static_cast<const uint8_t*>(W0_dev);
+            const uint8_t* w1_base = static_cast<const uint8_t*>(W1_dev);
+            const float alpha = 1.0f, beta = 0.0f;
+            for (int n0 = 0; n0 < N; n0 += max_tile_n) {
+                const int tn = std::min(max_tile_n, N - n0);
+                launch_ggml_dequant_bf16(type0, w0_base + size_t(n0) * rb0, w_bf16_scratch, tn, K, stream);
+                launch_ggml_dequant_bf16(type1, w1_base + size_t(n0) * rb1, w_bf16_scratch + size_t(tn) * size_t(K), tn, K, stream);
+                const size_t tot4 = size_t(M) * size_t(tn >> 2);
+                if (cuda_direct_f32) {
+                    float* y_pair_f32 = reinterpret_cast<float*>(y_bf16_scratch);
+                    cublasStatus_t st = cublasGemmEx(
+                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        tn * 2, M, K, &alpha,
+                        w_bf16_scratch, CUDA_R_16BF, K,
+                        x_bf16_buf, CUDA_R_16BF, K, &beta,
+                        y_pair_f32, CUDA_R_32F, tn * 2,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (st != CUBLAS_STATUS_SUCCESS) {
+                        throw std::runtime_error("launch_ggml_linear_pair_bf16_in(f32): cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+                    }
+                    f32_pair_split_strided_vec4_kernel<<<int((tot4 + 255) / 256), 256, 0, stream>>>(
+                        reinterpret_cast<const float4*>(y_pair_f32),
+                        reinterpret_cast<float4*>(y0_f32),
+                        reinterpret_cast<float4*>(y1_f32),
+                        M, N >> 2, n0 >> 2, tn >> 2);
+                } else {
+                    cublasStatus_t st = cublasGemmEx(
+                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        tn * 2, M, K, &alpha,
+                        w_bf16_scratch, CUDA_R_16BF, K,
+                        x_bf16_buf, CUDA_R_16BF, K, &beta,
+                        y_bf16_scratch, CUDA_R_16BF, tn * 2,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (st != CUBLAS_STATUS_SUCCESS) {
+                        throw std::runtime_error("launch_ggml_linear_pair_bf16_in: cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+                    }
+                    bf16_pair_split_to_f32_strided_vec4_kernel<<<int((tot4 + 255) / 256), 256, 0, stream>>>(
+                        reinterpret_cast<const uint2*>(y_bf16_scratch),
+                        reinterpret_cast<float4*>(y0_f32),
+                        reinterpret_cast<float4*>(y1_f32),
+                        M, N >> 2, n0 >> 2, tn >> 2);
+                }
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+            }
+            return;
+        }
+    }
+
     launch_ggml_linear_bf16_in(type0, W0_dev, x_bf16_buf, y0_f32, M, N, K,
                                w_bf16_scratch, w_bf16_scratch_elems, y_bf16_scratch, cublas, stream);
     launch_ggml_linear_bf16_in(type1, W1_dev, x_bf16_buf, y1_f32, M, N, K,
                                w_bf16_scratch, w_bf16_scratch_elems, y_bf16_scratch, cublas, stream);
+}
+
+bool launch_ggml_linear_gate_up_silu_bf16_in(
+    uint32_t type_gate, const void* W_gate_dev,
+    uint32_t type_up, const void* W_up_dev,
+    const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* gate_tile_bf16, __nv_bfloat16* up_tile_bf16,
+    cublasHandle_t cublas, cudaStream_t stream)
+{
+    if (M <= 16 || N <= 0 || K <= 0 || (N & 3) != 0) return false;
+    if (!cublas || !w_bf16_scratch || !gate_tile_bf16 || !up_tile_bf16) return false;
+    if (std::getenv("NEFON_NO_FUSED_BF16_GU") != nullptr) return false;
+
+    int max_tile_n = int(std::min<size_t>(size_t(N), w_bf16_scratch_elems / size_t(K))) & ~3;
+    if (max_tile_n < 4) return false;
+    // Keep per-tile gate+up BF16 footprints L2-cache-friendly (<= 4096 cols at large M)
+    if (M >= 128 && max_tile_n > 4096) max_tile_n = 4096;
+
+    const size_t rb_g = row_bytes(type_gate, K);
+    const size_t rb_u = row_bytes(type_up, K);
+    const uint8_t* wg_base = static_cast<const uint8_t*>(W_gate_dev);
+    const uint8_t* wu_base = static_cast<const uint8_t*>(W_up_dev);
+    const float alpha = 1.0f, beta = 0.0f;
+
+    for (int n0 = 0; n0 < N; n0 += max_tile_n) {
+        const int tn = std::min(max_tile_n, N - n0);
+        const __nv_bfloat16* wg_ptr = nullptr;
+        if (type_gate == uint32_t(GgmlType::BF16)) {
+            wg_ptr = reinterpret_cast<const __nv_bfloat16*>(wg_base + size_t(n0) * rb_g);
+        } else {
+            launch_ggml_dequant_bf16(type_gate, wg_base + size_t(n0) * rb_g, w_bf16_scratch, tn, K, stream);
+            wg_ptr = w_bf16_scratch;
+        }
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            tn, M, K, &alpha,
+            wg_ptr, CUDA_R_16BF, K,
+            x_bf16_buf, CUDA_R_16BF, K, &beta,
+            gate_tile_bf16, CUDA_R_16BF, tn,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_linear_gate_up_silu_bf16_in(gate): cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+        }
+
+        const __nv_bfloat16* wu_ptr = nullptr;
+        if (type_up == uint32_t(GgmlType::BF16)) {
+            wu_ptr = reinterpret_cast<const __nv_bfloat16*>(wu_base + size_t(n0) * rb_u);
+        } else {
+            launch_ggml_dequant_bf16(type_up, wu_base + size_t(n0) * rb_u, w_bf16_scratch, tn, K, stream);
+            wu_ptr = w_bf16_scratch;
+        }
+        st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            tn, M, K, &alpha,
+            wu_ptr, CUDA_R_16BF, K,
+            x_bf16_buf, CUDA_R_16BF, K, &beta,
+            up_tile_bf16, CUDA_R_16BF, tn,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_linear_gate_up_silu_bf16_in(up): cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+        }
+
+        const size_t tot4 = size_t(M) * size_t(tn >> 2);
+        bf16_gate_up_silu_strided_vec4_kernel<<<int((tot4 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint2*>(gate_tile_bf16),
+            reinterpret_cast<const uint2*>(up_tile_bf16),
+            reinterpret_cast<uint2*>(y_bf16_out),
+            M, N >> 2, n0 >> 2, tn >> 2);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+    return true;
 }
 
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream) {
@@ -3367,12 +3621,31 @@ void launch_ggml_linear_tiled_m(
         w_ptr = w_bf16_scratch;
     }
 
+#if !defined(__HIP_PLATFORM_AMD__)
+    const bool cuda_direct_f32 = ggml_cuda_has_sm80() &&
+                                 (std::getenv("NEFON_NO_CUDA_DIRECT_F32_GEMM") == nullptr);
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     for (int off = 0; off < M; off += tile_m) {
         const int m = std::min(tile_m, M - off);
         const float* x_s = x_f32 + size_t(off) * size_t(K);
         float* y_s = y_f32 + size_t(off) * size_t(N);
         launch_f32_to_bf16(x_s, x_bf16_buf, size_t(m) * size_t(K), stream);
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (cuda_direct_f32) {
+            cublasStatus_t st = cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N, m, K, &alpha,
+                w_ptr, CUDA_R_16BF, K,
+                x_bf16_buf, CUDA_R_16BF, K, &beta,
+                y_s, CUDA_R_32F, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("launch_ggml_linear_tiled_m(direct_f32): cublasGemmEx failed (" + std::to_string(int(st)) + ")");
+            }
+            continue;
+        }
+#endif
         cublasStatus_t st = cublasGemmEx(
             cublas, CUBLAS_OP_T, CUBLAS_OP_N,
             N, m, K, &alpha,
@@ -11745,36 +12018,6 @@ bool launch_ggml_iq_t32_linear_bf16_in(
         HF_CUDA_CHECK(cudaPeekAtLastError());
     }
     return true;
-}
-
-__global__ __launch_bounds__(256)
-void bf16_gate_up_silu_strided_vec4_kernel(
-    const uint2* __restrict__ gate_tile,
-    const uint2* __restrict__ up_tile,
-    uint2* __restrict__ dst_bf16,
-    int M, int N4, int n0_4, int tile_N4)
-{
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t tot = size_t(M) * size_t(tile_N4);
-    if (idx >= tot) return;
-    const int m = int(idx / size_t(tile_N4));
-    const int j = int(idx - size_t(m) * size_t(tile_N4));
-    const uint2 g2 = gate_tile[idx];
-    const uint2 u2 = up_tile[idx];
-    auto silu_mul2 = [](uint32_t gp, uint32_t up) -> uint32_t {
-        const __nv_bfloat162 gb = *reinterpret_cast<const __nv_bfloat162*>(&gp);
-        const __nv_bfloat162 ub = *reinterpret_cast<const __nv_bfloat162*>(&up);
-        const float2 gf = __bfloat1622float2(gb);
-        const float2 uf = __bfloat1622float2(ub);
-        const float r0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
-        const float r1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
-        const __nv_bfloat162 rb = __halves2bfloat162(__float2bfloat16(r0), __float2bfloat16(r1));
-        return *reinterpret_cast<const uint32_t*>(&rb);
-    };
-    uint2 out;
-    out.x = silu_mul2(g2.x, u2.x);
-    out.y = silu_mul2(g2.y, u2.y);
-    dst_bf16[size_t(m) * size_t(N4) + size_t(n0_4 + j)] = out;
 }
 
 bool launch_ggml_iq_t32_gate_up_silu_bf16_in(

@@ -1991,6 +1991,16 @@ __device__ __forceinline__ bool mg_tree_k_ok(
     return (k_pos <= q_pos) & ((!has_mask) | (rel < 0) | (((tree_mask >> (rel & 31)) & 1u) != 0u));
 }
 
+__device__ __forceinline__ int mg_kv_slot_fast(
+    int t, int cache_capacity, int cap_mask, const int32_t* __restrict__ page_table)
+{
+    if (page_table != nullptr) {
+        return page_table[t >> MG_KV_PAGE_SHIFT] * MG_KV_PAGE_SIZE + (t & MG_KV_PAGE_MASK);
+    }
+    if (cap_mask >= 0) return t & cap_mask;
+    return (t >= cache_capacity) ? (t % cache_capacity) : t;
+}
+
 template <bool IS_INT8, bool SPLIT_K>
 __global__ __launch_bounds__(256)
 void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
@@ -2069,6 +2079,10 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     __shared__ uint2 s_v[32][32];
     __shared__ float s_ks[32];
     __shared__ float s_vs[32];
+    __shared__ float s_bias[32];
+
+    const int cap_mask = (cache_capacity > 0 && (cache_capacity & (cache_capacity - 1)) == 0)
+                             ? (cache_capacity - 1) : -1;
 
     const int8_t* k_i8 = static_cast<const int8_t*>(k_cache_v);
     const int8_t* v_i8 = static_cast<const int8_t*>(v_cache_v);
@@ -2090,9 +2104,12 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
             const int t = idx >> 5;
             const int l = idx & 31;
             if (t < tile_len) {
-                const int slot = mg_kv_slot_index(kp_base + t, cache_capacity, d_page_table);
+                const int slot = mg_kv_slot_fast(kp_base + t, cache_capacity, cap_mask, d_page_table);
                 const size_t s_off = size_t(slot) * size_t(n_kv_heads) + size_t(kvh);
                 const size_t kv_off = s_off * 128;
+                if (l == 0) {
+                    s_bias[t] = (d_kv_logit_bias != nullptr) ? d_kv_logit_bias[slot] : 0.0f;
+                }
                 if constexpr (IS_INT8) {
                     int32_t pk_k = reinterpret_cast<const int32_t*>(k_i8 + kv_off)[l];
                     int32_t pk_v = reinterpret_cast<const int32_t*>(v_i8 + kv_off)[l];
@@ -2106,15 +2123,15 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
                     s_k[t][l] = reinterpret_cast<const uint2*>(k_f16 + kv_off)[l];
                     s_v[t][l] = reinterpret_cast<const uint2*>(v_f16 + kv_off)[l];
                 }
+            } else if (l == 0) {
+                s_bias[t] = 0.0f;
             }
         }
         __syncthreads();
 
         for (int t = 0; t < tile_len; ++t) {
             const int k_pos = kp_base + t;
-            const float kb = (d_kv_logit_bias != nullptr)
-                ? d_kv_logit_bias[mg_kv_slot_index(k_pos, cache_capacity, d_page_table)]
-                : 0.0f;
+            const float kb = s_bias[t];
             const float4 k4 = IS_INT8 ? unpack_i8x4(static_cast<int32_t>(s_k[t][lane].x)) : unpack_h4(s_k[t][lane]);
             const float4 v4 = IS_INT8 ? unpack_i8x4(static_cast<int32_t>(s_v[t][lane].x)) : unpack_h4(s_v[t][lane]);
             const float ks = IS_INT8 ? s_ks[t] : 1.0f;
@@ -3322,6 +3339,343 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
 }
 #endif
 
+#if !defined(__HIP_PLATFORM_AMD__)
+static __device__ __forceinline__ uint32_t mg_pack_f32x2_f16_u32(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+static inline bool mg_cuda_has_sm80() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    static int cache[32] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    if (dev < 32 && cache[dev] >= 0) return cache[dev] != 0;
+    int major = 0;
+    const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (major >= 8);
+    if (dev < 32) cache[dev] = ok ? 1 : 0;
+    return ok;
+}
+
+// NVIDIA sm_80+ (Ampere/Ada/Blackwell) Tensor Core KV32 FlashAttention-2 for GQA-16, D=128.
+// Uses mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 + ldmatrix.sync.aligned.m8n8.x2.trans.
+// 8 warps/CTA -> 8 Q tokens x 16 Q heads per warp, 32 KV tokens per iteration:
+//   - Zero V transpose on SMEM load (ldmatrix .trans handles transpose in hardware)
+//   - Zero s_P SMEM (P probabilities pack directly register-to-register from Q@K^T output!)
+//   - Total SMEM = 17.1 KiB (high occupancy on sm_80/86/89/90/120)
+//   - 2-shuffle online softmax per 32 keys (tig = 0..3 within gid)
+template <bool DIRECT_OUT = false>
+__global__ __launch_bounds__(256, 2)
+void mg_gqa_attention_d128_gqa16_cuda_mma_m8_kv32_kernel(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_f16,
+    const __half* __restrict__ v_f16,
+    float* __restrict__ d_partial,
+    int split_k,
+    int past_len_arg, const int32_t* __restrict__ d_past_len,
+    int M, int n_q_heads, int n_kv_heads,
+    int sliding_window, int cache_capacity,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr,
+    const float* __restrict__ gate = nullptr,
+    float* __restrict__ out = nullptr,
+    __nv_bfloat16* __restrict__ out_bf16 = nullptr,
+    __half* __restrict__ out_f16 = nullptr,
+    const float* __restrict__ d_kv_logit_bias = nullptr,
+    int active_sk_en = 0)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int m_base = int(blockIdx.x) * 8;
+    const int kvh    = int(blockIdx.y);
+    const int sp     = int(blockIdx.z);
+    if (m_base >= M || kvh >= n_kv_heads) return;
+
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int blk_q_max = min(M - 1, m_base + 7) + past_len;
+    const int blk_k_min_pos = d_tree_depth ? past_len : (past_len + m_base);
+    const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
+                                ? (blk_k_min_pos + 1 - sliding_window) : 0;
+    const int blk_k_end = blk_q_max + 1;
+    const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 31) >> 5) : 0;
+    const int eff_sk = active_sk_en ? mg_compute_active_sk(total_tiles, split_k, active_sk_en) : split_k;
+    if (sp >= eff_sk) return;
+    const int t0 = (sp * total_tiles) / eff_sk;
+    const int t1 = ((sp + 1) * total_tiles) / eff_sk;
+
+    const int cap_mask = (cache_capacity > 0 && (cache_capacity & (cache_capacity - 1)) == 0)
+                             ? (cache_capacity - 1) : -1;
+
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;   // 0..7 -> Q token index in block
+    const int lane = tid & 31;   // 0..31
+    const int gid  = lane >> 2;  // 0..7  -> Q heads {gid, gid+8}
+    const int tig  = lane & 3;   // 0..3  -> pair index within 8-wide tile
+    const int m    = m_base + warp;
+    const bool valid_m = (m < M);
+
+    constexpr float kScale = 0.08838834764831844f;
+    uint32_t q_frag[8][4];
+    if (valid_m) {
+        const float* qp0 = q + (size_t(m) * size_t(n_q_heads) + size_t(kvh * 16 + gid)) * 128ULL;
+        const float* qp1 = q + (size_t(m) * size_t(n_q_heads) + size_t(kvh * 16 + gid + 8)) * 128ULL;
+        #pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            const int d0 = kc * 16 + tig * 2;
+            const int d1 = d0 + 8;
+            const float2 f00 = *reinterpret_cast<const float2*>(qp0 + d0);
+            const float2 f10 = *reinterpret_cast<const float2*>(qp1 + d0);
+            const float2 f01 = *reinterpret_cast<const float2*>(qp0 + d1);
+            const float2 f11 = *reinterpret_cast<const float2*>(qp1 + d1);
+            q_frag[kc][0] = mg_pack_f32x2_f16_u32(f00.x * kScale, f00.y * kScale);
+            q_frag[kc][1] = mg_pack_f32x2_f16_u32(f10.x * kScale, f10.y * kScale);
+            q_frag[kc][2] = mg_pack_f32x2_f16_u32(f01.x * kScale, f01.y * kScale);
+            q_frag[kc][3] = mg_pack_f32x2_f16_u32(f11.x * kScale, f11.y * kScale);
+        }
+    }
+
+    const int q_pos = valid_m ? (past_len + m) : -1;
+    const int q_depth_pos = valid_m ? (past_len + (d_tree_depth ? d_tree_depth[m] : m)) : -1;
+    const int k_start_m = (valid_m && sliding_window > 0 && q_depth_pos + 1 > sliding_window)
+                              ? (q_depth_pos + 1 - sliding_window) : 0;
+    const uint32_t tree_mask_m = (valid_m && d_tree_mask) ? d_tree_mask[m] : 0u;
+
+    float m_max0 = -1e30f, l_sum0 = 0.0f;
+    float m_max1 = -1e30f, l_sum1 = 0.0f;
+    float o_acc[16][4];
+    #pragma unroll
+    for (int dn = 0; dn < 16; ++dn) {
+        o_acc[dn][0] = 0.0f; o_acc[dn][1] = 0.0f;
+        o_acc[dn][2] = 0.0f; o_acc[dn][3] = 0.0f;
+    }
+
+    // 136 halfs/row = 272 B (16-byte aligned for ldmatrix at every dn*8, bank-conflict-free)
+    alignas(16) __shared__ __half s_K[32][136]; // 8,704 B
+    alignas(16) __shared__ __half s_V[32][136]; // 8,704 B
+    __shared__ float              s_bias[32];   //   128 B (total 17,536 B = 17.1 KiB)
+
+    const int lt = tid >> 4; // 0..15
+    const int ld = tid & 15; // 0..15 (16 x 8 halfs = 128)
+    const int ldm_row = lane & 15;
+
+    for (int kt = t0; kt < t1; ++kt) {
+        const int kp_base = blk_k_start + (kt << 5);
+        const int tile_len = min(32, blk_k_end - kp_base);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int kv_i = h * 16 + lt;
+            if (kv_i < tile_len) {
+                const int slot = mg_kv_slot_fast(kp_base + kv_i, cache_capacity, cap_mask, d_page_table);
+                if (ld == 0) s_bias[kv_i] = (d_kv_logit_bias != nullptr) ? d_kv_logit_bias[slot] : 0.0f;
+                const size_t off = (size_t(slot) * size_t(n_kv_heads) + size_t(kvh)) * 128ULL + size_t(ld) * 8ULL;
+                *reinterpret_cast<uint4*>(&s_K[kv_i][ld * 8]) = *reinterpret_cast<const uint4*>(k_f16 + off);
+                *reinterpret_cast<uint4*>(&s_V[kv_i][ld * 8]) = *reinterpret_cast<const uint4*>(v_f16 + off);
+            } else {
+                if (ld == 0) s_bias[kv_i] = 0.0f;
+                *reinterpret_cast<uint4*>(&s_K[kv_i][ld * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&s_V[kv_i][ld * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (valid_m) {
+            // 1. Q[16, 128] @ K[32, 128]^T -> s_acc[4][4]
+            float s_acc[4][4];
+            #pragma unroll
+            for (int kn = 0; kn < 4; ++kn) {
+                s_acc[kn][0] = 0.0f; s_acc[kn][1] = 0.0f;
+                s_acc[kn][2] = 0.0f; s_acc[kn][3] = 0.0f;
+            }
+            #pragma unroll
+            for (int kc = 0; kc < 8; ++kc) {
+                const uint32_t qa0 = q_frag[kc][0];
+                const uint32_t qa1 = q_frag[kc][1];
+                const uint32_t qa2 = q_frag[kc][2];
+                const uint32_t qa3 = q_frag[kc][3];
+                const int kcol = kc * 16 + tig * 2;
+                #pragma unroll
+                for (int kn = 0; kn < 4; ++kn) {
+                    const uint32_t kb0 = *reinterpret_cast<const uint32_t*>(&s_K[kn * 8 + gid][kcol]);
+                    const uint32_t kb1 = *reinterpret_cast<const uint32_t*>(&s_K[kn * 8 + gid][kcol + 8]);
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(s_acc[kn][0]), "+f"(s_acc[kn][1]), "+f"(s_acc[kn][2]), "+f"(s_acc[kn][3])
+                        : "r"(qa0), "r"(qa1), "r"(qa2), "r"(qa3), "r"(kb0), "r"(kb1));
+                }
+            }
+
+            // 2. Online softmax over all 32 keys for heads {gid, gid+8} (only 2 shuffles!)
+            float tmax0 = -1e30f;
+            float tmax1 = -1e30f;
+            bool ok_a[4], ok_b[4];
+            #pragma unroll
+            for (int kn = 0; kn < 4; ++kn) {
+                const int ki_a = kn * 8 + tig * 2;
+                const int ki_b = ki_a + 1;
+                const int kp_a = kp_base + ki_a;
+                const int kp_b = kp_base + ki_b;
+                ok_a[kn] = (ki_a < tile_len) & (kp_a >= k_start_m) &
+                           mg_tree_k_ok(kp_a, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
+                ok_b[kn] = (ki_b < tile_len) & (kp_b >= k_start_m) &
+                           mg_tree_k_ok(kp_b, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
+                const float kb_a = s_bias[ki_a];
+                const float kb_b = s_bias[ki_b];
+                s_acc[kn][0] = ok_a[kn] ? (s_acc[kn][0] + kb_a) : -1e30f;
+                s_acc[kn][1] = ok_b[kn] ? (s_acc[kn][1] + kb_b) : -1e30f;
+                s_acc[kn][2] = ok_a[kn] ? (s_acc[kn][2] + kb_a) : -1e30f;
+                s_acc[kn][3] = ok_b[kn] ? (s_acc[kn][3] + kb_b) : -1e30f;
+                tmax0 = fmaxf(tmax0, fmaxf(s_acc[kn][0], s_acc[kn][1]));
+                tmax1 = fmaxf(tmax1, fmaxf(s_acc[kn][2], s_acc[kn][3]));
+            }
+            tmax0 = fmaxf(tmax0, __shfl_xor_sync(0xFFFFFFFFu, tmax0, 1));
+            tmax0 = fmaxf(tmax0, __shfl_xor_sync(0xFFFFFFFFu, tmax0, 2));
+            tmax1 = fmaxf(tmax1, __shfl_xor_sync(0xFFFFFFFFu, tmax1, 1));
+            tmax1 = fmaxf(tmax1, __shfl_xor_sync(0xFFFFFFFFu, tmax1, 2));
+
+            const float new_max0 = fmaxf(m_max0, tmax0);
+            const float new_max1 = fmaxf(m_max1, tmax1);
+            const float alpha0 = (m_max0 > -1e20f) ? __expf(m_max0 - new_max0) : 0.0f;
+            const float alpha1 = (m_max1 > -1e20f) ? __expf(m_max1 - new_max1) : 0.0f;
+
+            float p0[4][2], p1[4][2];
+            float tsum0 = 0.0f, tsum1 = 0.0f;
+            #pragma unroll
+            for (int kn = 0; kn < 4; ++kn) {
+                p0[kn][0] = ok_a[kn] ? __expf(s_acc[kn][0] - new_max0) : 0.0f;
+                p0[kn][1] = ok_b[kn] ? __expf(s_acc[kn][1] - new_max0) : 0.0f;
+                p1[kn][0] = ok_a[kn] ? __expf(s_acc[kn][2] - new_max1) : 0.0f;
+                p1[kn][1] = ok_b[kn] ? __expf(s_acc[kn][3] - new_max1) : 0.0f;
+                tsum0 += p0[kn][0] + p0[kn][1];
+                tsum1 += p1[kn][0] + p1[kn][1];
+            }
+            tsum0 += __shfl_xor_sync(0xFFFFFFFFu, tsum0, 1);
+            tsum0 += __shfl_xor_sync(0xFFFFFFFFu, tsum0, 2);
+            tsum1 += __shfl_xor_sync(0xFFFFFFFFu, tsum1, 1);
+            tsum1 += __shfl_xor_sync(0xFFFFFFFFu, tsum1, 2);
+
+            l_sum0 = l_sum0 * alpha0 + tsum0;
+            l_sum1 = l_sum1 * alpha1 + tsum1;
+            m_max0 = new_max0;
+            m_max1 = new_max1;
+
+            // 3. Pack P[16, 32] register-to-register (zero s_P SMEM!)
+            const uint32_t pa_lo0 = mg_pack_f32x2_f16_u32(p0[0][0], p0[0][1]);
+            const uint32_t pa_lo1 = mg_pack_f32x2_f16_u32(p1[0][0], p1[0][1]);
+            const uint32_t pa_lo2 = mg_pack_f32x2_f16_u32(p0[1][0], p0[1][1]);
+            const uint32_t pa_lo3 = mg_pack_f32x2_f16_u32(p1[1][0], p1[1][1]);
+
+            const uint32_t pa_hi0 = mg_pack_f32x2_f16_u32(p0[2][0], p0[2][1]);
+            const uint32_t pa_hi1 = mg_pack_f32x2_f16_u32(p1[2][0], p1[2][1]);
+            const uint32_t pa_hi2 = mg_pack_f32x2_f16_u32(p0[3][0], p0[3][1]);
+            const uint32_t pa_hi3 = mg_pack_f32x2_f16_u32(p1[3][0], p1[3][1]);
+
+            // 4. Rescale o_acc once per 32 keys & accumulate P[16,32] @ V[32,128]
+            #pragma unroll
+            for (int dn = 0; dn < 16; ++dn) {
+                o_acc[dn][0] *= alpha0;
+                o_acc[dn][1] *= alpha0;
+                o_acc[dn][2] *= alpha1;
+                o_acc[dn][3] *= alpha1;
+
+                uint32_t vb0, vb1;
+                const uint32_t addr0 = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&s_V[ldm_row][dn * 8]));
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                    : "=r"(vb0), "=r"(vb1)
+                    : "r"(addr0));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(o_acc[dn][0]), "+f"(o_acc[dn][1]), "+f"(o_acc[dn][2]), "+f"(o_acc[dn][3])
+                    : "r"(pa_lo0), "r"(pa_lo1), "r"(pa_lo2), "r"(pa_lo3), "r"(vb0), "r"(vb1));
+
+                const uint32_t addr1 = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&s_V[16 + ldm_row][dn * 8]));
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                    : "=r"(vb0), "=r"(vb1)
+                    : "r"(addr1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(o_acc[dn][0]), "+f"(o_acc[dn][1]), "+f"(o_acc[dn][2]), "+f"(o_acc[dn][3])
+                    : "r"(pa_hi0), "r"(pa_hi1), "r"(pa_hi2), "r"(pa_hi3), "r"(vb0), "r"(vb1));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_m) {
+        const float inv_l0 = (l_sum0 > 0.0f) ? (1.0f / l_sum0) : 0.0f;
+        const float inv_l1 = (l_sum1 > 0.0f) ? (1.0f / l_sum1) : 0.0f;
+        const int qh0 = kvh * 16 + gid;
+        const int qh1 = kvh * 16 + gid + 8;
+        if constexpr (DIRECT_OUT) {
+            const size_t q_base0 = (size_t(m) * size_t(n_q_heads) + size_t(qh0)) * 128ULL;
+            const size_t q_base1 = (size_t(m) * size_t(n_q_heads) + size_t(qh1)) * 128ULL;
+            #pragma unroll
+            for (int dn = 0; dn < 16; ++dn) {
+                const int col = dn * 8 + tig * 2;
+                float v00 = o_acc[dn][0] * inv_l0;
+                float v01 = o_acc[dn][1] * inv_l0;
+                float v10 = o_acc[dn][2] * inv_l1;
+                float v11 = o_acc[dn][3] * inv_l1;
+                if (gate != nullptr) {
+                    const float2 g0 = *reinterpret_cast<const float2*>(gate + q_base0 + col);
+                    const float2 g1 = *reinterpret_cast<const float2*>(gate + q_base1 + col);
+                    v00 *= 1.0f / (1.0f + __expf(-g0.x));
+                    v01 *= 1.0f / (1.0f + __expf(-g0.y));
+                    v10 *= 1.0f / (1.0f + __expf(-g1.x));
+                    v11 *= 1.0f / (1.0f + __expf(-g1.y));
+                }
+                if (out != nullptr) {
+                    *reinterpret_cast<float2*>(out + q_base0 + col) = make_float2(v00, v01);
+                    *reinterpret_cast<float2*>(out + q_base1 + col) = make_float2(v10, v11);
+                }
+                if (out_bf16 != nullptr) {
+                    *reinterpret_cast<__nv_bfloat162*>(out_bf16 + q_base0 + col) =
+                        __halves2bfloat162(__float2bfloat16(v00), __float2bfloat16(v01));
+                    *reinterpret_cast<__nv_bfloat162*>(out_bf16 + q_base1 + col) =
+                        __halves2bfloat162(__float2bfloat16(v10), __float2bfloat16(v11));
+                }
+                if (out_f16 != nullptr) {
+                    *reinterpret_cast<__half2*>(out_f16 + q_base0 + col) = __floats2half2_rn(v00, v01);
+                    *reinterpret_cast<__half2*>(out_f16 + q_base1 + col) = __floats2half2_rn(v10, v11);
+                }
+            }
+        } else {
+            const size_t p_idx0 = ((size_t(m) * size_t(n_q_heads) + size_t(qh0)) * size_t(split_k) + size_t(sp)) * 130ULL;
+            const size_t p_idx1 = ((size_t(m) * size_t(n_q_heads) + size_t(qh1)) * size_t(split_k) + size_t(sp)) * 130ULL;
+            if (tig == 0) {
+                d_partial[p_idx0 + 128] = m_max0;
+                d_partial[p_idx0 + 129] = l_sum0;
+                d_partial[p_idx1 + 128] = m_max1;
+                d_partial[p_idx1 + 129] = l_sum1;
+            }
+            #pragma unroll
+            for (int dn = 0; dn < 16; ++dn) {
+                const int col = dn * 8 + tig * 2;
+                *reinterpret_cast<float2*>(d_partial + p_idx0 + col) =
+                    make_float2(o_acc[dn][0] * inv_l0, o_acc[dn][1] * inv_l0);
+                *reinterpret_cast<float2*>(d_partial + p_idx1 + col) =
+                    make_float2(o_acc[dn][2] * inv_l1, o_acc[dn][3] * inv_l1);
+            }
+        }
+    }
+#else
+    (void)q; (void)k_f16; (void)v_f16; (void)d_partial; (void)split_k;
+    (void)past_len_arg; (void)d_past_len; (void)M; (void)n_q_heads; (void)n_kv_heads;
+    (void)sliding_window; (void)cache_capacity; (void)d_page_table;
+    (void)d_tree_mask; (void)d_tree_depth; (void)gate; (void)out;
+    (void)out_bf16; (void)out_f16; (void)d_kv_logit_bias; (void)active_sk_en;
+#endif
+}
+#endif
+
 void launch_mg_kv_norm_rope_store_i8(
     const float* k, const float* v, const float* k_norm,
     int8_t* k_cache, int8_t* v_cache, float* k_scale, float* v_scale,
@@ -3561,6 +3915,32 @@ void launch_mg_gqa_attention(
                     0, 0, nullptr, 0, 0, nullptr, out_i8_per128);
                 return;
             }
+#elif !defined(__HIP_PLATFORM_AMD__)
+            if (M > 16 && d_past_len == nullptr && d_tree_mask == nullptr &&
+                mg_cuda_has_sm80() &&
+                std::getenv("NEFON_NO_CUDA_MMA_ATTN") == nullptr &&
+                std::getenv("NEFON_NO_WMMA_ATTN") == nullptr &&
+                std::getenv("NEFON_NO_KV32_ATTN") == nullptr) {
+                if (M >= 256 || d_partial == nullptr || (past_len + M) < 128) {
+                    dim3 grid((M + 7) / 8, n_kv_heads, 1);
+                    mg_gqa_attention_d128_gqa16_cuda_mma_m8_kv32_kernel<true><<<grid, 256, 0, stream>>>(
+                        q, k_cache, v_cache, nullptr, 1, past_len, nullptr,
+                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                        nullptr, nullptr, gate, out, out_bf16, out_f16, d_kv_logit_bias);
+                    finish_i8_fallback();
+                    return;
+                }
+                const int split_k = (M <= 32) ? 16 : ((M <= 64) ? 8 : ((M <= 128) ? 4 : 2));
+                dim3 grid((M + 7) / 8, n_kv_heads, split_k);
+                mg_gqa_attention_d128_gqa16_cuda_mma_m8_kv32_kernel<false><<<grid, 256, 0, stream>>>(
+                    q, k_cache, v_cache, d_partial, split_k, past_len, nullptr,
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias);
+                mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+                    d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
+                    0, 0, nullptr, 0, 0, nullptr, out_i8_per128);
+                return;
+            }
 #endif
             if (M > 16 && M <= 1024 && sliding_window == 0 && past_len >= 1024 &&
                 d_partial != nullptr && d_past_len == nullptr) {
@@ -3630,6 +4010,25 @@ void launch_mg_gqa_attention(
                         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
                             use_ask ? (amode_tag | (use_ask << 8)) : 0, past_len, d_past_len, M, sliding_window, d_tree_depth, out_i8_per128);
+                        return;
+                    }
+#elif !defined(__HIP_PLATFORM_AMD__)
+                    if (mg_cuda_has_sm80() &&
+                        std::getenv("NEFON_NO_CUDA_MMA_ATTN") == nullptr &&
+                        std::getenv("NEFON_NO_WMMA_ATTN") == nullptr &&
+                        std::getenv("NEFON_NO_KV32_ATTN") == nullptr) {
+                        const int split_k = (d_past_len != nullptr)
+                            ? ((sliding_window > 0 && sliding_window <= 2080) ? 16 : 32)
+                            : ((past_len >= 4096) ? 32 : ((past_len >= 1024) ? 16 : 8));
+                        const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? mg_attn_min_tiles_per_split() : 0;
+                        dim3 grid((M + 7) / 8, n_kv_heads, split_k);
+                        mg_gqa_attention_d128_gqa16_cuda_mma_m8_kv32_kernel<false><<<grid, 256, 0, stream>>>(
+                            q, k_cache, v_cache, d_partial, split_k, past_len, d_past_len,
+                            M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                            d_tree_mask, d_tree_depth, nullptr, nullptr, nullptr, nullptr, d_kv_logit_bias, use_ask);
+                        mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+                            d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16, out_i8, out_scale, out_sum,
+                            use_ask ? (3 | (use_ask << 8)) : 0, past_len, d_past_len, M, sliding_window, d_tree_depth, out_i8_per128);
                         return;
                     }
 #endif
