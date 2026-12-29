@@ -194,11 +194,70 @@ void test_real_mmproj_if_available() {
 
 } // namespace
 
+void test_vision_disk_cache() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "nefon_test_vision_disk_cache";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    const std::string dir = tmp.string();
+    const uint64_t fp = 0x123456789ABCDEF0ULL;
+    const int H = 64;
+
+    VisionDiskCache::DiskEntry in;
+    in.num_groups = 2;
+    in.tokens_per_group = 4;
+    in.timestamps = {"00:00", "00:02"};
+    in.embeds.resize(size_t(in.num_groups * in.tokens_per_group * H));
+    for (size_t i = 0; i < in.embeds.size(); ++i) {
+        in.embeds[i] = static_cast<float>(i) * 0.125f - 10.0f;
+    }
+
+    CHECK(VisionDiskCache::save(dir, fp, 111ULL, 222ULL, VisualKind::Video, H, in, 1ULL << 20));
+    VisionDiskCache::DiskEntry out;
+    CHECK(VisionDiskCache::load(dir, fp, 111ULL, 222ULL, VisualKind::Video, H, out));
+    CHECK(out.num_groups == in.num_groups);
+    CHECK(out.tokens_per_group == in.tokens_per_group);
+    CHECK(out.timestamps == in.timestamps);
+    CHECK(out.embeds == in.embeds); // bit-exact FP32!
+
+    // Mismatched fingerprint or hidden size must miss
+    VisionDiskCache::DiskEntry miss;
+    CHECK(!VisionDiskCache::load(dir, fp ^ 1ULL, 111ULL, 222ULL, VisualKind::Video, H, miss));
+    CHECK(!VisionDiskCache::load(dir, fp, 111ULL, 222ULL, VisualKind::Video, H + 1, miss));
+    CHECK(!VisionDiskCache::load(dir, fp, 111ULL, 222ULL, VisualKind::Image, H, miss));
+
+    // Corrupting a payload byte must fail FNV-64 verification
+    const std::string p1 = VisionDiskCache::entry_path(dir, fp, 111ULL, 222ULL, VisualKind::Video);
+    {
+        std::fstream cf(p1, std::ios::in | std::ios::out | std::ios::binary);
+        CHECK(cf.is_open());
+        cf.seekg(-4, std::ios::end);
+        char b = 0;
+        cf.read(&b, 1);
+        b ^= 0x5A;
+        cf.seekp(-4, std::ios::end);
+        cf.write(&b, 1);
+    }
+    CHECK(!VisionDiskCache::load(dir, fp, 111ULL, 222ULL, VisualKind::Video, H, miss));
+
+    // LRU pruning: budget fits 1 entry (~2.1 KiB) -> saving 2nd entry must evict 1st
+    const uint64_t one_entry_sz = static_cast<uint64_t>(in.embeds.size() * sizeof(float)) + 256ULL;
+    CHECK(VisionDiskCache::save(dir, fp, 333ULL, 444ULL, VisualKind::Image, H, in, one_entry_sz + 512ULL));
+    CHECK(VisionDiskCache::save(dir, fp, 555ULL, 666ULL, VisualKind::Image, H, in, one_entry_sz + 512ULL));
+    CHECK(VisionDiskCache::load(dir, fp, 555ULL, 666ULL, VisualKind::Image, H, out));
+    CHECK(!VisionDiskCache::load(dir, fp, 333ULL, 444ULL, VisualKind::Image, H, miss));
+
+    fs::remove_all(tmp, ec);
+    std::printf("[PASS] test_vision_disk_cache (round-trip bit-exact, fp/corrupt reject, LRU prune)\n");
+}
+
 int main() {
     test_pos_embed_identity();
     test_pos_embed_swapped_wh_non_square();
     test_window_perm_bijection_and_sizes();
     test_config_json_vision_fields();
+    test_vision_disk_cache();
     test_real_mmproj_if_available();
     if (g_failures > 0) {
         std::fprintf(stderr, "test_muse_glimmer_vision: %d failure(s)\n", g_failures);

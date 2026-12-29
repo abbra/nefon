@@ -596,6 +596,25 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
             std::lock_guard<std::mutex> enc_lk(vision_encode_mtx_);
             cache_hit = lookup_vision_cache();
             if (!cache_hit) {
+            const std::string disk_dir = VisionDiskCache::resolve_dir();
+            const uint64_t disk_budget = VisionDiskCache::max_bytes();
+            const uint64_t model_fp = disk_dir.empty() ? 0ULL : VisionDiskCache::model_fingerprint(*vision_);
+            const int H = vision_->config().out_hidden_size;
+
+            VisionDiskCache::DiskEntry disk_hit;
+            const auto td0 = std::chrono::steady_clock::now();
+            if (!disk_dir.empty() && VisionDiskCache::load(disk_dir, model_fp, h1, h2, att.kind, H, disk_hit)) {
+                const auto td1 = std::chrono::steady_clock::now();
+                const double read_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                const int total_toks = (H > 0) ? static_cast<int>(disk_hit.embeds.size() / static_cast<size_t>(H)) : 0;
+                ea.num_groups = disk_hit.num_groups;
+                ea.tokens_per_group = disk_hit.tokens_per_group;
+                ea.timestamps = std::move(disk_hit.timestamps);
+                ea.embeds = std::make_shared<const std::vector<float>>(std::move(disk_hit.embeds));
+                std::fprintf(stderr,
+                    "[MuseGlimmerVision] %s disk-cache hit -> %d visual tok (read=%.1f ms)\n",
+                    att.kind == VisualKind::Video ? "video" : "image", total_toks, read_ms);
+            } else {
             const auto tv0 = std::chrono::steady_clock::now();
             VideoClip clip;
             clip.source = att.source;
@@ -611,13 +630,20 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
             std::vector<float> emb = vision_->embed(pp, is_vid);
             const auto tv2 = std::chrono::steady_clock::now();
 
-            const int H = vision_->config().out_hidden_size;
             const int total_toks = (H > 0) ? static_cast<int>(emb.size() / static_cast<size_t>(H)) : 0;
             ea.num_groups = is_vid ? std::max(1, pp.temporal_patches) : 1;
             ea.tokens_per_group = (ea.num_groups > 0) ? (total_toks / ea.num_groups) : total_toks;
             if (is_vid) {
                 const VisualTokenPlan plan = plan_visual_tokens(clip, pcfg);
                 ea.timestamps = plan.timestamps;
+            }
+            if (!disk_dir.empty() && disk_budget > 0ULL) {
+                VisionDiskCache::DiskEntry de;
+                de.num_groups = ea.num_groups;
+                de.tokens_per_group = ea.tokens_per_group;
+                de.timestamps = ea.timestamps;
+                de.embeds = emb;
+                (void)VisionDiskCache::save(disk_dir, model_fp, h1, h2, att.kind, H, de, disk_budget);
             }
             ea.embeds = std::make_shared<const std::vector<float>>(std::move(emb));
 
@@ -628,6 +654,7 @@ void MuseGlimmerHttpServer::prepare_multimodal_prompt(
                 is_vid ? "video" : "image", pp.width, pp.height, pp.temporal_patches,
                 vision_->gpu_enabled() ? "gpu" : "cpu",
                 total_toks, dec_ms, vit_ms);
+            }
 
             if (max_cache_entries > 0) {
                 std::lock_guard<std::mutex> lk(vision_cache_mtx_);
