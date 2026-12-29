@@ -5,6 +5,7 @@
 #include <cublas_v2.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "hyperfold_config.hpp"
 #include "arena_allocator.cuh"
@@ -24,17 +25,30 @@ namespace hf {
 // ============================================================================
 struct PhotonHeader {
     char     magic[4];         // "HFP4"
-    uint32_t version;          // 1
+    uint32_t version;          // 1 (HFP4) or 2 (HFP5)
     uint32_t hidden_size;      // 2048
     uint32_t num_streams;      // 4
     uint32_t compress_factor;  // 8
     uint32_t chunk_gate_dim;   // 256
     uint32_t chunk_refine_dim; // 512
-    uint32_t skip_hidden_dim;  // 1024
+    uint32_t skip_hidden_dim;  // 1024 or 1536
     uint32_t skip_out_dim;     // 1152 (512 K + 512 V + 128 IdxK)
     uint32_t num_gdn_layers;   // 30
     uint32_t num_qsa_layers;   // 10
 };
+
+// Optional 32-byte trailing calibration footer appended after standard HFP4/HFP5 payload.
+// Legacy .hfp files without this footer continue to load unchanged (has_fingerprint = false).
+struct PhotonFooter {
+    char     magic[4];           // "HFFP"
+    uint32_t version;            // 1
+    uint64_t model_fingerprint;  // Deterministic FNV-1a 64-bit checkpoint fingerprint
+    uint32_t calib_tokens;       // Total tokens used during on-device self-calibration
+    uint32_t calib_steps;        // AdamW steps per QSA Skip-KV layer
+    float    final_mse;          // Mean calibrated Skip-KV MSE across all 10 QSA layers
+    uint32_t reserved;           // 0
+};
+static_assert(sizeof(PhotonFooter) == 32, "PhotonFooter must be 32 bytes");
 
 struct PhotonGdnLayerGate {
     const float* decay_mult   = nullptr; // [32] exp(log_decay_mult), ~8.0 for C=8 post-L2 GDN layers
@@ -78,9 +92,93 @@ struct PhotonAdapterWeights {
     PhotonQsaSkipLayer qsa_skip[ModelConfig::NUM_QSA_LAYERS];
 
     size_t total_vram_bytes = 0;
+    bool has_fingerprint = false;
+    uint64_t model_fingerprint = 0;
 
-    void load(const std::string& hfp_path, StaticGpuArena& arena, cudaStream_t stream);
+    void load(const std::string& hfp_path, StaticGpuArena& arena, cudaStream_t stream,
+              uint64_t expected_model_fingerprint = 0);
 };
+
+// ============================================================================
+// Issue #25: Host-Side PHOTON `.hfp` Representation, Fingerprint & On-Device GPU Calibrator
+// ============================================================================
+struct PhotonHostGdnGate {
+    std::vector<float> decay_mult; // [32]
+    std::vector<float> beta_bias;  // [32]
+    std::vector<float> v_scale;    // [32]
+    std::vector<float> c_eff;      // [32] (used by HFP5)
+};
+
+struct PhotonHostQsaSkip {
+    std::vector<float>    norm_w;       // [2048] (HFP4) or [8*2048] (HFP5)
+    std::vector<float>    pos_bias;     // [8*2048] (HFP5)
+    std::vector<float>    conv_w;       // [4*2048] (HFP5)
+    std::vector<float>    diff_w;       // [2048]   (HFP5)
+    std::vector<float>    coarse_alpha; // [8*3]    (HFP5)
+    std::vector<uint16_t> w1;           // [SH * 2048] FP16 raw bits
+    std::vector<uint16_t> w2;           // [1152 * SH] FP16 raw bits
+};
+
+struct PhotonHostAdapter {
+    PhotonHeader hdr{};
+    bool is_hfp5 = true;
+
+    std::vector<float>    collapse_w;      // [4]
+    std::vector<float>    gate_norm_w;     // [2048]
+    std::vector<uint16_t> gate_w1;         // [256 * 2048]
+    std::vector<uint16_t> gate_w2;         // [4 * 256]
+    std::vector<float>    gate_pos_bias;   // [4 * 8]
+    std::vector<float>    refine_norm_w[4];// [2048]
+    std::vector<uint16_t> refine_down[4];  // [512 * 2048]
+    std::vector<uint16_t> refine_up[4];    // [2048 * 512]
+
+    PhotonHostGdnGate gdn_gates[ModelConfig::NUM_GDN_LAYERS];
+    PhotonHostQsaSkip qsa_skip[ModelConfig::NUM_QSA_LAYERS];
+};
+
+struct PhotonSkipCalibMetrics {
+    float raw_mse    = 0.0f; // MSE of uncalibrated coarse KV vs exact KV
+    float interp_mse = 0.0f; // MSE after closed-form coarse_alpha causal interpolation
+    float warm_mse   = 0.0f; // MSE of initial W1/W2 before ridge/AdamW (0 if cold-start)
+    float ridge_mse  = 0.0f; // MSE after closed-form cuBLAS/hipBLAS ridge initializer
+    float final_mse  = 0.0f; // Final MSE after AdamW + FP16 quantization
+    float r2         = 0.0f; // Fraction of residual variance explained (1 - final/interp)
+};
+
+// Deterministic 64-bit checkpoint fingerprint from config.json + sorted shard names & sizes.
+uint64_t compute_model_fingerprint(const std::string& model_dir);
+
+// Construct a clean HFP5 v2 adapter initialized for on-device self-calibration.
+PhotonHostAdapter make_default_photon_adapter_hfp5(uint32_t skip_hidden_dim = 1024);
+
+// Binary serializer & reader for HFP4/HFP5 `.hfp` files (with optional 32-byte PhotonFooter).
+void save_photon_adapter_hfp(const std::string& path, const PhotonHostAdapter& ad,
+                             const PhotonFooter* footer = nullptr);
+void read_photon_adapter_hfp(const std::string& path, PhotonHostAdapter& out,
+                             PhotonFooter* footer_out = nullptr);
+
+// On-device GPU calibrator for one QSA Skip-KV MLP layer (`q = 0..9`):
+//   1. Closed-form per-phase `coarse_alpha[8, 3]` (HFP5)
+//   2. Exact runtime feature extraction (`photon_skip_v3_conv_diff_rmsnorm_kernel` / RMSNorm)
+//   3. In-VRAM cuBLAS/hipBLAS ridge-regression initializer + FP64 Cholesky solve for W2
+//   4. `adam_steps` mini-batch GPU AdamW loop updating W1 & W2 with cosine LR decay
+//   5. Quantizes calibrated W1/W2 back to FP16 in `skip`.
+PhotonSkipCalibMetrics calibrate_photon_qsa_skip_layer_gpu(
+    int N_tokens,                         // multiple of 8
+    const uint16_t* h_hbar2_f16,          // [N_tokens, 2048] FP16
+    const uint16_t* h_exact_qsa_f16,      // [N_tokens, 1152] FP16
+    const uint16_t* h_coarse_qsa_f16,     // [N_tokens / 8, 1152] FP16
+    PhotonHostQsaSkip& skip,
+    int skip_hidden,
+    bool is_v3,
+    int adam_steps,
+    int batch_size,
+    float lr,
+    float ridge_lambda,
+    float weight_decay,
+    uint32_t seed,
+    cudaStream_t stream
+);
 
 // Optional hook passed into launch_qsa_forward during Post-L2 PHOTON coarse sweep (L3..L39):
 //   - Applies chunk-center RoPE `p_m = coarse_base_pos + 8*m + 3.5` to Q_coarse

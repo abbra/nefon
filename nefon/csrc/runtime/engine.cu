@@ -951,7 +951,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 3c. Load Milestone 4 Post-L2 PHOTON Adapter (~112.5 MiB <= 248 MiB!) + 30 MiB GDN Front-Anchor Seed
     if (cfg_.load_photon && !cfg_.photon_path.empty()) {
-        photon_.load(cfg_.photon_path, arena_, stream_compute_);
+        photon_.load(cfg_.photon_path, arena_, stream_compute_, compute_model_fingerprint(model_dir));
     }
     if (photon_.loaded) {
         const size_t anchor_elems = static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) *
