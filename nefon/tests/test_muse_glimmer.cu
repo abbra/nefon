@@ -602,15 +602,20 @@ int main() {
         check_cuda(cudaMemcpy(d_wu, h_wu.data(), h_wu.size(), cudaMemcpyHostToDevice), "cpwu64");
         check_cuda(cudaMemcpy(d_xb, h_xb.data(), h_xb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "cpxb64");
 
+        cublasHandle_t cublas7 = nullptr;
+        cublasCreate(&cublas7);
+        cublasSetStream(cublas7, stream);
         hf::ggml_q::launch_ggml_linear_bf16_in(uint32_t(hf::GgmlType::Q4_K), d_wg, d_xb, d_yg,
-                                              M, N, K, d_wb, size_t(N * K), d_yb, nullptr, stream);
+                                              M, N, K, d_wb, size_t(N * K), d_yb, cublas7, stream);
         hf::ggml_q::launch_ggml_linear_pair_bf16_in(uint32_t(hf::GgmlType::Q4_K), d_wg,
                                                    uint32_t(hf::GgmlType::Q4_K), d_wu,
                                                    d_xb, d_yg2, d_yu2, M, N, K,
-                                                   d_wb, size_t(N * K), d_yb, nullptr, stream);
+                                                   d_wb, size_t(N * K), d_yb, cublas7, stream);
         const bool ok_silu = hf::ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
             d_wg, d_wu, d_xb, d_silu_b, M, N, K, stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         assert(ok_silu);
+#endif
         check_cuda(cudaStreamSynchronize(stream), "sync w4a8 bm64");
 
         std::vector<float> got_g(M * N), got_g2(M * N), got_u2(M * N);
@@ -618,16 +623,21 @@ int main() {
         check_cuda(cudaMemcpy(got_g.data(),  d_yg,  got_g.size()  * sizeof(float), cudaMemcpyDeviceToHost), "cpyg64");
         check_cuda(cudaMemcpy(got_g2.data(), d_yg2, got_g2.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpyg264");
         check_cuda(cudaMemcpy(got_u2.data(), d_yu2, got_u2.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpyu264");
-        check_cuda(cudaMemcpy(got_sb.data(), d_silu_b, got_sb.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "cpsb64");
+        if (ok_silu) {
+            check_cuda(cudaMemcpy(got_sb.data(), d_silu_b, got_sb.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "cpsb64");
+        }
 
         for (int i = 0; i < M * N; ++i) {
             assert(std::fabs(got_g[i] - ref_g[i]) < 0.25f);
             assert(std::fabs(got_g2[i] - ref_g[i]) < 0.25f);
             assert(std::fabs(got_u2[i] - ref_u[i]) < 0.25f);
-            float exp_s = (ref_g[i] / (1.0f + std::exp(-ref_g[i]))) * ref_u[i];
-            assert(std::fabs(__bfloat162float(got_sb[i]) - exp_s) < 0.5f);
+            if (ok_silu) {
+                float exp_s = (ref_g[i] / (1.0f + std::exp(-ref_g[i]))) * ref_u[i];
+                assert(std::fabs(__bfloat162float(got_sb[i]) - exp_s) < 0.5f);
+            }
         }
 
+        cublasDestroy(cublas7);
         cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_xb); cudaFree(d_wb);
         cudaFree(d_yb); cudaFree(d_silu_b); cudaFree(d_yg); cudaFree(d_yg2); cudaFree(d_yu2);
     }

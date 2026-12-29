@@ -5051,7 +5051,9 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
                     m_max[pr] = m_new;
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        const float prob = (page_start + g0 + j <= q_pos) ? expf(scores[pr][j] - m_new) : 0.0f;
+                        const float prob = mg_tree_k_ok(page_start + g0 + j, eff_past, q_pos, tree_mask_m, d_tree_mask != nullptr)
+                                               ? expf(scores[pr][j] - m_new)
+                                               : 0.0f;
                         scores[pr][j] = prob;
                         l_sum[pr] += prob;
                     }
@@ -5223,7 +5225,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
                         const float g = gate[q_base + d];
                         val *= 1.0f / (1.0f + expf(-g));
                     }
-                    out[q_base + d] = val;
+                    if (out) out[q_base + d] = val;
                     if (out_bf16) out_bf16[q_base + d] = __float2bfloat16(val);
                     if (out_f16)  out_f16[q_base + d]  = __float2half(val);
                 }
@@ -7543,25 +7545,25 @@ void launch_mg_gqa_attention_kvarn(
         return;
     }
 #endif
-    if (M > 16 && M <= 1024 && total_full_pages >= 4 &&
+    if (M > 16 && total_full_pages >= 4 &&
         n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
-        d_partial != nullptr && d_past_len == nullptr) {
-        for (int m0 = 0; m0 < M; m0 += 16) {
-            const int mc = (M - m0 < 16) ? (M - m0) : 16;
-            const size_t q_off = size_t(m0) * size_t(n_q_heads) * 128ULL;
-            launch_mg_gqa_attention_kvarn(
-                q + q_off, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                out ? (out + q_off) : nullptr,
-                past_len + m0, mc, n_q_heads, n_kv_heads, v_bits, stream,
-                gate ? (gate + q_off) : nullptr, d_partial,
-                out_bf16 ? (out_bf16 + q_off) : nullptr,
-                out_f16 ? (out_f16 + q_off) : nullptr, nullptr, nullptr,
-                out_i8 ? (out_i8 + q_off) : nullptr,
-                out_scale ? (out_scale + (q_off >> 5)) : nullptr,
-                out_sum ? (out_sum + (q_off >> 5)) : nullptr,
-                d_kv_logit_bias, out_i8_per128,
-                d_ff_k, d_ff_v, d_ff_bias);
+        d_past_len == nullptr) {
+        // NOTE: Do not recursively chunk M into M<=16 sub-calls. Sub-calls with (past_len + m0, mc=16)
+        // compute total_full_pages = (past_len + m0 + 16) >> 7 instead of (past_len + M) >> 7, which
+        // mis-indexes k_tail/v_tail whenever (past_len + M) crosses a 128-token page boundary.
+        dim3 grid((M + 1) / 2, n_kv_heads, 1);
+        if (v_bits == 2) {
+            mg_gqa_attention_d128_gqa16_kvarn_kernel<2, false><<<grid, 256, 0, stream>>>(
+                q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+                out, out_bf16, out_f16, nullptr, 1, past_len, nullptr, M, n_q_heads, n_kv_heads,
+                d_tree_mask, d_kv_logit_bias, d_ff_k, d_ff_v, d_ff_bias);
+        } else {
+            mg_gqa_attention_d128_gqa16_kvarn_kernel<4, false><<<grid, 256, 0, stream>>>(
+                q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
+                out, out_bf16, out_f16, nullptr, 1, past_len, nullptr, M, n_q_heads, n_kv_heads,
+                d_tree_mask, d_kv_logit_bias, d_ff_k, d_ff_v, d_ff_bias);
         }
+        finish_i8_fallback();
         return;
     }
     if (M >= 2 && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
