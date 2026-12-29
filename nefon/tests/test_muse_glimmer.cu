@@ -1,6 +1,7 @@
 #include "kvarn_kv.cuh"
 #include "muse_draft_tree.hpp"
 #include "muse_glimmer_dflash2.cuh"
+#include "muse_glimmer_frspec_d2t.hpp"
 #include "muse_glimmer_disk_spill.hpp"
 #include "muse_glimmer_kernels.cuh"
 #include "muse_glimmer_mtp1.cuh"
@@ -5252,6 +5253,148 @@ int main() {
             return 1;
         }
         std::printf("[test_muse_glimmer] 35 Track5 CorpusDraftIndex (B=32 fastpath, no cross-file bleed, tree depth=%d): OK\n", depth);
+    }
+
+    // 39. Built-in FR-Spec d2t table + fused QKV norm/RoPE/store + fused DFlash-2 conv_post_add+rmsnorm_f32_i8 parity
+    {
+        // 39a: Built-in Muse-Glimmer-1.5-30B FR-Spec d2t table integrity
+        const auto d2t = ::nefon::muse_glimmer_default_frspec_d2t(202048);
+        const auto d2t_other = ::nefon::muse_glimmer_default_frspec_d2t(32000);
+        std::vector<uint8_t> seen(202048, 0);
+        bool d2t_ok = (d2t.size() == 32768u) && d2t_other.empty();
+        for (int32_t id : d2t) {
+            if (id < 0 || id >= 202048 || seen[size_t(id)]) { d2t_ok = false; break; }
+            seen[size_t(id)] = 1;
+        }
+
+        // 39b: Fused launch_mg_qkv_norm_rope_store parity vs separate launch_mg_q_norm_rope + launch_mg_kv_norm_rope_store
+        const int M = 16, HQ = 32, HKV = 2, D = 128, cap = 64, past = 21;
+        std::mt19937 rng39(3901);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<float> hq(size_t(M * HQ * D)), hk(size_t(M * HKV * D)), hv(size_t(M * HKV * D));
+        std::vector<float> hqn(D), hkn(D);
+        for (float& x : hq) x = nd(rng39);
+        for (float& x : hk) x = nd(rng39);
+        for (float& x : hv) x = nd(rng39);
+        for (float& x : hqn) x = 0.8f + 0.2f * nd(rng39);
+        for (float& x : hkn) x = 0.8f + 0.2f * nd(rng39);
+        std::vector<int32_t> hdepth(M);
+        for (int m = 0; m < M; ++m) hdepth[m] = m % 6;
+
+        float *dq_ref = nullptr, *dq_fus = nullptr, *dk = nullptr, *dv = nullptr, *dqn = nullptr, *dkn = nullptr;
+        __half *dkc_ref = nullptr, *dvc_ref = nullptr, *dkc_fus = nullptr, *dvc_fus = nullptr;
+        int32_t* ddepth = nullptr;
+        const size_t kv_sz = size_t(cap * HKV * D) * sizeof(__half);
+        (void)cudaMalloc(&dq_ref, hq.size() * sizeof(float));
+        (void)cudaMalloc(&dq_fus, hq.size() * sizeof(float));
+        (void)cudaMalloc(&dk, hk.size() * sizeof(float));
+        (void)cudaMalloc(&dv, hv.size() * sizeof(float));
+        (void)cudaMalloc(&dqn, D * sizeof(float));
+        (void)cudaMalloc(&dkn, D * sizeof(float));
+        (void)cudaMalloc(&dkc_ref, kv_sz); (void)cudaMalloc(&dvc_ref, kv_sz);
+        (void)cudaMalloc(&dkc_fus, kv_sz); (void)cudaMalloc(&dvc_fus, kv_sz);
+        (void)cudaMalloc(&ddepth, M * sizeof(int32_t));
+        (void)cudaMemset(dkc_ref, 0, kv_sz); (void)cudaMemset(dvc_ref, 0, kv_sz);
+        (void)cudaMemset(dkc_fus, 0, kv_sz); (void)cudaMemset(dvc_fus, 0, kv_sz);
+        (void)cudaMemcpy(dq_ref, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dq_fus, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dv, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dqn, hqn.data(), D * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dkn, hkn.data(), D * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(ddepth, hdepth.data(), M * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        launch_mg_q_norm_rope(dq_ref, dqn, past, M, HQ, D, D, 10000.0f, 1e-5f, true, true, stream, nullptr, ddepth);
+        launch_mg_kv_norm_rope_store(dk, dv, dkn, dkc_ref, dvc_ref, past, M, HKV, D, D, 10000.0f, 1e-5f, true, true, cap, stream, nullptr, nullptr, ddepth);
+        launch_mg_qkv_norm_rope_store(dq_fus, dk, dv, dqn, dkn, dkc_fus, dvc_fus, past, M, HQ, HKV, D, D, 10000.0f, 1e-5f, true, true, cap, stream, nullptr, nullptr, ddepth);
+        (void)cudaStreamSynchronize(stream);
+
+        std::vector<float> oq_ref(hq.size()), oq_fus(hq.size());
+        std::vector<__half> ok_ref(cap * HKV * D), ok_fus(cap * HKV * D), ov_ref(cap * HKV * D), ov_fus(cap * HKV * D);
+        (void)cudaMemcpy(oq_ref.data(), dq_ref, oq_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(oq_fus.data(), dq_fus, oq_fus.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ok_ref.data(), dkc_ref, kv_sz, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ok_fus.data(), dkc_fus, kv_sz, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ov_ref.data(), dvc_ref, kv_sz, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ov_fus.data(), dvc_fus, kv_sz, cudaMemcpyDeviceToHost);
+        float max_qkv_err = 0.0f;
+        for (size_t i = 0; i < oq_ref.size(); ++i) max_qkv_err = std::max(max_qkv_err, std::fabs(oq_ref[i] - oq_fus[i]));
+        for (size_t i = 0; i < ok_ref.size(); ++i) {
+            max_qkv_err = std::max(max_qkv_err, std::fabs(__half2float(ok_ref[i]) - __half2float(ok_fus[i])));
+            max_qkv_err = std::max(max_qkv_err, std::fabs(__half2float(ov_ref[i]) - __half2float(ov_fus[i])));
+        }
+        (void)cudaFree(dq_ref); (void)cudaFree(dq_fus); (void)cudaFree(dk); (void)cudaFree(dv);
+        (void)cudaFree(dqn); (void)cudaFree(dkn);
+        (void)cudaFree(dkc_ref); (void)cudaFree(dvc_ref); (void)cudaFree(dkc_fus); (void)cudaFree(dvc_fus);
+        (void)cudaFree(ddepth);
+
+        // 39c: Fused DFlash-2 conv_post_add + RMSNorm -> (f32, i8) parity (per128=true, skip_row0=1)
+        const int B = 16, H = 512, gs = 16, groups = H / gs;
+        std::vector<float> hz(B * H), hdyn(B * 4 * groups), hbase(4 * H), hx(B * H), hnw(H);
+        for (float& v : hz) v = nd(rng39);
+        for (float& v : hdyn) v = 0.2f * nd(rng39);
+        for (float& v : hbase) v = 0.3f * nd(rng39);
+        for (float& v : hx) v = nd(rng39);
+        for (float& v : hnw) v = 0.9f + 0.1f * nd(rng39);
+
+        float *dz = nullptr, *ddyn = nullptr, *dbase = nullptr, *dx_ref = nullptr, *dx_fus = nullptr, *dnw = nullptr;
+        float *dyf = nullptr, *dysc = nullptr, *dysm = nullptr;
+        int8_t* dyi8 = nullptr;
+        (void)cudaMalloc(&dz, hz.size() * sizeof(float));
+        (void)cudaMalloc(&ddyn, hdyn.size() * sizeof(float));
+        (void)cudaMalloc(&dbase, hbase.size() * sizeof(float));
+        (void)cudaMalloc(&dx_ref, hx.size() * sizeof(float));
+        (void)cudaMalloc(&dx_fus, hx.size() * sizeof(float));
+        (void)cudaMalloc(&dnw, hnw.size() * sizeof(float));
+        (void)cudaMalloc(&dyf, B * H * sizeof(float));
+        (void)cudaMalloc(&dyi8, B * H);
+        (void)cudaMalloc(&dysc, B * (H / 32) * sizeof(float));
+        (void)cudaMalloc(&dysm, B * (H / 32) * sizeof(float));
+        (void)cudaMemcpy(dz, hz.data(), hz.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(ddyn, hdyn.data(), hdyn.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dbase, hbase.data(), hbase.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dx_ref, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dx_fus, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dnw, hnw.data(), hnw.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        launch_df2_batched_conv_test(dz, ddyn, dbase, dx_ref, B, B, H, gs, /*post_add=*/true, stream);
+        launch_df2_conv_post_rmsnorm_test(dz, ddyn, dbase, dx_fus, dnw, dyf, dyi8, dysc, dysm,
+                                          B, B, H, gs, 1e-5f, /*per128=*/true, /*skip_row0=*/1, stream);
+        (void)cudaStreamSynchronize(stream);
+
+        std::vector<float> ox_ref(B * H), ox_fus(B * H), oyf((B - 1) * H), oysc((B - 1) * (H / 32)), oysm((B - 1) * (H / 32));
+        std::vector<int8_t> oyi8((B - 1) * H);
+        (void)cudaMemcpy(ox_ref.data(), dx_ref, ox_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ox_fus.data(), dx_fus, ox_fus.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(oyf.data(), dyf, oyf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(oyi8.data(), dyi8, oyi8.size(), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(oysc.data(), dysc, oysc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(oysm.data(), dysm, oysm.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        float max_x_err = 0.0f, max_f_err = 0.0f, max_q_err = 0.0f;
+        for (size_t i = 0; i < ox_ref.size(); ++i) max_x_err = std::max(max_x_err, std::fabs(ox_ref[i] - ox_fus[i]));
+        for (int r = 1; r < B; ++r) {
+            double sq = 0.0;
+            for (int c = 0; c < H; ++c) sq += double(ox_ref[r * H + c]) * double(ox_ref[r * H + c]);
+            const float inv = 1.0f / std::sqrt(float(sq / double(H)) + 1e-5f);
+            for (int c = 0; c < H; ++c) {
+                const float ref_v = ox_ref[r * H + c] * inv * hnw[c];
+                const int idx = (r - 1) * H + c;
+                max_f_err = std::max(max_f_err, std::fabs(ref_v - oyf[idx]));
+                const float dq_v = float(oyi8[idx]) * oysc[(r - 1) * (H / 32) + (c >> 5)];
+                max_q_err = std::max(max_q_err, std::fabs(ref_v - dq_v));
+            }
+        }
+        (void)cudaFree(dz); (void)cudaFree(ddyn); (void)cudaFree(dbase);
+        (void)cudaFree(dx_ref); (void)cudaFree(dx_fus); (void)cudaFree(dnw);
+        (void)cudaFree(dyf); (void)cudaFree(dyi8); (void)cudaFree(dysc); (void)cudaFree(dysm);
+
+        std::printf("[test_muse_glimmer] 39 builtin_d2t(ok=%d) + fused_qkv_rope(err=%.2e) + df2_conv_norm(x=%.2e f=%.2e q=%.2e): OK\n",
+                    int(d2t_ok), max_qkv_err, max_x_err, max_f_err, max_q_err);
+        if (!d2t_ok || max_qkv_err > 1e-5f || max_x_err > 1e-5f || max_f_err > 1e-5f || max_q_err > 0.05f) {
+            std::fprintf(stderr, "FAIL: Test 39 parity failed\n");
+            return 1;
+        }
     }
 
     cudaStreamDestroy(stream);

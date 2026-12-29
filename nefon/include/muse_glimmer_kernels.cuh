@@ -140,6 +140,25 @@ void launch_mg_kv_norm_rope_store(
     const int32_t* d_page_table = nullptr,
     const int32_t* d_tree_depth = nullptr);
 
+// Fused per-head D=128 Q RMSNorm+RoPE and K RMSNorm+RoPE + (K,V) FP16 cache store in one launch.
+void launch_mg_qkv_norm_rope_store(
+    float* q,
+    const float* k,
+    const float* v,
+    const float* q_norm,
+    const float* k_norm,
+    __half* k_cache,
+    __half* v_cache,
+    int past_len, int M,
+    int n_q_heads, int n_kv_heads, int head_dim,
+    int rope_dim, float rope_theta, float eps,
+    bool apply_rope, bool neox,
+    int cache_capacity,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    const int32_t* d_page_table = nullptr,
+    const int32_t* d_tree_depth = nullptr);
+
 // Causal GQA attention with optional sliding window (sliding_window <= 0 -> full causal),
 // optional fused `gate` (out *= sigmoid(gate)), and optional Split-K FlashDecoding scratch `d_partial`.
 // `d_partial` (when non-null) must hold at least `n_q_heads * 16 * (head_dim + 2)` floats.
@@ -327,6 +346,15 @@ void launch_mg_kv_norm_rope_store_batched(
     __half* k_cache, __half* v_cache,
     const int32_t* d_batch_pos, const int32_t* d_batch_slots, size_t slot_kv_stride,
     int M, int n_kv_heads, float rope_theta, float eps,
+    bool apply_rope, bool neox, int cache_capacity, cudaStream_t stream,
+    const int32_t* d_page_table = nullptr, int page_table_stride = 0);
+
+void launch_mg_qkv_norm_rope_store_batched(
+    float* q, const float* k, const float* v,
+    const float* q_norm, const float* k_norm,
+    __half* k_cache, __half* v_cache,
+    const int32_t* d_batch_pos, const int32_t* d_batch_slots, size_t slot_kv_stride,
+    int M, int n_q_heads, int n_kv_heads, float rope_theta, float eps,
     bool apply_rope, bool neox, int cache_capacity, cudaStream_t stream,
     const int32_t* d_page_table = nullptr, int page_table_stride = 0);
 

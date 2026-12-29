@@ -182,6 +182,9 @@ private:
     QuantWeight w_sel_hidden_;       // [256, H]
     QuantWeight w_sel_predecessor_;  // [V, 256] (BF16 or Q4_K)
     QuantWeight w_sel_successor_;    // [V, 256] (BF16 or Q4_K)
+    QuantWeight w_frspec_lm_;        // Optional FR-Spec draft lm_head [frspec_vocab_, H]
+    int32_t*    d_frspec_d2t_ = nullptr; // [frspec_vocab_] draft_id -> target_id (null when full vocab)
+    int         frspec_vocab_ = 0;
     std::vector<LayerWeights> layers_;
 
     float* d_taps_buf_   = nullptr; // [5, max_tap_m, H]
@@ -256,6 +259,21 @@ void launch_df2_batched_conv_test(
     float* d_out,
     int total_B, int group_len, int H, int group_size,
     bool post_add,
+    cudaStream_t stream);
+
+// Host test launcher for fused DFlash-2 conv_post_add + RMSNorm -> (f32, i8) parity.
+void launch_df2_conv_post_rmsnorm_test(
+    const float* d_z,
+    const float* d_dyn,
+    const float* d_base,
+    float* d_x,
+    const float* d_norm_w,
+    float* d_out_f32,
+    int8_t* d_out_i8,
+    float* d_out_scale,
+    float* d_out_sum,
+    int total_B, int group_len, int H, int group_size,
+    float eps, bool per128, int skip_row0,
     cudaStream_t stream);
 
 // Host test launcher for DFlash-2 selector top-16 shortlist + bigram choose + lattice parity.

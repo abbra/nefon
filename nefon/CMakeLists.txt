@@ -110,6 +110,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
     csrc/muse_glimmer/muse_glimmer_chat.cpp
+    csrc/muse_glimmer/muse_glimmer_frspec_d2t.cpp
     csrc/muse_glimmer/muse_glimmer_vision.cpp
     csrc/muse_glimmer/muse_glimmer_http_server.cpp
 )
