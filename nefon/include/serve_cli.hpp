@@ -63,6 +63,12 @@ struct ServeCliOptions {
     std::string log_format = "text";    // --log-format text|json -> NEFON_LOG_FORMAT
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
+
+    // Offline exact FP32 logit / perplexity evaluation mode (--eval-logits)
+    std::string eval_logits_path;       // Input prompts JSONL path (non-empty enables offline eval mode)
+    std::string eval_logits_out;        // Output NFLG v1 binary file path (--out)
+    int eval_logits_topk = 0;           // 0 = full dense FP32 vocab (default), >0 = exact top-K FP32 + FP64 LSE
+    bool eval_ppl = false;              // Also compute exact teacher-forced per-token logprobs (PPL)
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -287,6 +293,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--interactive") opt.interactive = true;
         else if (a == "--install-service") opt.install_service = true;
         else if (a == "--inspect-model") opt.inspect_model = true;
+        else if (a == "--eval-logits") opt.eval_logits_path = next();
+        else if (a == "--out") opt.eval_logits_out = next();
+        else if (a == "--eval-logits-topk") {
+            int k = std::stoi(next());
+            if (k < 0) throw std::invalid_argument("--eval-logits-topk must be >= 0 (0 = full dense vocab)");
+            opt.eval_logits_topk = k;
+        }
+        else if (a == "--eval-ppl") opt.eval_ppl = true;
         else if (a == "--save-preset") opt.save_preset_path = next();
         else if (a == "--config") { (void)next(); }
         else if (a == "--preset") {
@@ -557,6 +571,10 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
     if (!opt.ecfg.prefix_ring_file.empty() && !opt.ecfg.prefix_spill_dir.empty())
         throw std::invalid_argument("--prefix-ring-file and --prefix-spill-dir are mutually exclusive");
+    if (!opt.eval_logits_path.empty() && opt.eval_logits_out.empty())
+        throw std::invalid_argument("--eval-logits requires --out <logits.bin>");
+    if (opt.eval_logits_path.empty() && !opt.eval_logits_out.empty())
+        throw std::invalid_argument("--out requires --eval-logits <prompts.jsonl>");
     return opt;
 }
 
@@ -578,6 +596,7 @@ inline void print_serve_usage() {
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..32>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
+                "       Offline exact FP32 logit / PPL evaluation: [--eval-logits <prompts.jsonl> --out <logits.bin> [--eval-logits-topk <0=full|1024>] [--eval-ppl]]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search] [--ext-tools <script>]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

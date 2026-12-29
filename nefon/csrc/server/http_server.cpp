@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "eval_logits.hpp"
 #include "tool_schema_index.hpp"
 #include "http_common.hpp"
 #include "server_helpers.hpp"
@@ -1695,6 +1696,16 @@ void OpenAiHttpServer::run() {
             }
         }
 
+        LogprobRequest lp_req;
+        try {
+            lp_req = parse_openai_logprobs_request(body, /*is_completions_api=*/false);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
         ChatEncodeOptions copts;
         copts.add_generation_prompt = true;
         const nlohmann::json* ctk = (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object())
@@ -1811,6 +1822,7 @@ void OpenAiHttpServer::run() {
             const bool can_batch = (scheduler_ != nullptr) &&
                                    (engine_.max_batch_slots() > 1) &&
                                    !has_visuals &&
+                                   !lp_req.enabled &&
                                    !cg->active() &&
                                    forced_tool_ids.empty() &&
                                    (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
@@ -1997,6 +2009,14 @@ void OpenAiHttpServer::run() {
                 std::string finish_reason = "length";
                 int out_tokens = 0;
                 std::vector<int64_t> gen_ids;
+                std::vector<float> lp_logits_buf;
+                std::vector<TokenLogprobEntry> token_logprobs;
+                auto capture_token_logprob = [&](int64_t tok_id) {
+                    if (!lp_req.enabled || tok_.is_stop_token(tok_id)) return;
+                    engine_.copy_last_logits_to_host(lp_logits_buf);
+                    token_logprobs.push_back(compute_token_logprob_from_logits(
+                        lp_logits_buf.data(), ModelConfig::VOCAB_SIZE, tok_id, lp_req.top_logprobs));
+                };
 
                 SamplingParams sp{};
                 sp.temperature = temperature;
@@ -2036,6 +2056,7 @@ void OpenAiHttpServer::run() {
                 };
 
                 int64_t first_id = cg->sample_next(engine_, sp, 0);
+                capture_token_logprob(first_id);
                 auto t_prefill = std::chrono::steady_clock::now();
                 bool cont = emit_token(first_id);
                 uint64_t step_ctr = 1;
@@ -2062,12 +2083,12 @@ void OpenAiHttpServer::run() {
                     const int gaad_room = max_ctx - engine_.seq_len() - 1;
                     const int64_t gaad_pos = engine_.seq_len();
                     std::vector<int64_t> gaad_draft;
-                    if (gaad_lite_on && !cg->active() && gaad_room >= 1) {
+                    if (gaad_lite_on && !lp_req.enabled && !cg->active() && gaad_room >= 1) {
                         gaad_draft = gaad_drafter.draft(acc_content,
                             std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                     }
                     const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
-                    const bool can_spec = (gaad_lite_on || !force_tool.active()) && !cg->active() &&
+                    const bool can_spec = !lp_req.enabled && (gaad_lite_on || !force_tool.active()) && !cg->active() &&
                                           (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (!gaad_draft.empty()) {
                         auto r = engine_.decode_step_speculative_external(pending, gaad_draft.data(),
@@ -2093,6 +2114,7 @@ void OpenAiHttpServer::run() {
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
                         pending = cg->sample_next(engine_, sp, step_ctr++);
+                        capture_token_logprob(pending);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
                         cont = emit_token(pending);
@@ -2135,16 +2157,22 @@ void OpenAiHttpServer::run() {
                 if (!acc_reasoning.empty()) msg["reasoning_content"] = acc_reasoning;
                 if (!tool_calls.empty()) msg["tool_calls"] = tool_calls;
 
+                nlohmann::json choice0 = {
+                    {"index", 0},
+                    {"message", msg},
+                    {"finish_reason", finish_reason}
+                };
+                if (lp_req.enabled) {
+                    choice0["logprobs"] = format_chat_logprobs_json(
+                        token_logprobs, [&](int64_t id) { return tok_.decode_one(id, false); });
+                }
+
                 nlohmann::json resp = {
                     {"id", req_id},
                     {"object", "chat.completion"},
                     {"created", created},
                     {"model", cfg_.model_id},
-                    {"choices", {{
-                        {"index", 0},
-                        {"message", msg},
-                        {"finish_reason", finish_reason}
-                    }}},
+                    {"choices", nlohmann::json::array({std::move(choice0)})},
                     {"usage", make_openai_usage(prompt_ids.size(), out_tokens, restored)},
                     {"timings", {
                         {"prompt_ms", prefill_ms},
@@ -2202,6 +2230,7 @@ void OpenAiHttpServer::run() {
                 const bool can_batch = (scheduler_ != nullptr) &&
                                        (engine_.max_batch_slots() > 1) &&
                                        !has_visuals_stream &&
+                                       !lp_req.enabled &&
                                        !cg->active() &&
                                        sp_forced_ids->empty() &&
                                        (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
@@ -2549,6 +2578,17 @@ void OpenAiHttpServer::run() {
                     sp.seed = seed;
 
                     std::vector<int64_t> gen_ids;
+                    std::vector<float> lp_logits_buf;
+                    bool has_pending_lp = false;
+                    TokenLogprobEntry pending_lp;
+                    auto capture_stream_logprob = [&](int64_t tok_id) {
+                        has_pending_lp = false;
+                        if (!lp_req.enabled || tok_.is_stop_token(tok_id)) return;
+                        engine_.copy_last_logits_to_host(lp_logits_buf);
+                        pending_lp = compute_token_logprob_from_logits(
+                            lp_logits_buf.data(), ModelConfig::VOCAB_SIZE, tok_id, lp_req.top_logprobs);
+                        has_pending_lp = true;
+                    };
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
                             finish_reason = "stop";
@@ -2564,22 +2604,54 @@ void OpenAiHttpServer::run() {
                             return false;
                         }
                         gen_ids.push_back(tok_id);
+                        const bool emit_lp = has_pending_lp;
+                        has_pending_lp = false;
+                        nlohmann::json lp_chunk_obj;
+                        if (emit_lp) {
+                            lp_chunk_obj = {{"content", nlohmann::json::array({
+                                format_chat_logprob_entry_json(
+                                    pending_lp, [&](int64_t id) { return tok_.decode_one(id, false); })
+                            })}};
+                        }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                        bool emitted_lp_on_chunk = false;
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
                             gaad_content += dc;
                             if (!dr.empty()) {
+                                nlohmann::json c0 = {{"index", 0}, {"delta", {{"reasoning_content", dr}}}, {"finish_reason", nullptr}};
+                                if (emit_lp && !emitted_lp_on_chunk) {
+                                    c0["logprobs"] = lp_chunk_obj;
+                                    emitted_lp_on_chunk = true;
+                                }
                                 queue_sse({
                                     {"id", req_id}, {"object", "chat.completion.chunk"},
                                     {"created", created}, {"model", cfg_.model_id},
-                                    {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", dr}}}, {"finish_reason", nullptr}}}}
+                                    {"choices", nlohmann::json::array({std::move(c0)})}
                                 });
                             }
                             if (!dc.empty()) {
                                 std::string safe_dc = dc;
                                 bool hit_stop = stop_win.active() && stop_win.feed(dc, safe_dc);
                                 if (!safe_dc.empty()) {
-                                    tc_parser.feed(safe_dc, emit_content_delta, emit_tool_delta);
+                                    if (emit_lp && !emitted_lp_on_chunk && !tc_parser.is_buffering()) {
+                                        auto emit_lp_content = [&](const std::string& txt) {
+                                            if (txt.empty()) return;
+                                            nlohmann::json c0 = {{"index", 0}, {"delta", {{"content", txt}}}, {"finish_reason", nullptr}};
+                                            if (!emitted_lp_on_chunk) {
+                                                c0["logprobs"] = lp_chunk_obj;
+                                                emitted_lp_on_chunk = true;
+                                            }
+                                            queue_sse({
+                                                {"id", req_id}, {"object", "chat.completion.chunk"},
+                                                {"created", created}, {"model", cfg_.model_id},
+                                                {"choices", nlohmann::json::array({std::move(c0)})}
+                                            });
+                                        };
+                                        tc_parser.feed(safe_dc, emit_lp_content, emit_tool_delta);
+                                    } else {
+                                        tc_parser.feed(safe_dc, emit_content_delta, emit_tool_delta);
+                                    }
                                 }
                                 if (hit_stop) {
                                     finish_reason = "stop";
@@ -2591,6 +2663,13 @@ void OpenAiHttpServer::run() {
                                 }
                             }
                         }
+                        if (emit_lp && !emitted_lp_on_chunk) {
+                            queue_sse({
+                                {"id", req_id}, {"object", "chat.completion.chunk"},
+                                {"created", created}, {"model", cfg_.model_id},
+                                {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"logprobs", lp_chunk_obj}, {"finish_reason", nullptr}}}}
+                            });
+                        }
                         if (hf::has_token_repeat_loop(gen_ids)) {
                             if (think.trigger_loop_exit()) return out_tokens < max_tokens;
                             finish_reason = "stop";
@@ -2600,6 +2679,7 @@ void OpenAiHttpServer::run() {
                     };
 
                     int64_t first_id = cg->sample_next(engine_, sp, 0);
+                    capture_stream_logprob(first_id);
                     bool cont = emit_sse_tok(first_id);
                     flush_sse();
                     uint64_t step_ctr = 1;
@@ -2623,12 +2703,12 @@ void OpenAiHttpServer::run() {
                         const int gaad_room = max_ctx - engine_.seq_len() - 1;
                         const int64_t gaad_pos = engine_.seq_len();
                         std::vector<int64_t> gaad_draft;
-                        if (gaad_lite_on && !cg->active() && gaad_room >= 1) {
+                        if (gaad_lite_on && !lp_req.enabled && !cg->active() && gaad_room >= 1) {
                             gaad_draft = gaad_drafter.draft(gaad_content,
                                 std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                         }
                         const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
-                        const bool can_spec = (gaad_lite_on || !force_tool.active()) && !cg->active() &&
+                        const bool can_spec = !lp_req.enabled && (gaad_lite_on || !force_tool.active()) && !cg->active() &&
                                               (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (!gaad_draft.empty()) {
                             auto r = engine_.decode_step_speculative_external(pending, gaad_draft.data(),
@@ -2656,6 +2736,7 @@ void OpenAiHttpServer::run() {
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
                             pending = cg->sample_next(engine_, sp, step_ctr++);
+                            capture_stream_logprob(pending);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
                             cont = emit_sse_tok(pending);
@@ -2753,6 +2834,398 @@ void OpenAiHttpServer::run() {
                 } catch (const std::exception& e) {
                     ++err_count_;
                     std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                    if (sink.is_writable()) {
+                        std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
+                        sink.write(err_sse.data(), err_sse.size());
+                    }
+                    sink.done();
+                }
+                return completed;
+            });
+    });
+
+    // =========================================================================
+    // OpenAI Text Completions API (POST /v1/completions)
+    // Supports raw prompt completions, logprobs/top_logprobs, echo (for exact
+    // prompt perplexity evaluation), stop sequences, and SSE streaming.
+    // =========================================================================
+    svr.Post("/v1/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        Hash128 req_tenant_salt{};
+        if (lsa_auth_.enabled()) {
+            const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            if (pol) {
+                req_tenant_salt = pol->tenant_salt;
+            } else if (cfg_.memory_acl_strict_chat) {
+                ++err_count_;
+                res.status = 401;
+                res.set_content(nlohmann::json{{"error", {{"message", "Unauthorized: valid Bearer token required"}}}}.dump(), "application/json");
+                return;
+            } else {
+                req_tenant_salt = lsa_auth_.unauth_salt();
+            }
+        }
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        std::vector<int64_t> prompt_ids;
+        std::string prompt_text;
+        try {
+            if (!body.contains("prompt")) {
+                throw std::invalid_argument("prompt field required");
+            }
+            const auto& pr = body["prompt"];
+            if (pr.is_string()) {
+                prompt_text = pr.get<std::string>();
+                prompt_ids = tok_.tokenize_segment(prompt_text, /*allow_special=*/true);
+            } else if (pr.is_array() && !pr.empty() && pr[0].is_number_integer()) {
+                prompt_ids.reserve(pr.size());
+                for (const auto& t : pr) prompt_ids.push_back(t.get<int64_t>());
+                prompt_text = tok_.decode(prompt_ids, false);
+            } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
+                prompt_text = pr[0].get<std::string>();
+                prompt_ids = tok_.tokenize_segment(prompt_text, /*allow_special=*/true);
+            } else {
+                throw std::invalid_argument("prompt must be a string, single-string array, or integer token array");
+            }
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        LogprobRequest lp_req;
+        try {
+            lp_req = parse_openai_logprobs_request(body, /*is_completions_api=*/true);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        const bool stream = (body.contains("stream") && body["stream"].is_boolean()) ? body["stream"].get<bool>() : false;
+        const bool echo   = (body.contains("echo")   && body["echo"].is_boolean())   ? body["echo"].get<bool>()   : false;
+        const float temperature = json_float_or(body, "temperature", 0.6f);
+        const float top_p = json_float_or(body, "top_p", 0.95f);
+        const int top_k = json_int_or(body, "top_k", 64);
+        int max_tokens = 256;
+        if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
+            max_tokens = body["max_tokens"].get<int>();
+        }
+        max_tokens = std::clamp(max_tokens, 0, cfg_.cap_max_tokens);
+        const bool has_explicit_seed = body.contains("seed") && body["seed"].is_number_integer();
+        uint64_t seed = has_explicit_seed
+            ? static_cast<uint64_t>(body["seed"].get<int64_t>())
+            : static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+
+        std::vector<std::string> stops;
+        if (body.contains("stop")) {
+            if (body["stop"].is_string()) stops.push_back(body["stop"].get<std::string>());
+            else if (body["stop"].is_array()) {
+                for (const auto& s : body["stop"]) if (s.is_string()) stops.push_back(s.get<std::string>());
+            }
+        }
+
+        const int max_ctx = effective_max_ctx();
+        if (prompt_ids.empty()) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "prompt tokenized to empty sequence"}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+        if (static_cast<int>(prompt_ids.size()) >= max_ctx) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {
+                {"message", "Prompt length exceeds model maximum context (" + std::to_string(max_ctx) + ")"},
+                {"type", "invalid_request_error"}, {"param", "prompt"}, {"code", "context_length_exceeded"}
+            }}}.dump(), "application/json");
+            return;
+        }
+        max_tokens = std::min(max_tokens, std::max(0, max_ctx - static_cast<int>(prompt_ids.size())));
+
+        const uint64_t rseq = ++req_count_;
+        const std::string req_id = "cmpl-hf-" + std::to_string(rseq);
+        const int64_t created = static_cast<int64_t>(std::time(nullptr));
+
+        if (!stream) {
+            ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
+            BusyGuard bg(busy_);
+            try {
+                (void)cudaSetDevice(cfg_.device_id);
+                auto t_start = std::chrono::steady_clock::now();
+                LiveTelemetry::ActiveGuard tguard(telemetry_);
+                telemetry_.begin_prefill(rseq, false, prompt_ids.size());
+                CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
+
+                int restored = 0;
+                std::vector<TokenLogprobEntry> all_lps;
+                std::vector<bool> all_has_lp;
+                std::vector<float> lp_logits_buf;
+
+                if (echo && lp_req.enabled) {
+                    engine_.reset_state();
+                    std::vector<float> prompt_lps;
+                    engine_.eval_sequence_logprobs(
+                        prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                        prompt_lps, &lp_logits_buf, /*start_pos=*/0);
+                    all_lps.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
+                    all_has_lp.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
+                    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                        TokenLogprobEntry e;
+                        e.token_id = prompt_ids[i];
+                        if (i == 0) {
+                            all_has_lp.push_back(false);
+                        } else {
+                            e.logprob = prompt_lps[i - 1];
+                            all_has_lp.push_back(true);
+                        }
+                        all_lps.push_back(std::move(e));
+                    }
+                } else {
+                    restored = engine_.prefill_with_prefix_cache(
+                        prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/true, /*use_prefix_cache=*/true,
+                        /*pinned_prefix=*/0, req_tenant_salt);
+                }
+                telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
+                auto t_prefill = std::chrono::steady_clock::now();
+
+                SamplingParams sp{};
+                sp.temperature = temperature;
+                sp.top_p = top_p;
+                sp.top_k = top_k;
+                sp.seed = seed;
+
+                Utf8StreamDecoder utf8;
+                std::string acc_text = echo ? prompt_text : std::string{};
+                std::string gen_text;
+                std::string finish_reason = (max_tokens == 0) ? "stop" : "length";
+                int out_tokens = 0;
+                std::vector<int64_t> gen_ids;
+                uint64_t step_ctr = 0;
+
+                auto emit_comp_tok = [&](int64_t tok_id) -> bool {
+                    if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
+                    ++out_tokens;
+                    telemetry_.add_output_tokens(1);
+                    if (tok_.is_stop_token(tok_id)) { finish_reason = "stop"; return false; }
+                    gen_ids.push_back(tok_id);
+                    if (lp_req.enabled) {
+                        engine_.copy_last_logits_to_host(lp_logits_buf);
+                        all_lps.push_back(compute_token_logprob_from_logits(
+                            lp_logits_buf.data(), ModelConfig::VOCAB_SIZE, tok_id, lp_req.top_logprobs));
+                        all_has_lp.push_back(true);
+                    }
+                    std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                    gen_text += piece;
+                    size_t cut = std::string::npos;
+                    if (!stops.empty() && has_stop_match(gen_text, stops, cut)) {
+                        gen_text.resize(cut);
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    if (hf::has_token_repeat_loop(gen_ids)) {
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    return out_tokens < max_tokens;
+                };
+
+                if (max_tokens > 0) {
+                    int64_t pending = engine_.sample_token_gpu(sp, step_ctr++);
+                    bool cont = emit_comp_tok(pending);
+                    while (cont) {
+                        if (engine_.seq_len() + 1 > max_ctx) {
+                            finish_reason = "length";
+                            break;
+                        }
+                        engine_.forward_tokens(&pending, 1, true);
+                        pending = engine_.sample_token_gpu(sp, step_ctr++);
+                        cont = emit_comp_tok(pending);
+                    }
+                }
+                gen_text += utf8.flush();
+                acc_text += gen_text;
+
+                auto t_end = std::chrono::steady_clock::now();
+                double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+                double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+                double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+
+                nlohmann::json choice0 = {
+                    {"text", acc_text},
+                    {"index", 0},
+                    {"logprobs", nullptr},
+                    {"finish_reason", finish_reason}
+                };
+                if (lp_req.enabled) {
+                    choice0["logprobs"] = format_completions_logprobs_json(
+                        all_lps, all_has_lp,
+                        [&](int64_t id) { return tok_.decode_one(id, false); },
+                        /*include_top_map=*/true);
+                }
+
+                nlohmann::json resp = {
+                    {"id", req_id},
+                    {"object", "text_completion"},
+                    {"created", created},
+                    {"model", cfg_.model_id},
+                    {"choices", nlohmann::json::array({std::move(choice0)})},
+                    {"usage", make_openai_usage(prompt_ids.size(), out_tokens, restored)},
+                    {"timings", {
+                        {"prompt_ms", prefill_ms},
+                        {"prompt_per_second", prompt_ids.size() * 1000.0 / std::max(prefill_ms, 0.001)},
+                        {"predicted_ms", decode_ms},
+                        {"predicted_per_second", dec_tps},
+                        {"prefix_cached_tokens", restored}
+                    }}
+                };
+                res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
+                record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                               0, 0, out_tokens, finish_reason, false, 0, rseq, "openai", false);
+            } catch (const RequestCancelled&) {
+                ++stats_.cancelled;
+            } catch (const std::exception& e) {
+                ++err_count_;
+                res.status = 500;
+                res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(), "application/json");
+            }
+            return;
+        }
+
+        auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
+        auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        res.set_chunked_content_provider("text/event-stream",
+            [=, this](size_t, httplib::DataSink& sink) {
+                ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
+                BusyGuard bg(busy_);
+                bool completed = false;
+                try {
+                    (void)cudaSetDevice(cfg_.device_id);
+                    const auto& pids = *sp_prompt;
+                    const auto& stop_list = *sp_stops;
+                    auto t_start = std::chrono::steady_clock::now();
+                    LiveTelemetry::ActiveGuard tguard(telemetry_);
+                    telemetry_.begin_prefill(rseq, false, pids.size());
+                    CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
+
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/true, /*use_prefix_cache=*/true,
+                        /*pinned_prefix=*/0, req_tenant_salt);
+                    telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
+                    auto t_prefill = std::chrono::steady_clock::now();
+
+                    auto write_sse = [&](const nlohmann::json& chunk) {
+                        if (!sink.is_writable()) return;
+                        std::string s = "data: " + chunk.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
+                        sink.write(s.data(), s.size());
+                    };
+
+                    if (echo && !prompt_text.empty()) {
+                        write_sse({
+                            {"id", req_id}, {"object", "text_completion"},
+                            {"created", created}, {"model", cfg_.model_id},
+                            {"choices", {{{"text", prompt_text}, {"index", 0}, {"logprobs", nullptr}, {"finish_reason", nullptr}}}}
+                        });
+                    }
+
+                    SamplingParams sp{};
+                    sp.temperature = temperature;
+                    sp.top_p = top_p;
+                    sp.top_k = top_k;
+                    sp.seed = seed;
+
+                    Utf8StreamDecoder utf8;
+                    StreamingStopWindow stop_win(stop_list);
+                    std::string finish_reason = (max_tokens == 0) ? "stop" : "length";
+                    int out_tokens = 0;
+                    std::vector<int64_t> gen_ids;
+                    std::vector<float> lp_logits_buf;
+                    uint64_t step_ctr = 0;
+
+                    auto emit_stream_comp = [&](int64_t tok_id) -> bool {
+                        if (!sink.is_writable()) { finish_reason = "stop"; return false; }
+                        ++out_tokens;
+                        telemetry_.add_output_tokens(1);
+                        if (tok_.is_stop_token(tok_id)) { finish_reason = "stop"; return false; }
+                        gen_ids.push_back(tok_id);
+                        nlohmann::json lp_json = nullptr;
+                        if (lp_req.enabled) {
+                            engine_.copy_last_logits_to_host(lp_logits_buf);
+                            TokenLogprobEntry e = compute_token_logprob_from_logits(
+                                lp_logits_buf.data(), ModelConfig::VOCAB_SIZE, tok_id, lp_req.top_logprobs);
+                            lp_json = format_completions_logprobs_json(
+                                {e}, {true}, [&](int64_t id) { return tok_.decode_one(id, false); }, true);
+                        }
+                        std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                        if (!piece.empty() || lp_req.enabled) {
+                            std::string safe_p = piece;
+                            bool hit_stop = !piece.empty() && stop_win.active() && stop_win.feed(piece, safe_p);
+                            if (!safe_p.empty() || lp_req.enabled) {
+                                write_sse({
+                                    {"id", req_id}, {"object", "text_completion"},
+                                    {"created", created}, {"model", cfg_.model_id},
+                                    {"choices", {{{"text", safe_p}, {"index", 0}, {"logprobs", lp_json}, {"finish_reason", nullptr}}}}
+                                });
+                            }
+                            if (hit_stop) { finish_reason = "stop"; return false; }
+                        }
+                        if (hf::has_token_repeat_loop(gen_ids)) { finish_reason = "stop"; return false; }
+                        return out_tokens < max_tokens;
+                    };
+
+                    if (max_tokens > 0) {
+                        int64_t pending = engine_.sample_token_gpu(sp, step_ctr++);
+                        bool cont = emit_stream_comp(pending);
+                        while (cont && sink.is_writable()) {
+                            if (engine_.seq_len() + 1 > max_ctx) { finish_reason = "length"; break; }
+                            engine_.forward_tokens(&pending, 1, true);
+                            pending = engine_.sample_token_gpu(sp, step_ctr++);
+                            cont = emit_stream_comp(pending);
+                        }
+                    }
+                    std::string tail = utf8.flush();
+                    if (stop_win.active()) tail += stop_win.flush();
+                    if (!tail.empty()) {
+                        write_sse({
+                            {"id", req_id}, {"object", "text_completion"},
+                            {"created", created}, {"model", cfg_.model_id},
+                            {"choices", {{{"text", tail}, {"index", 0}, {"logprobs", nullptr}, {"finish_reason", nullptr}}}}
+                        });
+                    }
+                    auto t_end = std::chrono::steady_clock::now();
+                    double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+                    double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+                    write_sse({
+                        {"id", req_id}, {"object", "text_completion"},
+                        {"created", created}, {"model", cfg_.model_id},
+                        {"choices", {{{"text", ""}, {"index", 0}, {"logprobs", nullptr}, {"finish_reason", finish_reason}}}},
+                        {"usage", make_openai_usage(pids.size(), out_tokens, restored)}
+                    });
+                    if (sink.is_writable()) {
+                        const std::string done = "data: [DONE]\n\n";
+                        sink.write(done.data(), done.size());
+                    }
+                    sink.done();
+                    completed = true;
+                    record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                   0, 0, out_tokens, finish_reason, false, 0, rseq, "openai", true);
+                } catch (const RequestCancelled&) {
+                    ++stats_.cancelled;
+                    sink.done();
+                } catch (const std::exception& e) {
+                    ++err_count_;
                     if (sink.is_writable()) {
                         std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
                         sink.write(err_sse.data(), err_sse.size());

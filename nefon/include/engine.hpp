@@ -341,6 +341,19 @@ public:
     // Copy last-token FP32 logits [248320] to host vector (for parity tests / custom sampling)
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
+    // Exact teacher-forced sequence logprobs over `tokens[0..M-1]` via chunked forward_tokens +
+    // MV-strip lm_head projection using pre-allocated arena buffers (zero runtime cudaMalloc).
+    // If `start_pos > 0`, assumes caller already prefilled `[0..start_pos)` into engine state and
+    // evaluates `tokens[start_pos..M-1]` (producing log P(tokens[t+1] | tokens[0..t]) for t in [start_pos, M-2]).
+    // If `out_last_logits != nullptr`, fills exact FP32 [248320] logits for position M-1.
+    void eval_sequence_logprobs(
+        const int64_t* tokens,
+        int M,
+        std::vector<float>& out_token_logprobs,
+        std::vector<float>* out_last_logits = nullptr,
+        int start_pos = 0
+    );
+
     // Telemetry / state accessors
     static constexpr int MAX_BATCH_SLOTS = 8;
     int max_batch_slots() const { return max_batch_slots_; }

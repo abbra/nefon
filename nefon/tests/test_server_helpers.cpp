@@ -1327,6 +1327,41 @@ int main() {
             check(ContextScaleStats::bucket_index(1048576) == ContextScaleStats::kNumBuckets - 1,
                   "1M+ context maps to final bucket");
         }
+
+        // Offline --eval-logits CLI parsing & validation (Issue #38)
+        {
+            const char* argv_ok[] = {
+                "nefon-serve", "--model", "/tmp/m",
+                "--eval-logits", "/tmp/p.jsonl", "--out", "/tmp/out.bin",
+                "--eval-logits-topk", "0", "--eval-ppl"
+            };
+            const auto o = parse_serve_cli(10, argv_ok);
+            check(o.eval_logits_path == "/tmp/p.jsonl" && o.eval_logits_out == "/tmp/out.bin" &&
+                  o.eval_logits_topk == 0 && o.eval_ppl,
+                  "CLI --eval-logits/--out/--eval-logits-topk/--eval-ppl parsed cleanly");
+
+            bool threw_no_out = false;
+            try {
+                const char* argv_bad[] = {"nefon-serve", "--model", "/tmp/m", "--eval-logits", "/tmp/p.jsonl"};
+                (void)parse_serve_cli(5, argv_bad);
+            } catch (const std::invalid_argument&) {
+                threw_no_out = true;
+            }
+            check(threw_no_out, "CLI --eval-logits without --out throws invalid_argument");
+
+            bool threw_neg_k = false;
+            try {
+                const char* argv_badk[] = {
+                    "nefon-serve", "--model", "/tmp/m",
+                    "--eval-logits", "/tmp/p.jsonl", "--out", "/tmp/o.bin",
+                    "--eval-logits-topk", "-1"
+                };
+                (void)parse_serve_cli(9, argv_badk);
+            } catch (const std::invalid_argument&) {
+                threw_neg_k = true;
+            }
+            check(threw_neg_k, "CLI --eval-logits-topk < 0 throws invalid_argument");
+        }
     }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

@@ -1,5 +1,7 @@
 #include "engine.hpp"
+#include "eval_logits.hpp"
 #include "tokenizer.hpp"
+#include "chat_encoder.hpp"
 #include "http_server.hpp"
 #include "serve_cli.hpp"
 #include "inkling2_config.hpp"
@@ -306,6 +308,12 @@ int main(int argc, char** argv) {
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
+        if (!opt.eval_logits_path.empty() && arch != ModelArch::Qwen4_35B_A3B) {
+            std::fprintf(stderr,
+                "Error: --eval-logits is currently supported on Qwen4/HyperFold EXL3 checkpoints "
+                "(detected another model architecture at '%s').\n", opt.model_dir.c_str());
+            return 1;
+        }
         if (arch != ModelArch::MuseGlimmer &&
             arch != ModelArch::Inkling2_Loop &&
             (opt.ecfg.kv_cache_mode == "fixed-frame" ||
@@ -941,6 +949,150 @@ int main(int argc, char** argv) {
 
         HyperFoldEngine engine;
         engine.init(opt.model_dir, opt.ecfg);
+
+        if (!opt.eval_logits_path.empty()) {
+            std::ifstream in(opt.eval_logits_path);
+            if (!in) {
+                std::fprintf(stderr, "Error: cannot open --eval-logits file '%s'\n", opt.eval_logits_path.c_str());
+                return 1;
+            }
+            Qwen4ChatEncoder chat(tok);
+            EvalLogitsFile out_file;
+            out_file.vocab_size = static_cast<uint32_t>(ModelConfig::VOCAB_SIZE);
+            out_file.topk = static_cast<uint32_t>(opt.eval_logits_topk);
+            out_file.metadata = {
+                {"nefon_version", NEFON_VERSION},
+                {"model_dir", opt.model_dir},
+                {"arch", "qwen4"},
+                {"kv_cache", engine.kv_cache_mode_name()},
+                {"prefill_profile", opt.prefill_profile.empty() ? "default" : opt.prefill_profile},
+                {"photon", engine.has_photon()},
+                {"photon_mode_b", opt.ecfg.photon_mode_b},
+                {"tier2_kv", engine.has_tier2_kv()},
+                {"lora", engine.has_lora()},
+                {"topk", opt.eval_logits_topk},
+                {"eval_ppl", opt.eval_ppl},
+                {"vocab_size", ModelConfig::VOCAB_SIZE}
+            };
+
+            std::string line;
+            size_t line_no = 0;
+            size_t rec_idx = 0;
+            double total_ms = 0.0;
+            std::vector<float> logits_buf;
+            while (std::getline(in, line)) {
+                ++line_no;
+                size_t first_non_ws = line.find_first_not_of(" \t\r\n");
+                if (first_non_ws == std::string::npos) continue;
+                nlohmann::json item;
+                try {
+                    item = nlohmann::json::parse(line);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "Error: invalid JSON on line %zu of '%s': %s\n",
+                                 line_no, opt.eval_logits_path.c_str(), e.what());
+                    return 1;
+                }
+
+                const std::string id = item.value("id", "prompt_" + std::to_string(rec_idx));
+                std::vector<int64_t> prompt_ids;
+                int pinned_prefix = item.value("pinned_prefix", 0);
+                if (item.contains("tokens") && item["tokens"].is_array()) {
+                    prompt_ids.reserve(item["tokens"].size());
+                    for (const auto& t : item["tokens"]) prompt_ids.push_back(t.get<int64_t>());
+                } else if (item.contains("messages") && item["messages"].is_array()) {
+                    ChatEncodeOptions copts;
+                    copts.add_generation_prompt = item.value("add_generation_prompt", true);
+                    if (item.contains("enable_thinking") && item["enable_thinking"].is_boolean()) {
+                        copts.enable_thinking = item["enable_thinking"].get<bool>();
+                    }
+                    if (item.contains("reasoning_effort") && item["reasoning_effort"].is_string()) {
+                        copts.reasoning_effort = item["reasoning_effort"].get<std::string>();
+                    }
+                    nlohmann::json tools = (item.contains("tools") && item["tools"].is_array())
+                        ? item["tools"] : nlohmann::json::array();
+                    prompt_ids = chat.render_tokens(item["messages"], tools, copts);
+                    if (!item.contains("pinned_prefix")) {
+                        pinned_prefix = static_cast<int>(chat.system_prefix_len(prompt_ids.data(), prompt_ids.size()));
+                    }
+                } else if (item.contains("prompt") && item["prompt"].is_string()) {
+                    const bool allow_special = item.value("allow_special", true);
+                    prompt_ids = tok.tokenize_segment(item["prompt"].get<std::string>(), allow_special);
+                } else {
+                    std::fprintf(stderr, "Error: line %zu ('%s') missing prompt/messages/tokens\n",
+                                 line_no, id.c_str());
+                    return 1;
+                }
+                if (prompt_ids.empty()) {
+                    std::fprintf(stderr, "Error: line %zu ('%s') tokenized to 0 tokens\n",
+                                 line_no, id.c_str());
+                    return 1;
+                }
+
+                const bool do_ppl = opt.eval_ppl || item.value("eval_ppl", false);
+                const bool use_cache = item.value("use_prefix_cache", false);
+                const int ppl_start = std::clamp(item.value("ppl_start", 0), 0, static_cast<int>(prompt_ids.size()));
+
+                auto t0 = std::chrono::steady_clock::now();
+                std::vector<int32_t> ppl_target_ids;
+                std::vector<float> ppl_lps;
+
+                if (do_ppl) {
+                    engine.reset_state();
+                    if (ppl_start > 0) {
+                        engine.prefill_with_prefix_cache(
+                            prompt_ids.data(), ppl_start,
+                            /*compute_logits=*/true, /*save_imprints=*/use_cache,
+                            /*use_prefix_cache=*/use_cache, pinned_prefix);
+                    }
+                    engine.eval_sequence_logprobs(
+                        prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                        ppl_lps, &logits_buf, ppl_start);
+                    const int first_tgt = (ppl_start == 0) ? 1 : ppl_start;
+                    ppl_target_ids.reserve(ppl_lps.size());
+                    for (size_t k = 0; k < ppl_lps.size(); ++k) {
+                        ppl_target_ids.push_back(static_cast<int32_t>(prompt_ids[first_tgt + k]));
+                    }
+                } else {
+                    if (!use_cache) {
+                        engine.reset_state();
+                    }
+                    engine.prefill_with_prefix_cache(
+                        prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/use_cache,
+                        /*use_prefix_cache=*/use_cache, pinned_prefix);
+                    engine.copy_last_logits_to_host(logits_buf);
+                }
+
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                total_ms += ms;
+                EvalLogitsRecord rec = build_eval_logits_record(
+                    id, static_cast<uint32_t>(prompt_ids.size()),
+                    logits_buf.data(), static_cast<uint32_t>(ModelConfig::VOCAB_SIZE),
+                    static_cast<uint32_t>(opt.eval_logits_topk), ms,
+                    do_ppl ? &ppl_target_ids : nullptr,
+                    do_ppl ? &ppl_lps : nullptr);
+                std::fprintf(stderr,
+                    "[eval-logits %zu] id=%s tok=%u top1=%d (%.3f) lse=%.3f ppl_tok=%zu time=%.1fms\n",
+                    rec_idx, rec.id.c_str(), rec.prompt_tokens, rec.top1_token_id,
+                    rec.top1_logit, rec.logsumexp, rec.ppl_logprobs.size(), ms);
+                out_file.records.push_back(std::move(rec));
+                ++rec_idx;
+            }
+
+            write_eval_logits_file(opt.eval_logits_out, out_file);
+            size_t ppl_tok = 0;
+            const double ppl = compute_eval_perplexity(out_file, &ppl_tok);
+            std::fprintf(stderr,
+                "[eval-logits] Wrote %zu record(s) (vocab=%u topk=%u) to %s in %.1f ms",
+                out_file.records.size(), out_file.vocab_size, out_file.topk,
+                opt.eval_logits_out.c_str(), total_ms);
+            if (ppl_tok > 0) {
+                std::fprintf(stderr, " | PPL=%.4f (%zu scored tokens)", ppl, ppl_tok);
+            }
+            std::fprintf(stderr, "\n");
+            return 0;
+        }
 
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);

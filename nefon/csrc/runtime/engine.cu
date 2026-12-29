@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "eval_logits.hpp"
 #include "photon_dsa_selector.hpp"
 #include "lsa_rope_utils.hpp"
 #include "photon_prefix_layout.hpp"
@@ -6862,6 +6863,106 @@ void HyperFoldEngine::copy_last_logits_to_host(std::vector<float>& out_logits) c
                                   ModelConfig::VOCAB_SIZE * sizeof(float),
                                   cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+}
+
+void HyperFoldEngine::eval_sequence_logprobs(
+    const int64_t* tokens,
+    int M,
+    std::vector<float>& out_token_logprobs,
+    std::vector<float>* out_last_logits,
+    int start_pos
+) {
+    out_token_logprobs.clear();
+    if (!initialized_ || !tokens || M <= 0) {
+        if (out_last_logits) out_last_logits->clear();
+        return;
+    }
+    if (start_pos < 0 || start_pos > M) {
+        throw std::invalid_argument("eval_sequence_logprobs: invalid start_pos");
+    }
+    if (start_pos == M) {
+        if (out_last_logits) copy_last_logits_to_host(*out_last_logits);
+        return;
+    }
+
+    constexpr int V = ModelConfig::VOCAB_SIZE;
+    constexpr int MV = DualSlotRecurrentState::MAX_VERIFY_TOK;
+    const int total_scored = (start_pos == 0) ? std::max(0, M - 1) : (M - start_pos);
+    out_token_logprobs.assign(static_cast<size_t>(total_scored), 0.0f);
+    std::vector<float> host_strip(static_cast<size_t>(MV) * V);
+    int out_idx = 0;
+
+    // If caller already prefilled `[0..start_pos)` with compute_logits=true, score the boundary
+    // transition `P(tokens[start_pos] | tokens[0..start_pos-1])` from current `d_logits_`.
+    if (start_pos > 0) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(host_strip.data(), d_logits_,
+                                      static_cast<size_t>(V) * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream_compute_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        double lse = 0.0;
+        int32_t top1_id = 0;
+        float top1_logit = 0.0f;
+        compute_logsumexp_f64(host_strip.data(), V, lse, top1_id, top1_logit);
+        const int64_t tgt = tokens[start_pos];
+        out_token_logprobs[out_idx++] =
+            (tgt >= 0 && tgt < V && std::isfinite(host_strip[tgt]))
+                ? static_cast<float>(static_cast<double>(host_strip[tgt]) - lse)
+                : -1e30f;
+    }
+
+    int offset = start_pos;
+    while (offset < M) {
+        const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
+        const bool is_last_chunk = (offset + chunk == M);
+        // Single-chunk forward_tokens runs the exact production path and leaves all `chunk`
+        // post-final_mixer hidden vectors in `d_mixed_[0..chunk-1]` (FP16).
+        forward_tokens(tokens + offset, chunk, /*compute_logits=*/true);
+
+        const int n_eval = is_last_chunk ? ((out_last_logits != nullptr) ? chunk : std::max(0, chunk - 1))
+                                         : chunk;
+        for (int i = 0; i < n_eval; i += MV) {
+            const int strip = std::min(n_eval - i, MV);
+            const half* h_in = d_mixed_ + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE;
+            launch_exl3_linear(h_in, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, strip, stream_compute_);
+            HF_CUDA_CHECK(cudaMemcpyAsync(host_strip.data(), d_logits_,
+                                          static_cast<size_t>(strip) * V * sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            for (int k = 0; k < strip; ++k) {
+                const int gpos = offset + i + k;
+                const float* row = host_strip.data() + static_cast<size_t>(k) * V;
+                if (gpos + 1 < M) {
+                    double lse = 0.0;
+                    int32_t top1_id = 0;
+                    float top1_logit = 0.0f;
+                    compute_logsumexp_f64(row, V, lse, top1_id, top1_logit);
+                    const int64_t tgt = tokens[gpos + 1];
+                    out_token_logprobs[out_idx++] =
+                        (tgt >= 0 && tgt < V && std::isfinite(row[tgt]))
+                            ? static_cast<float>(static_cast<double>(row[tgt]) - lse)
+                            : -1e30f;
+                }
+                if (gpos == M - 1 && out_last_logits != nullptr) {
+                    out_last_logits->assign(row, row + V);
+                }
+            }
+            // Keep `d_logits_[0..V)` holding the final token's logits so callers may sample immediately.
+            if (is_last_chunk && i + strip == n_eval && strip > 1 && offset + i + strip == M) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_logits_, d_logits_ + static_cast<size_t>(strip - 1) * V,
+                    static_cast<size_t>(V) * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream_compute_));
+            }
+        }
+        // If `out_last_logits == nullptr` and we skipped position M-1 above, recompute single last row
+        // only when chunk > 1 had overwritten `d_logits_[0]` with earlier positions.
+        if (is_last_chunk && out_last_logits == nullptr && n_eval > 0) {
+            const half* last_h = d_mixed_ + static_cast<size_t>(chunk - 1) * ModelConfig::HIDDEN_SIZE;
+            launch_exl3_linear(last_h, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+        }
+        last_fwd_computed_argmax_ = false;
+        offset += chunk;
+    }
 }
 
 void HyperFoldEngine::extract_qsa_indexer_nope(

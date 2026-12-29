@@ -254,6 +254,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
 
+    # Exact FP64 OpenAI logprobs + binary NFLG v1 eval-logits / KL / PPL unit tests (CPU).
+    add_executable(test_eval_logits tests/test_eval_logits.cpp)
+    target_include_directories(test_eval_logits PRIVATE ${NEFON_INCLUDE_DIRS})
+    add_test(NAME eval_logits COMMAND test_eval_logits)
+
     # Native C++20 constrained decoding: JSON object / JSON Schema / Qwen4 XML
     # tool-call grammar, token bitmask cache, forced-token fast path (CPU).
     add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
@@ -267,6 +272,8 @@ if(BUILD_TESTING)
         add_test(NAME no_fork_or_shell
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_fork_or_shell.py
                          ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        add_test(NAME quality_matrix_cli
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quality_matrix_cli.py)
     endif()
 
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
