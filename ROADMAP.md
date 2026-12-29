@@ -11,7 +11,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#25](https://github.com/catonooka/nefon/issues/25) | **P1** | TODO in `v0.4.13` | `enhancement`, `photon`, `tooling` | feat(photon): Add on-device CLI self-calibration tool for checkpoint-specific `.hfp` adapters |
 | [#26](https://github.com/catonooka/nefon/issues/26) | **P0** | PARTIAL in `v0.4.13` | `enhancement`, `kernels`, `quantization` | feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints |
 | [#27](https://github.com/catonooka/nefon/issues/27) | **P0** | 90% DONE in `v0.4.13` | `performance`, `rocm`, `kernels` | perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity |
-| [#28](https://github.com/catonooka/nefon/issues/28) | **P1** | PARTIAL in `v0.4.13` | `performance`, `kernels` | perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage |
+| [#28](https://github.com/catonooka/nefon/issues/28) | **P1** | DONE (`PR #118`) | `performance`, `kernels` | perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage |
 | [#29](https://github.com/catonooka/nefon/issues/29) | **P0** | 85% DONE in `v0.4.13` | `performance`, `cuda`, `rocm` | perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics |
 | [#30](https://github.com/catonooka/nefon/issues/30) | **P0** | DONE (`PR #117`) | `performance`, `memory` | perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables |
 | [#31](https://github.com/catonooka/nefon/issues/31) | **P1** | DONE (`PR #43, #44`) | `enhancement`, `memory`, `long-context` | feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context |
@@ -40,7 +40,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 - [ ] **[#27](https://github.com/catonooka/nefon/issues/27) — [P0] perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity** *(90% DONE in `v0.4.13`)*
   - **Labels:** `P0`, `performance`, `rocm`, `kernels`
   - **Target:** Clean multi-arch HIP build across `gfx1100;gfx1150;gfx1200`, `0 B` register spill, `test_kvarn_kv` + all GPU parity tests green on ROCm without exclusions, and 100% live tool-calling + UTF-8 regression pass.
-- [ ] **[#28](https://github.com/catonooka/nefon/issues/28) — [P1] perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage** *(PARTIAL in `v0.4.13`)*
+- [x] **[#28](https://github.com/catonooka/nefon/issues/28) — [P1] perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage** *(DONE via PR #118)*
   - **Labels:** `P1`, `performance`, `kernels`
   - **Target:** Achieve **+8–12%** `batch=1` decode throughput improvement from reduced global-memory activation traffic while keeping **`mean_KL < 0.001`** against the FP32-stream baseline.
 - [ ] **[#29](https://github.com/catonooka/nefon/issues/29) — [P0] perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics** *(85% DONE in `v0.4.13`)*
