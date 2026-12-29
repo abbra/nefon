@@ -65,8 +65,19 @@ public:
     // Pure geometry planner matching deepseek_v41_image_processing.py _plan_image_resize().
     static Dsv41ImagePlan plan_resize(int orig_w, int orig_h, const Dsv41VisionConfig& cfg);
 
+    // Probe a local image file and compute the exact smart-OCR resize plan (matching encode_image).
+    static Dsv41ImagePlan plan_image_file(
+        const std::string& input_path,
+        const Dsv41VisionConfig& cfg,
+        int timeout_ms = 30000,
+        std::string* out_scale_flags = nullptr
+    );
+
     // Lazy mmap-only open of the shard(s) containing vision/aligner/image_* tensors (0 VRAM allocated).
     void load(const std::string& model_dir);
+    void set_overlay(const std::string& safetensors_path);
+    void clear_overlay();
+    std::string overlay_path() const;
     void release();
     bool loaded() const { return loaded_; }
     const Dsv41VisionConfig& config() const { return cfg_; }

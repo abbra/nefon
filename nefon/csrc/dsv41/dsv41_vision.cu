@@ -371,7 +371,13 @@ struct TempFileGuard {
 
 struct Dsv41VisionEncoder::Impl {
     SafetensorsLoader st;
+    SafetensorsLoader overlay_st;
+    bool has_overlay = false;
+    std::string overlay_path;
     const __nv_bfloat16* ptr(const std::string& name) const {
+        if (has_overlay && overlay_st.has_tensor(name)) {
+            return reinterpret_cast<const __nv_bfloat16*>(overlay_st.raw_ptr(name));
+        }
         return reinterpret_cast<const __nv_bfloat16*>(st.raw_ptr(name));
     }
 };
@@ -395,7 +401,15 @@ Dsv41VisionConfig Dsv41VisionConfig::load_from_model_dir(const std::string& mode
         vc.rope_theta          = v.value("rope_theta", 10000.0f);
         vc.downsample_ratio    = v.value("downsample_ratio", 3);
         vc.max_image_tokens    = v.value("max_image_tokens", 1024);
+        if (const char* env_mt = std::getenv("NEFON_DSV41_VISION_MAX_TOKENS")) {
+            const int mv = std::atoi(env_mt);
+            if (mv >= 256 && mv <= 4096) vc.max_image_tokens = mv;
+        }
         vc.min_pixels          = v.value("min_pixels", 295936);
+        if (const char* env_mp = std::getenv("NEFON_DSV41_VISION_MIN_PIXELS")) {
+            const int mp = std::atoi(env_mp);
+            if (mp >= 65536 && mp <= 2500000) vc.min_pixels = mp;
+        }
         if (v.contains("max_wh_ratio") && v["max_wh_ratio"].is_number()) {
             vc.max_wh_ratio = v["max_wh_ratio"].get<float>();
         }
@@ -450,6 +464,31 @@ void Dsv41VisionEncoder::load(const std::string& model_dir) {
         throw std::runtime_error("Dsv41VisionEncoder: missing expected vision tensors");
     }
     loaded_ = true;
+}
+
+void Dsv41VisionEncoder::set_overlay(const std::string& safetensors_path) {
+    if (!loaded_ || !impl_) throw std::runtime_error("Dsv41VisionEncoder::set_overlay: not loaded");
+    clear_overlay();
+    if (safetensors_path.empty()) return;
+    impl_->overlay_st.open_files({safetensors_path});
+    impl_->has_overlay = true;
+    impl_->overlay_path = safetensors_path;
+    std::printf("[Dsv41VisionEncoder] Loaded BF16 overlay '%s' (%zu tensors)\n",
+                safetensors_path.c_str(), impl_->overlay_st.tensors().size());
+    std::fflush(stdout);
+}
+
+void Dsv41VisionEncoder::clear_overlay() {
+    if (!impl_) return;
+    if (impl_->has_overlay) {
+        impl_->overlay_st.close();
+        impl_->has_overlay = false;
+        impl_->overlay_path.clear();
+    }
+}
+
+std::string Dsv41VisionEncoder::overlay_path() const {
+    return (impl_ && impl_->has_overlay) ? impl_->overlay_path : std::string();
 }
 
 void Dsv41VisionEncoder::release() {
@@ -521,6 +560,88 @@ Dsv41ImagePlan Dsv41VisionEncoder::plan_resize(int orig_w, int orig_h, const Dsv
     return pl;
 }
 
+Dsv41ImagePlan Dsv41VisionEncoder::plan_image_file(
+    const std::string& input_path,
+    const Dsv41VisionConfig& cfg,
+    int timeout_ms,
+    std::string* out_scale_flags
+) {
+    std::string err_tail;
+    const std::string probe = hf::detail::run_capture_timed(
+        {"ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", input_path},
+        timeout_ms, &err_tail);
+    int ow = 0, oh = 0;
+    if (std::sscanf(probe.c_str(), "%dx%d", &ow, &oh) != 2 || ow <= 0 || oh <= 0) {
+        throw VisualSourceError("failed to probe image dimensions", probe + " " + err_tail);
+    }
+
+    // [E4] Text-Edge-Aware Dynamic Hi-Res Resize:
+    // Smooth 3D/photo renders keep native crisp pixels (no artificial upscale blur), while
+    // dense small-font text screenshots (terminals, stacktraces, tables, charts, dark-mode code)
+    // with sharp 1px RGB strokes get Lanczos Super-Res (~2.0M px, capped inside max_image_tokens)
+    // so tiny colored digits/IPs/PIDs stay crystal clear (1 text row per vision token row).
+    Dsv41VisionConfig eff_cfg = cfg;
+    std::string scale_flags = "bicubic";
+    static const bool enable_smart_ocr = []() {
+        const char* no = std::getenv("NEFON_DSV41_NO_SMART_OCR_RESIZE");
+        if (no && std::strcmp(no, "1") == 0) return false;
+        const char* explicit_mp = std::getenv("NEFON_DSV41_VISION_MIN_PIXELS");
+        if (explicit_mp && explicit_mp[0] != '\0') return false;
+        return true;
+    }();
+    const int smart_target_px = std::min(1250000, std::max(900000, eff_cfg.max_image_tokens * 1200));
+    if (enable_smart_ocr && static_cast<int64_t>(ow) * oh < smart_target_px && ow >= 64 && oh >= 64) {
+        const std::string raw_rgb = hf::detail::run_capture_timed(
+            {"ffmpeg", "-v", "error", "-i", input_path, "-frames:v", "1",
+             "-pix_fmt", "rgb24", "-f", "rawvideo", "-"},
+            timeout_ms, &err_tail);
+        if (raw_rgb.size() == static_cast<size_t>(ow) * oh * 3) {
+            const uint8_t* px = reinterpret_cast<const uint8_t*>(raw_rgb.data());
+            auto max_rgb_diff = [&](int x1, int y1, int x2, int y2) -> int {
+                const size_t i1 = (static_cast<size_t>(y1) * ow + x1) * 3;
+                const size_t i2 = (static_cast<size_t>(y2) * ow + x2) * 3;
+                const int dr = std::abs(int(px[i1])     - int(px[i2]));
+                const int dg = std::abs(int(px[i1 + 1]) - int(px[i2 + 1]));
+                const int db = std::abs(int(px[i1 + 2]) - int(px[i2 + 2]));
+                return std::max(dr, std::max(dg, db));
+            };
+            const int n_rows = (oh - 2 + 1) / 2;
+            const int n_cols = (ow - 2 + 1) / 2;
+            std::vector<double> row_rates;
+            row_rates.reserve(static_cast<size_t>(std::max(1, n_rows)));
+            int64_t strokes = 0, sampled = 0;
+            for (int y = 1; y + 1 < oh; y += 2) {
+                int64_t row_s = 0;
+                for (int x = 1; x + 1 < ow; x += 2) {
+                    const int dl = max_rgb_diff(x, y, x - 1, y);
+                    const int dr = max_rgb_diff(x, y, x + 1, y);
+                    const int du = max_rgb_diff(x, y, x, y - 1);
+                    const int dd = max_rgb_diff(x, y, x, y + 1);
+                    if ((dl >= 28 && dr >= 28) || (du >= 28 && dd >= 28)) { ++strokes; ++row_s; }
+                    ++sampled;
+                }
+                row_rates.push_back(static_cast<double>(row_s) / std::max(1, n_cols));
+            }
+            const double stroke_ratio = static_cast<double>(strokes) / std::max<int64_t>(1, sampled);
+            double top20_ratio = stroke_ratio;
+            if (!row_rates.empty()) {
+                std::sort(row_rates.begin(), row_rates.end());
+                const size_t k = std::max<size_t>(1, row_rates.size() / 5);
+                double sum_top = 0.0;
+                for (size_t i = row_rates.size() - k; i < row_rates.size(); ++i) sum_top += row_rates[i];
+                top20_ratio = sum_top / static_cast<double>(k);
+            }
+            if (stroke_ratio >= 0.0085 && top20_ratio >= 0.045) {
+                eff_cfg.min_pixels = std::max(eff_cfg.min_pixels, smart_target_px);
+                scale_flags = "lanczos";
+            }
+        }
+    }
+    if (out_scale_flags) *out_scale_flags = scale_flags;
+    return plan_resize(ow, oh, eff_cfg);
+}
+
 Dsv41EncodedImage Dsv41VisionEncoder::encode_image(
     const std::string& source,
     const VisualSourcePolicy& policy,
@@ -549,18 +670,10 @@ Dsv41EncodedImage Dsv41VisionEncoder::encode_image(
     }
 
     std::string err_tail;
-    const std::string probe = hf::detail::run_capture_timed(
-        {"ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", input_path},
-        timeout_ms, &err_tail);
-    int ow = 0, oh = 0;
-    if (std::sscanf(probe.c_str(), "%dx%d", &ow, &oh) != 2 || ow <= 0 || oh <= 0) {
-        throw VisualSourceError("failed to probe image dimensions", probe + " " + err_tail);
-    }
-
-    const Dsv41ImagePlan pl = plan_resize(ow, oh, cfg_);
+    std::string scale_flags = "bicubic";
+    const Dsv41ImagePlan pl = plan_image_file(input_path, cfg_, timeout_ms, &scale_flags);
     const std::string vf = "scale=" + std::to_string(pl.resize_w) + ":" + std::to_string(pl.resize_h) +
-                           ":flags=bicubic,pad=" + std::to_string(pl.best_w) + ":" + std::to_string(pl.best_h) +
+                           ":flags=" + scale_flags + ",pad=" + std::to_string(pl.best_w) + ":" + std::to_string(pl.best_h) +
                            ":" + std::to_string(pl.left) + ":" + std::to_string(pl.top) + ":color=0x7f7f7f";
     const std::string rgb = hf::detail::run_capture_timed(
         {"ffmpeg", "-v", "error", "-i", input_path, "-frames:v", "1",

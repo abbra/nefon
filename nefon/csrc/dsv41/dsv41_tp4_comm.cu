@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace hf {
 namespace dsv41 {
@@ -435,8 +438,8 @@ __global__ void k_dsv41_tp4_local_argmax(
     __shared__ float s_v[256];
     __shared__ int32_t s_i[256];
 
-    if (b < T) {
-        const float* row = d_logits + static_cast<size_t>(b) * local_vocab;
+    for (int t = b; t < T; t += Dsv41Tp4Comm::kMaxCtas) {
+        const float* row = d_logits + static_cast<size_t>(t) * local_vocab;
         float bv = -1e38f;
         int32_t bi = 0;
         for (int i = tid; i < local_vocab; i += 256) {
@@ -457,26 +460,29 @@ __global__ void k_dsv41_tp4_local_argmax(
             __syncthreads();
         }
         if (tid == 0) {
-            Tp4ArgmaxPair* dst = shared_pairs + (static_cast<size_t>(slot) * 4 + rank) * Dsv41Tp4Comm::kMaxArgmaxTokens + b;
+            Tp4ArgmaxPair* dst = shared_pairs + (static_cast<size_t>(slot) * 4 + rank) * Dsv41Tp4Comm::kMaxArgmaxTokens + t;
             st_wt_f32(&dst->val, s_v[0]);
             __stwt(&dst->gid, s_i[0]);
         }
+        __syncthreads();
     }
 
     tp4_cta_barrier<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(flags, rank, b, seq, slot);
 
-    if (b < T && tid == 0) {
-        float best_v = -1e38f;
-        int32_t best_g = 0;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const Tp4ArgmaxPair* p = shared_pairs + (static_cast<size_t>(slot) * 4 + r) * Dsv41Tp4Comm::kMaxArgmaxTokens + b;
-            const float v = ld_cv_f32(&p->val);
-            const int32_t g = __ldcv(&p->gid);
-            if (v > best_v || (v == best_v && g < best_g)) { best_v = v; best_g = g; }
+    if (tid == 0) {
+        for (int t = b; t < T; t += Dsv41Tp4Comm::kMaxCtas) {
+            float best_v = -1e38f;
+            int32_t best_g = 0;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const Tp4ArgmaxPair* p = shared_pairs + (static_cast<size_t>(slot) * 4 + r) * Dsv41Tp4Comm::kMaxArgmaxTokens + t;
+                const float v = ld_cv_f32(&p->val);
+                const int32_t g = __ldcv(&p->gid);
+                if (v > best_v || (v == best_v && g < best_g)) { best_v = v; best_g = g; }
+            }
+            if (d_out_gid) d_out_gid[t] = best_g;
+            if (d_out_val) d_out_val[t] = best_v;
         }
-        if (d_out_gid) d_out_gid[b] = best_g;
-        if (d_out_val) d_out_val[b] = best_v;
     }
 }
 
@@ -690,7 +696,30 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
             const uint16_t* __restrict__ p1 = h_r[1];
             const uint16_t* __restrict__ p2 = h_r[2];
             const uint16_t* __restrict__ p3 = h_r[3];
-            for (size_t i = s0; i < s1; ++i) {
+            size_t i = s0;
+#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+            const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+            const __m256i v_inf_bits = _mm256_set1_epi32(0x7F800000);
+            const __m256i v_bias     = _mm256_set1_epi32(0x00007FFF);
+            const __m256i v_one      = _mm256_set1_epi32(1);
+            const __m256i v_qnan_bit = _mm256_set1_epi32(0x0040);
+            for (; i + 8 <= s1; i += 8) {
+                __m256 f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i))), 16));
+                __m256 f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i))), 16));
+                __m256 f2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i))), 16));
+                __m256 f3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i))), 16));
+                __m256 sum = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f0, f1), f2), f3);
+                __m256i u = _mm256_castps_si256(sum);
+                __m256i is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(u, v_abs_mask), v_inf_bits);
+                __m256i hi16 = _mm256_srli_epi32(u, 16);
+                __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, v_bias), _mm256_and_si256(hi16, v_one)), 16);
+                __m256i qnan = _mm256_or_si256(hi16, v_qnan_bit);
+                __m256i res32 = _mm256_blendv_epi8(rounded, qnan, is_nan);
+                __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(res32, res32), 0xD8);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + i), _mm256_castsi256_si128(pk));
+            }
+#endif
+            for (; i < s1; ++i) {
                 const float sum = ((cpu_bf16_to_f32(p0[i]) + cpu_bf16_to_f32(p1[i])) +
                                    cpu_bf16_to_f32(p2[i])) + cpu_bf16_to_f32(p3[i]);
                 p0[i] = cpu_f32_to_bf16_rne(sum);
@@ -728,7 +757,17 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
         const float* __restrict__ p1 = h_r[1];
         const float* __restrict__ p2 = h_r[2];
         const float* __restrict__ p3 = h_r[3];
-        for (size_t i = s0; i < s1; ++i) {
+        size_t i = s0;
+#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+        for (; i + 8 <= s1; i += 8) {
+            __m256 v0 = _mm256_loadu_ps(p0 + i);
+            __m256 v1 = _mm256_loadu_ps(p1 + i);
+            __m256 v2 = _mm256_loadu_ps(p2 + i);
+            __m256 v3 = _mm256_loadu_ps(p3 + i);
+            _mm256_storeu_ps(p0 + i, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(v0, v1), v2), v3));
+        }
+#endif
+        for (; i < s1; ++i) {
             p0[i] = ((p0[i] + p1[i]) + p2[i]) + p3[i];
         }
         host_barrier();

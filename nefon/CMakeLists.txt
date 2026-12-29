@@ -133,9 +133,11 @@ if(NOT NEFON_USE_HIP)
         csrc/dsv41/dsv41_weights.cu
         csrc/dsv41/dsv41_kernels.cu
         csrc/dsv41/dsv41_tp4_comm.cu
+        csrc/dsv41/dsv41_paged_kv.cu
         csrc/dsv41/dsv41_engine.cu
         csrc/dsv41/dsv41_engine_tp4.cu
         csrc/dsv41/dsv41_vision.cu
+        csrc/dsv41/dsv41_sidecar.cu
         csrc/dsv41/dsv41_tokenizer.cpp
         csrc/dsv41/dsv41_http_server.cpp
         csrc/dsv41/dsv41_cpu_exl3.cpp
@@ -470,6 +472,16 @@ if(BUILD_TESTING)
         add_test(NAME dsv41_tp4_allreduce COMMAND test_dsv41_tp4_allreduce)
         set_tests_properties(dsv41_tp4_allreduce PROPERTIES LABELS "gpu")
 
+        add_executable(test_dsv41_paged_kv tests/test_dsv41_paged_kv.cu)
+        target_link_libraries(test_dsv41_paged_kv PRIVATE nefon_core)
+        add_test(NAME dsv41_paged_kv COMMAND test_dsv41_paged_kv)
+        set_tests_properties(dsv41_paged_kv PROPERTIES LABELS "gpu")
+
+        add_executable(test_dsv41_ragged_kernels tests/test_dsv41_ragged_kernels.cu)
+        target_link_libraries(test_dsv41_ragged_kernels PRIVATE nefon_core)
+        add_test(NAME dsv41_ragged_kernels COMMAND test_dsv41_ragged_kernels)
+        set_tests_properties(dsv41_ragged_kernels PROPERTIES LABELS "gpu")
+
         add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
         target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)
         add_test(NAME dsv41_kernels COMMAND test_dsv41_kernels)
@@ -479,6 +491,27 @@ if(BUILD_TESTING)
         target_link_libraries(test_dsv41_engine PRIVATE nefon_core)
         add_test(NAME dsv41_engine COMMAND test_dsv41_engine)
         set_tests_properties(dsv41_engine PROPERTIES LABELS "gpu;model")
+
+        add_executable(test_dsv41_loop_guard tests/test_dsv41_loop_guard.cpp)
+        target_link_libraries(test_dsv41_loop_guard PRIVATE nefon_core)
+        add_test(NAME dsv41_loop_guard COMMAND test_dsv41_loop_guard)
+
+        add_executable(test_dsv41_bias_vl tests/test_dsv41_bias_vl.cu)
+        target_link_libraries(test_dsv41_bias_vl PRIVATE nefon_core)
+        add_test(NAME dsv41_bias_vl COMMAND test_dsv41_bias_vl)
+        set_tests_properties(dsv41_bias_vl PROPERTIES LABELS "gpu")
+
+        add_executable(test_dsv41_sampler tests/test_dsv41_sampler.cpp)
+        target_link_libraries(test_dsv41_sampler PRIVATE nefon_core)
+        add_test(NAME dsv41_sampler COMMAND test_dsv41_sampler)
+
+        add_executable(test_dsv41_sidecar tests/test_dsv41_sidecar.cu)
+        target_link_libraries(test_dsv41_sidecar PRIVATE nefon_core)
+        add_test(NAME dsv41_sidecar COMMAND test_dsv41_sidecar)
+        set_tests_properties(dsv41_sidecar PROPERTIES LABELS "gpu")
+
+        add_executable(dsv41_dump_h20 tools/dsv41_dump_h20.cu)
+        target_link_libraries(dsv41_dump_h20 PRIVATE nefon_core)
     endif()
 
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)

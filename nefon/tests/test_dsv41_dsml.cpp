@@ -1,5 +1,6 @@
 // CPU unit test for DeepSeek-V4.1 DSML parser (non-streaming and incremental streaming).
 #include "dsv41_dsml.hpp"
+#include "dsv41_dsml_drafter.hpp"
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -80,6 +81,107 @@ int main() {
     // 5. Truncated thinking (no </think>) keeps text in reasoning
     auto p5 = parse_dsv41_completion("still thinking...", true);
     check(p5.reasoning == "still thinking..." && p5.content.empty(), "truncated thinking preserved in reasoning");
+
+    // 6. C05: Incremental streaming tool_deltas parity + live emission BEFORE </｜DSML｜ calls> + calls_closed signal
+    {
+        const std::string s_esc =
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"str_replace\">\n"
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.ts</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"old_str\" string=\"true\">const x = \"hello\\nworld\";</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"line\" string=\"false\">42</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"get_time\">\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+        for (size_t csz : {size_t(1), size_t(3), size_t(7)}) {
+            DsmlStreamParser sp(false, "t_");
+            std::vector<std::string> names, ids, args;
+            bool saw_start_before_close = false;
+            bool saw_calls_closed = false;
+            for (size_t i = 0; i < s_esc.size(); i += csz) {
+                auto ev = sp.feed(s_esc.substr(i, csz));
+                for (const auto& d : ev.tool_deltas) {
+                    if (d.is_start) {
+                        if (static_cast<int>(names.size()) <= d.index) {
+                            names.resize(d.index + 1);
+                            ids.resize(d.index + 1);
+                            args.resize(d.index + 1);
+                        }
+                        names[d.index] = d.name;
+                        ids[d.index] = d.id;
+                        if (i + csz < s_esc.size() - 20) saw_start_before_close = true;
+                    }
+                    args[d.index] += d.arguments_delta;
+                }
+                if (ev.calls_closed) saw_calls_closed = true;
+            }
+            sp.finish();
+            bool ok = saw_start_before_close && saw_calls_closed && names.size() == 2 &&
+                      names[0] == "str_replace" && ids[0] == "t_0" &&
+                      names[1] == "get_time" && args[1] == "{}";
+            if (ok) {
+                auto ja = nlohmann::json::parse(args[0]);
+                ok = (ja["path"] == "src/main.ts" && ja["old_str"] == "const x = \"hello\\nworld\";" && ja["line"] == 42);
+            }
+            std::string lbl = "C05 incremental tool_deltas + calls_closed chunk_size=" + std::to_string(csz);
+            check(ok, lbl.c_str());
+        }
+    }
+
+    // 7. C05: DsmlTrieDrafter compile + contextual next-param proposal
+    {
+        auto enc = [](const std::string& s) {
+            std::vector<int32_t> out;
+            for (unsigned char c : s) out.push_back(static_cast<int32_t>(c));
+            return out;
+        };
+        const std::string tools_j = R"([
+            {"type":"function","function":{"name":"str_replace","parameters":{
+                "type":"object",
+                "properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"}},
+                "required":["path","old_str","new_str"]
+            }}}
+        ])";
+        DsmlTrieDrafter trie;
+        trie.compile(tools_j, enc, -1);
+        check(trie.enabled() && trie.num_tools() == 1, "C05 DsmlTrieDrafter compiled 1 tool");
+
+        DsmlDraftTracker tr;
+        std::string hdr = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"str_replace\">";
+        trie.observe_piece(tr, hdr);
+        check(tr.active_tool_idx == 0 && tr.next_param_idx == 0, "C05 tracker identified active tool str_replace");
+
+        auto h = enc(hdr);
+        int32_t cur = h.back(); h.pop_back();
+        std::vector<int32_t> drafts; std::vector<float> confs;
+        int k1 = trie.draft(h, cur, tr, 999999, 64, 7, drafts, confs);
+        auto exp_p0 = enc("\n<｜DSML｜ parameter name=\"path\" string=\"true\">");
+        bool ok1 = (k1 == 7 && drafts.size() == 7 && std::equal(drafts.begin(), drafts.end(), exp_p0.begin()));
+        check(ok1, "C05 DsmlTrieDrafter drafts first parameter header deterministically");
+
+        trie.observe_piece(tr, "\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.cpp</｜DSML｜ parameter>");
+        auto h2 = enc("</｜DSML｜ parameter>");
+        int32_t cur2 = h2.back(); h2.pop_back();
+        int k2 = trie.draft(h2, cur2, tr, 999999, 64, 7, drafts, confs);
+        auto exp_p1 = enc("\n<｜DSML｜ parameter name=\"old_str\" string=\"true\">");
+        bool ok2 = (k2 == 7 && drafts.size() == 7 && std::equal(drafts.begin(), drafts.end(), exp_p1.begin()));
+        check(ok2, "C05 DsmlTrieDrafter contextually drafts 2nd parameter after param close");
+    }
+
+    // 8. C05: WorkspaceSymbolMatcher 2-gram boost inside DSML param values + 3-gram outside
+    {
+        WorkspaceSymbolMatcher sm;
+        std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+        sm.init(prompt, true);
+        sm.push(999);
+        sm.push(20);
+        std::vector<int32_t> d; std::vector<float> c;
+        int ml_out = sm.draft(30, 0, 16, d, c, false);
+        int ml_in = sm.draft(30, 0, 16, d, c, true);
+        check(ml_out == 0 && ml_in == 2 && d.size() == 4 && d[0] == 40 && d[3] == 70,
+              "C05 WorkspaceSymbolMatcher 2-gram boost inside DSML param value");
+    }
 
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

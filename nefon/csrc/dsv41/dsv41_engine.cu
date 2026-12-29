@@ -1,4 +1,5 @@
 #include "dsv41_engine.hpp"
+#include "dsv41_loop_guard.hpp"
 #include "kernel_contract.cuh"
 
 #include <algorithm>
@@ -158,6 +159,73 @@ void Dsv41KvState::init_for_rank(const Dsv41Weights& w, int max_seq, int rank) {
     }
 }
 
+void Dsv41KvState::init_for_rank_paged(const Dsv41Weights& w, int max_seq, int rank, const Dsv41PagedKvPool& pool) {
+    release(w);
+    const auto& cfg = w.config();
+    max_seq_len = max_seq;
+    pos = 0;
+    dspark_pos = 0;
+
+    const int nl = cfg.num_hidden_layers;
+    layer_ring_kv.resize(nl, nullptr);
+    layer_gpu_idx.resize(nl, rank);
+    bak_layer_rings.resize(nl, nullptr);
+
+    const size_t ring_bytes = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim * sizeof(float);
+    HF_CUDA_CHECK(cudaSetDevice(w.gpus()[rank]));
+    for (int li = 0; li < nl; ++li) {
+        HF_CUDA_CHECK(cudaMalloc(&layer_ring_kv[li], ring_bytes));
+        HF_CUDA_CHECK(cudaMemset(layer_ring_kv[li], 0, ring_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&bak_layer_rings[li],
+                                 static_cast<size_t>(kMaxSpecBackup) * cfg.head_dim * sizeof(float)));
+    }
+
+    for (int s = 0; s < kNumKvSrc; ++s) {
+        const int lid = kKvSrcLayers[s];
+        auto& cb = comp[s];
+        cb.ratio = cfg.ratio_for_layer(lid);
+        cb.owner_gpu = rank;
+        cb.clen = 0;
+        cb.mirror_clen = 0;
+        cb.causal_offset = 0;
+        cb.cap = (max_seq + cb.ratio - 1) / cb.ratio + 8;
+        cb.use_fp4 = true;
+        cb.paged = true;
+        cb.page_table_cap = (cb.cap + Dsv41PagedKvPool::kPageSize - 1) / Dsv41PagedKvPool::kPageSize + 2;
+        HF_CUDA_CHECK(cudaMalloc(&cb.d_page_table, static_cast<size_t>(cb.page_table_cap) * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemset(cb.d_page_table, 0, static_cast<size_t>(cb.page_table_cap) * sizeof(int32_t)));
+
+        // Non-owning aliases into the shared per-rank GPU FP4 KV page pool
+        cb.ckv_codes   = pool.ckv_codes;
+        cb.ckv_scales  = pool.ckv_scales;
+        cb.ik_codes    = pool.ik_codes;
+        cb.ik_scales   = pool.ik_scales;
+        cb.quest_cap   = pool.num_pages * Dsv41PagedKvPool::kQuestBlocksPerPage;
+        cb.quest256_cap = pool.num_pages;
+        cb.ik_bmin     = pool.ik_bmin;
+        cb.ik_bmax     = pool.ik_bmax;
+        cb.ik_b256_min = pool.ik_b256_min;
+        cb.ik_b256_max = pool.ik_b256_max;
+
+        cb.has_half = false;
+        if (cb.ratio > 1) {
+            HF_CUDA_CHECK(cudaMalloc(&cb.half_kvc, static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.half_sc,  static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.spec_kvc, static_cast<size_t>(kMaxSpecBackup) * cfg.head_dim * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.spec_sc,  static_cast<size_t>(kMaxSpecBackup) * cfg.head_dim * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&bak_half_kvc[s], static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&bak_half_sc[s],  static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+        }
+        cb.mirror_gpu = -1;
+    }
+
+    dspark_gpu = rank;
+    for (int b = 0; b < 3; ++b) {
+        HF_CUDA_CHECK(cudaMalloc(&dspark_ring_kv[b], ring_bytes));
+        HF_CUDA_CHECK(cudaMemset(dspark_ring_kv[b], 0, ring_bytes));
+    }
+}
+
 void Dsv41KvState::reset(const std::vector<cudaStream_t>& /*streams*/) {
     pos = 0;
     dspark_pos = 0;
@@ -189,16 +257,19 @@ void Dsv41KvState::release(const Dsv41Weights& w) {
         auto& cb = comp[s];
         if (cb.owner_gpu < ng) {
             cudaSetDevice(w.gpus()[cb.owner_gpu]);
-            if (cb.ckv) cudaFree(cb.ckv);
-            if (cb.ik)  cudaFree(cb.ik);
-            if (cb.ckv_codes)  cudaFree(cb.ckv_codes);
-            if (cb.ckv_scales) cudaFree(cb.ckv_scales);
-            if (cb.ik_codes)    cudaFree(cb.ik_codes);
-            if (cb.ik_scales)   cudaFree(cb.ik_scales);
-            if (cb.ik_bmin)     cudaFree(cb.ik_bmin);
-            if (cb.ik_bmax)     cudaFree(cb.ik_bmax);
-            if (cb.ik_b256_min) cudaFree(cb.ik_b256_min);
-            if (cb.ik_b256_max) cudaFree(cb.ik_b256_max);
+            if (cb.d_page_table) cudaFree(cb.d_page_table);
+            if (!cb.paged) {
+                if (cb.ckv) cudaFree(cb.ckv);
+                if (cb.ik)  cudaFree(cb.ik);
+                if (cb.ckv_codes)  cudaFree(cb.ckv_codes);
+                if (cb.ckv_scales) cudaFree(cb.ckv_scales);
+                if (cb.ik_codes)    cudaFree(cb.ik_codes);
+                if (cb.ik_scales)   cudaFree(cb.ik_scales);
+                if (cb.ik_bmin)     cudaFree(cb.ik_bmin);
+                if (cb.ik_bmax)     cudaFree(cb.ik_bmax);
+                if (cb.ik_b256_min) cudaFree(cb.ik_b256_min);
+                if (cb.ik_b256_max) cudaFree(cb.ik_b256_max);
+            }
             if (cb.half_kvc) cudaFree(cb.half_kvc);
             if (cb.half_sc)  cudaFree(cb.half_sc);
             if (cb.spec_kvc) cudaFree(cb.spec_kvc);
@@ -441,8 +512,25 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
                 min_res += first4 * (96ULL << 20) + rest * (168ULL << 20);
             }
         }
-        const int req_slots = std::clamp(opts.max_batch_slots, 1, 4);
-        if (req_slots > 1) {
+        const bool fp32_kv = (std::getenv("NEFON_DSV41_FP32_KV") && std::getenv("NEFON_DSV41_FP32_KV")[0] == '1');
+        const bool want_paged = !fp32_kv && !(std::getenv("NEFON_DSV41_PAGED_KV") && std::getenv("NEFON_DSV41_PAGED_KV")[0] == '0');
+        const int req_slots = std::clamp(opts.max_batch_slots, 1, want_paged ? kMaxBatchSlots : 4);
+        if (want_paged) {
+            int pool_pages = (opts.max_seq_len >= 131072) ? 4096 : 2048;
+            if (const char* ep = std::getenv("NEFON_DSV41_KV_POOL_PAGES"); ep && ep[0] >= '1' && ep[0] <= '9') {
+                pool_pages = std::clamp(std::atoi(ep), 256, 16384);
+            }
+            const size_t pool_mib = (static_cast<size_t>(pool_pages) * Dsv41PagedKvPool::kBytesPerPage + ((1ULL << 20) - 1)) >> 20;
+            // Shared paged KV replaces per-slot static 262K buffers; each slot only needs ~14 MiB of sliding-window rings!
+            const size_t base_non_kv_mib = (opts.max_seq_len <= 131072) ? 2176ULL : 2688ULL;
+            size_t extra_chunk_mib = 0;
+            if (opts.prefill_chunk > 4096) {
+                const size_t extra_k = (static_cast<size_t>(opts.prefill_chunk - 4096) + 1023ULL) / 1024ULL;
+                const size_t first4 = std::min<size_t>(extra_k, 4ULL);
+                extra_chunk_mib = first4 * 96ULL + (extra_k - first4) * 168ULL;
+            }
+            min_res = (base_non_kv_mib + extra_chunk_mib + pool_mib + static_cast<size_t>(req_slots) * 14ULL) << 20;
+        } else if (req_slots > 1) {
             const size_t per_slot_mib = (opts.max_seq_len <= 65536) ? 80ULL
                                       : ((opts.max_seq_len <= 131072) ? 140ULL : 260ULL);
             min_res += static_cast<size_t>(req_slots - 1) * (per_slot_mib << 20);
@@ -676,6 +764,7 @@ void Dsv41Engine::reset() {
     if (weights_.is_tp()) {
         flush_engram_prefetch();
         for (int r = 0; r < 4; ++r) tp_kv_[r].reset(streams);
+        if (paged_kv_enabled_) clear_slot_pages_tp4(active_slot_);
     }
     token_history_.clear();
     active_mid_ckpts_.clear();
@@ -1786,7 +1875,8 @@ bool Dsv41Engine::prefill_prompt(
 
 int32_t Dsv41Engine::sample_logits(
     const float* logits, int vocab_size,
-    float temperature, float top_p, int top_k, uint64_t& rng_state
+    float temperature, float top_p, int top_k, uint64_t& rng_state,
+    float min_p
 ) {
     if (temperature <= 1e-6f) {
         int best = 0;
@@ -1812,9 +1902,11 @@ int32_t Dsv41Engine::sample_logits(
         sum += probs[i];
     }
     for (double& p : probs) p /= sum;
+    const double p_cut = (min_p > 0.0f) ? (probs[0] * static_cast<double>(min_p)) : 0.0;
     double cum = 0.0;
     int keep = k;
     for (int i = 0; i < k; ++i) {
+        if (i > 0 && p_cut > 0.0 && probs[i] < p_cut) { keep = i; break; }
         cum += probs[i];
         if (cum >= top_p) { keep = i + 1; break; }
     }
@@ -1917,9 +2009,89 @@ Dsv41GenResult Dsv41Engine::generate(
         return false;
     };
 
+    DsmlDraftTracker dsml_tracker;
+    const DsmlTrieDrafter* dsml_trie = (params.dsml_drafter && params.dsml_drafter->enabled())
+        ? params.dsml_drafter.get() : nullptr;
+    const int32_t think_end_tok = tokenizer_.think_end_id();
+    const bool use_think_budget = (params.think_budget_tokens > 0 && params.started_in_thinking && think_end_tok >= 0);
+    bool think_closed = !params.started_in_thinking;
+    int think_tok_count = 0;
+    Dsv41LoopGuard loop_guard;
+    const bool use_loop_guard = params.enable_loop_guard && Dsv41LoopGuard::default_enabled();
+    loop_guard.init(use_loop_guard, params.started_in_thinking, think_end_tok);
+    bool loop_force_stop = false;
+    auto check_think_governor = [&](int32_t& tok) -> bool {
+        if (use_loop_guard) {
+            const auto act = loop_guard.observe(tok, tokenizer_.decode_token(tok));
+            if (act == Dsv41LoopGuard::Action::ForceCloseThink && think_end_tok >= 0 && !think_closed) {
+                tok = think_end_tok;
+                think_closed = true;
+                res.loop_guard_triggered = true;
+                return true;
+            }
+            if (act == Dsv41LoopGuard::Action::ForceStop) {
+                loop_force_stop = true;
+                res.loop_guard_triggered = true;
+                return false;
+            }
+        }
+        if (!use_think_budget || think_closed) return false;
+        if (tok == think_end_tok) { think_closed = true; loop_guard.mark_think_closed(); return false; }
+        ++think_tok_count;
+        if (think_tok_count >= params.think_budget_tokens) {
+            const std::string p = tokenizer_.decode_token(tok);
+            const bool boundary = (p.find('\n') != std::string::npos || p.find('.') != std::string::npos ||
+                                   think_tok_count >= params.think_budget_tokens + 32);
+            if (boundary) {
+                tok = think_end_tok;
+                think_closed = true;
+                loop_guard.mark_think_closed();
+                return true;
+            }
+        }
+        return false;
+    };
+    auto observe_dsml_tok = [&](int32_t tk) {
+        if (dsml_trie) {
+            dsml_trie->observe_piece(dsml_tracker, tokenizer_.decode_token(tk));
+        } else {
+            const std::string pc = tokenizer_.decode_token(tk);
+            if (!pc.empty()) {
+                dsml_tracker.tail_text.append(pc);
+                if (dsml_tracker.tail_text.size() > 256) dsml_tracker.tail_text.erase(0, dsml_tracker.tail_text.size() - 128);
+                if (dsml_tracker.tail_text.find("</｜DSML｜ parameter>") != std::string::npos ||
+                    dsml_tracker.tail_text.find("</｜DSML｜ calls>") != std::string::npos) {
+                    dsml_tracker.in_param_value = false;
+                    dsml_tracker.tail_text.clear();
+                } else {
+                    const size_t p = dsml_tracker.tail_text.rfind("<｜DSML｜ parameter");
+                    if (p != std::string::npos && dsml_tracker.tail_text.find('>', p) != std::string::npos) {
+                        dsml_tracker.in_param_value = true;
+                        dsml_tracker.tail_text.clear();
+                    }
+                }
+            }
+        }
+    };
+    auto handle_stop_cb = [&](int32_t tk) -> bool {
+        if (!params.on_token) return true;
+        if (!params.on_token(tk)) {
+            if (params.clean_stop && params.clean_stop->load(std::memory_order_acquire)) {
+                res.finish_reason = "stop";
+            } else {
+                res.aborted = true;
+                res.finish_reason = "abort";
+            }
+            return false;
+        }
+        return true;
+    };
+
     int32_t cur_tok = sample_logits(logits.data(), vocab, params.temperature, params.top_p, params.top_k, rng);
+    check_think_governor(cur_tok);
+    observe_dsml_tok(cur_tok);
     res.gen_ids.push_back(cur_tok);
-    if (params.on_token && !params.on_token(cur_tok)) { res.aborted = true; res.finish_reason = "abort"; return res; }
+    if (!handle_stop_cb(cur_tok)) return res;
     if (is_stop(cur_tok)) { res.finish_reason = "stop"; return res; }
 
     if (weights_.is_tp() && params.use_dspark && opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
@@ -1935,92 +2107,7 @@ Dsv41GenResult Dsv41Engine::generate(
     std::vector<float> confs;
     std::vector<int32_t> verify_in;
 
-    // 100% lossless LZ77-style Suffix / Prompt-Lookup Drafter (scans last 32K tokens in O(1) amortized).
-    // On matching code/HTML/Tailwind/JSON/edit spans, drafts up to K=7 (T=8, inside CUDA Graph) and
-    // skips DSpark MTP drafting (~2.5 ms saved), verified identically against the exact target model!
-    struct SuffixMatcher {
-        enum { kWin = 32768, kMask = 65535 };
-        std::vector<int32_t> hist;
-        std::vector<int32_t> head;
-        std::vector<int32_t> prev;
-        bool enabled = false;
-        int min_n = 4;
-        int max_k = 7;
-        int cooldown = 0;
-        int last_hit = 0;
-        static inline uint32_t h3(int32_t a, int32_t b, int32_t c) noexcept {
-            uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B185EBCA87ULL;
-            x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xC2B2AE3D27D4EB4FULL;
-            x ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x165667B19E3779F9ULL;
-            return static_cast<uint32_t>((x ^ (x >> 32)) & kMask);
-        }
-        void init(const std::vector<int32_t>& prompt, bool en) {
-            enabled = en;
-            if (!en) return;
-            if (const char* mn = std::getenv("NEFON_DSV41_SUFFIX_MIN_N"); mn && mn[0] != '\0') {
-                min_n = std::atoi(mn);
-                if (min_n <= 0) { enabled = false; return; }
-                min_n = std::clamp(min_n, 3, 12);
-            }
-            if (const char* mk = std::getenv("NEFON_DSV41_SUFFIX_MAX_K"); mk && mk[0] >= '1' && mk[0] <= '7') {
-                max_k = std::atoi(mk);
-            }
-            head.assign(kMask + 1, -1);
-            const size_t start = (prompt.size() > static_cast<size_t>(kWin)) ? (prompt.size() - kWin) : 0;
-            hist.reserve((prompt.size() - start) + 1024);
-            prev.reserve((prompt.size() - start) + 1024);
-            for (size_t i = start; i < prompt.size(); ++i) push(prompt[i]);
-        }
-        void push(int32_t tok) {
-            if (!enabled) return;
-            const int idx = static_cast<int>(hist.size());
-            hist.push_back(tok);
-            prev.push_back(-1);
-            if (idx >= 2) {
-                const uint32_t b = h3(hist[idx - 2], hist[idx - 1], tok);
-                prev[idx] = head[b];
-                head[b] = idx;
-            }
-        }
-        // Lookup exact suffix ending with (hist.back()-1, hist.back(), cur_tok); returns best match len (0 if none).
-        int draft(int32_t cur_tok, int32_t eos_id, int max_rem, std::vector<int32_t>& out, std::vector<float>& out_c) {
-            out.clear(); out_c.clear();
-            if (!enabled || cooldown > 0 || max_rem < 2) {
-                if (cooldown > 0) --cooldown;
-                return 0;
-            }
-            const int n = static_cast<int>(hist.size());
-            if (n < 4) return 0;
-            const int eff_min = (last_hit >= 3) ? std::max(3, min_n - 1) : min_n;
-            const int want_k = std::min(max_k, max_rem);
-            const uint32_t b = h3(hist[n - 2], hist[n - 1], cur_tok);
-            int best_p = -1, best_len = 0;
-            int probes = 0;
-            for (int p = head[b]; p >= 2 && probes < 24; p = prev[p], ++probes) {
-                if (p >= n - 1) continue; // need at least 1 continuation token strictly before current tail
-                if (hist[p] != cur_tok || hist[p - 1] != hist[n - 1] || hist[p - 2] != hist[n - 2]) continue;
-                int ml = 3;
-                const int lim = std::min({16, p, n - 1});
-                while (ml < lim && hist[p - ml] == hist[n - ml]) ++ml;
-                if (ml > best_len) {
-                    best_len = ml;
-                    best_p = p;
-                    if (best_len >= 12) break;
-                }
-            }
-            if (best_p < 0 || best_len < eff_min) return 0;
-            const int take_k = std::min(want_k, (best_len >= 7 || last_hit >= 4) ? max_k : ((best_len >= 5) ? std::min(max_k, 5) : std::min(max_k, 4)));
-            const float base_conf = (best_len >= 8) ? 0.96f : ((best_len >= 5) ? 0.90f : 0.84f);
-            for (int j = 1; j <= take_k && (best_p + j) < n; ++j) {
-                const int32_t tk = hist[best_p + j];
-                out.push_back(tk);
-                out_c.push_back(std::max(0.55f, base_conf - 0.03f * (j - 1)));
-                if (tk == eos_id) break;
-            }
-            if (static_cast<int>(out.size()) < 2) { out.clear(); out_c.clear(); return 0; }
-            return best_len;
-        }
-    } suffix;
+    WorkspaceSymbolMatcher suffix;
     {
         const char* se = std::getenv("NEFON_DSV41_SUFFIX_DRAFT");
         const bool want_sfx = use_spec && weights_.is_tp() && !(se && se[0] == '0');
@@ -2103,23 +2190,39 @@ Dsv41GenResult Dsv41Engine::generate(
                 nxt = sample_logits(logits.data(), vocab, params.temperature, params.top_p, params.top_k, rng);
             }
             ++res.decode_steps;
+            check_think_governor(nxt);
+            observe_dsml_tok(nxt);
             res.gen_ids.push_back(nxt);
-            if (params.on_token && !params.on_token(nxt)) { res.aborted = true; res.finish_reason = "abort"; break; }
-            if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
+            if (!handle_stop_cb(nxt)) break;
+            if (is_stop(nxt) || loop_force_stop) { res.finish_reason = "stop"; break; }
             cur_tok = nxt;
             continue;
         }
 
         bool used_suffix = false;
+        bool used_dsml_trie = false;
         const int rem_toks = params.max_tokens - static_cast<int>(res.gen_ids.size());
-        const int sfx_ml = suffix.draft(cur_tok, tokenizer_.eos_token_id(), rem_toks, drafts, confs);
-        if (sfx_ml > 0 && !drafts.empty()) {
-            used_suffix = true;
-            if (weights_.is_tp()) {
-                for (int32_t tk : drafts) prefetch_engram_append(tk);
+        if (dsml_trie) {
+            const int dt_k = dsml_trie->draft(suffix.hist, cur_tok, dsml_tracker, tokenizer_.eos_token_id(),
+                                              rem_toks, 7, drafts, confs);
+            if (dt_k >= 2 && !drafts.empty()) {
+                used_dsml_trie = true;
+                if (weights_.is_tp()) {
+                    for (int32_t tk : drafts) prefetch_engram_append(tk);
+                }
             }
-        } else {
-            dspark_draft(cur_tok, kv_.pos, drafts, confs);
+        }
+        if (!used_dsml_trie) {
+            const int sfx_ml = suffix.draft(cur_tok, tokenizer_.eos_token_id(), rem_toks, drafts, confs,
+                                            dsml_tracker.in_param_value);
+            if (sfx_ml > 0 && !drafts.empty()) {
+                used_suffix = true;
+                if (weights_.is_tp()) {
+                    for (int32_t tk : drafts) prefetch_engram_append(tk);
+                }
+            } else {
+                dspark_draft(cur_tok, kv_.pos, drafts, confs);
+            }
         }
         if (drafts.empty()) {
             const int p0 = kv_.pos;
@@ -2127,9 +2230,11 @@ Dsv41GenResult Dsv41Engine::generate(
             dspark_seed(p0, 1, 0);
             ++res.decode_steps;
             int32_t nxt = sample_logits(logits.data(), vocab, params.temperature, params.top_p, params.top_k, rng);
+            check_think_governor(nxt);
+            observe_dsml_tok(nxt);
             res.gen_ids.push_back(nxt);
-            if (params.on_token && !params.on_token(nxt)) { res.aborted = true; res.finish_reason = "abort"; break; }
-            if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
+            if (!handle_stop_cb(nxt)) break;
+            if (is_stop(nxt) || loop_force_stop) { res.finish_reason = "stop"; break; }
             suffix.push(cur_tok);
             suffix.last_hit = 0;
             cur_tok = nxt;
@@ -2214,6 +2319,7 @@ Dsv41GenResult Dsv41Engine::generate(
         ++res.spec_steps;
         res.spec_drafted += K;
         if (used_suffix) ++res.suffix_steps;
+        if (used_dsml_trie) ++res.dsml_trie_steps;
 
         int accepted = 0;
         int32_t next_tok = -1;
@@ -2258,7 +2364,9 @@ Dsv41GenResult Dsv41Engine::generate(
         }
         dspark_seed(p0, 1 + accepted, 0);
         res.spec_accepted += accepted;
-        if (used_suffix) {
+        if (used_dsml_trie) {
+            res.dsml_trie_accepted += accepted;
+        } else if (used_suffix) {
             res.suffix_accepted += accepted;
             suffix.last_hit = accepted;
             if (accepted == 0) suffix.cooldown = 2;
@@ -2266,20 +2374,35 @@ Dsv41GenResult Dsv41Engine::generate(
             suffix.last_hit = 0;
         }
         suffix.push(cur_tok);
-        for (int i = 0; i < accepted; ++i) suffix.push(drafts[i]);
         ++res.decode_steps;
 
         bool stopped = false;
+        bool forced_think_close = false;
         for (int i = 0; i < accepted && static_cast<int>(res.gen_ids.size()) < params.max_tokens; ++i) {
-            res.gen_ids.push_back(drafts[i]);
-            if (params.on_token && !params.on_token(drafts[i])) { res.aborted = true; res.finish_reason = "abort"; stopped = true; break; }
-            if (is_stop(drafts[i])) { res.finish_reason = "stop"; stopped = true; break; }
+            int32_t tk = drafts[i];
+            if (check_think_governor(tk)) {
+                forced_think_close = true;
+                next_tok = tk;
+                if (weights_.is_tp()) rollback_spec_checkpoint_tp4(p0 + 1 + i);
+                else kv_.rollback_spec_checkpoint(p0 + 1 + i, streams, weights_.gpus());
+                token_history_.resize(p0 + 1 + i);
+                break;
+            }
+            suffix.push(tk);
+            observe_dsml_tok(tk);
+            res.gen_ids.push_back(tk);
+            if (!handle_stop_cb(tk)) { stopped = true; break; }
+            if (is_stop(tk) || loop_force_stop) { res.finish_reason = "stop"; stopped = true; break; }
         }
         if (stopped) break;
+        if (!forced_think_close && static_cast<int>(res.gen_ids.size()) < params.max_tokens) {
+            check_think_governor(next_tok);
+        }
         if (static_cast<int>(res.gen_ids.size()) < params.max_tokens) {
+            observe_dsml_tok(next_tok);
             res.gen_ids.push_back(next_tok);
-            if (params.on_token && !params.on_token(next_tok)) { res.aborted = true; res.finish_reason = "abort"; break; }
-            if (is_stop(next_tok)) { res.finish_reason = "stop"; break; }
+            if (!handle_stop_cb(next_tok)) break;
+            if (is_stop(next_tok) || loop_force_stop) { res.finish_reason = "stop"; break; }
         }
         cur_tok = next_tok;
     }
@@ -2301,17 +2424,29 @@ void Dsv41Engine::prefill_for_batch_slot(
     out_photon = false;
     if (prompt_tokens.empty()) { reset(); return; }
     const int N_prompt = static_cast<int>(prompt_tokens.size());
+    const bool no_imgs = embed_override_map_.empty();
+    int min_ov_pos = N_prompt;
+    if (!no_imgs) {
+        for (const auto& kvp : embed_override_map_) {
+            if (kvp.first < min_ov_pos) min_ov_pos = kvp.first;
+        }
+    }
     const bool use_pcache = weights_.is_tp() &&
         !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
         prefix_cache_limit_bytes() > 0 && N_prompt >= 64;
+    const bool allow_mm_pcache =
+        !(std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE")[0] == '1');
+    const bool cache_imgs_ok = no_imgs || allow_mm_pcache;
     int p_hit = 0;
-    if (use_pcache) {
-        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &out_logits, -1);
+    if (use_pcache && (cache_imgs_ok || min_ov_pos >= 64)) {
+        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &out_logits, cache_imgs_ok ? -1 : min_ov_pos);
     }
     out_cached = p_hit;
     int cur_done = p_hit;
     if (p_hit == 0) reset();
-    if (use_pcache && harness_prefix_tokens >= 256 && harness_prefix_tokens < N_prompt && cur_done < harness_prefix_tokens) {
+    live_slot_kv_salt_[slot] = slot_mode_salt_[slot];
+    if (use_pcache && harness_prefix_tokens >= 256 && harness_prefix_tokens < N_prompt &&
+        harness_prefix_tokens <= min_ov_pos && cur_done < harness_prefix_tokens) {
         prefill_prompt(prompt_tokens.data() + cur_done, harness_prefix_tokens - cur_done, out_logits, opts_.enable_photon);
         const bool newly_pinned = save_prefix_snapshot_tp4(true, nullptr, true);
         if (newly_pinned && !opts_.session_file.empty()) {
@@ -2322,11 +2457,19 @@ void Dsv41Engine::prefill_for_batch_slot(
     if (cur_done < N_prompt) {
         out_photon = prefill_prompt(prompt_tokens.data() + cur_done, N_prompt - cur_done, out_logits, opts_.enable_photon);
     }
-    if (weights_.is_tp() && !out_logits.empty()) {
+    live_img_spans_.clear();
+    for (const auto& sp : pending_img_spans_) {
+        if (sp.start + sp.len <= kv_.pos) live_img_spans_.push_back(sp);
+    }
+    live_first_img_pos_ = live_img_spans_.empty() ? -1 : live_img_spans_.front().start;
+    if (weights_.is_tp() && cache_imgs_ok && !out_logits.empty()) {
         live_last_logits_ = out_logits;
         live_last_logits_pos_ = N_prompt;
+    } else {
+        live_last_logits_.clear();
+        live_last_logits_pos_ = -1;
     }
-    if (use_pcache && N_prompt >= 64 && p_hit < N_prompt) {
+    if (use_pcache && cache_imgs_ok && N_prompt >= 64 && p_hit < N_prompt) {
         save_prefix_snapshot_tp4(true, &out_logits, false);
     }
     if (weights_.is_tp() && pf_hist_valid_) {

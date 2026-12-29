@@ -20,11 +20,21 @@
 namespace hf {
 
 struct PreflightReport {
+    struct GpuInfo {
+        int id = 0;
+        std::string name;
+        double free_gib = 0.0;
+        double total_gib = 0.0;
+    };
     bool gpu_ok = false;
     int device_id = 0;
+    int gpu_count = 0;
     std::string gpu_name;
     double vram_free_gib = 0.0;
     double vram_total_gib = 0.0;
+    double total_vram_free_gib = 0.0;
+    double total_vram_total_gib = 0.0;
+    std::vector<GpuInfo> gpus;
     double ram_total_gib = 0.0;
     double ram_avail_gib = 0.0;
     uint64_t memlock_soft_bytes = 0;
@@ -80,7 +90,41 @@ inline PreflightReport run_preflight_checks(int device_id = 0, bool query_gpu = 
     r.device_id = device_id;
 
     if (query_gpu) {
-        if (cudaSetDevice(device_id) == cudaSuccess) {
+        int n_devs = 0;
+        if (cudaGetDeviceCount(&n_devs) == cudaSuccess && n_devs > 0) {
+            r.gpu_count = n_devs;
+            for (int d = 0; d < n_devs; ++d) {
+                if (cudaSetDevice(d) != cudaSuccess) continue;
+                PreflightReport::GpuInfo gi;
+                gi.id = d;
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                    gi.name = prop.name;
+                }
+                size_t free_b = 0, tot_b = 0;
+                if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && tot_b > 0) {
+                    gi.free_gib = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
+                    gi.total_gib = static_cast<double>(tot_b) / (1024.0 * 1024.0 * 1024.0);
+                    r.total_vram_free_gib += gi.free_gib;
+                    r.total_vram_total_gib += gi.total_gib;
+                    if (d == device_id) {
+                        r.gpu_ok = true;
+                        r.gpu_name = gi.name;
+                        r.vram_free_gib = gi.free_gib;
+                        r.vram_total_gib = gi.total_gib;
+                    }
+                    if ((gi.free_gib / gi.total_gib) < 0.80) {
+                        char buf[256];
+                        std::snprintf(buf, sizeof(buf),
+                                      "GPU %d has %.2f / %.2f GiB VRAM free (<80%%); other processes may limit KV/arena capacity.",
+                                      d, gi.free_gib, gi.total_gib);
+                        r.warnings.emplace_back(buf);
+                    }
+                }
+                r.gpus.push_back(std::move(gi));
+            }
+            (void)cudaSetDevice(device_id);
+        } else if (cudaSetDevice(device_id) == cudaSuccess) {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
                 r.gpu_name = prop.name;
@@ -88,15 +132,11 @@ inline PreflightReport run_preflight_checks(int device_id = 0, bool query_gpu = 
             size_t free_b = 0, tot_b = 0;
             if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && tot_b > 0) {
                 r.gpu_ok = true;
+                r.gpu_count = 1;
                 r.vram_free_gib = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
                 r.vram_total_gib = static_cast<double>(tot_b) / (1024.0 * 1024.0 * 1024.0);
-                if ((r.vram_free_gib / r.vram_total_gib) < 0.80) {
-                    char buf[256];
-                    std::snprintf(buf, sizeof(buf),
-                                  "GPU %d has %.2f / %.2f GiB VRAM free (<80%%); other processes may limit KV/arena capacity.",
-                                  device_id, r.vram_free_gib, r.vram_total_gib);
-                    r.warnings.emplace_back(buf);
-                }
+                r.total_vram_free_gib = r.vram_free_gib;
+                r.total_vram_total_gib = r.vram_total_gib;
             }
         }
         if (!r.gpu_ok) {
@@ -155,6 +195,17 @@ inline void print_preflight_report(const PreflightReport& r, std::FILE* out = st
         std::fprintf(out, "GPU[%d]:        %s (%.2f GiB free / %.2f GiB total)\n",
                      r.device_id, r.gpu_name.empty() ? "unknown" : r.gpu_name.c_str(),
                      r.vram_free_gib, r.vram_total_gib);
+        if (r.gpu_count > 1) {
+            std::fprintf(out, "GPUs Total:    %d devices (%.2f GiB free / %.2f GiB total%s)\n",
+                         r.gpu_count, r.total_vram_free_gib, r.total_vram_total_gib,
+                         r.gpu_count >= 4 ? ", TP4-ready" : "");
+            for (const auto& gi : r.gpus) {
+                if (gi.id == r.device_id) continue;
+                std::fprintf(out, "  GPU[%d]:      %s (%.2f GiB free / %.2f GiB total)\n",
+                             gi.id, gi.name.empty() ? "unknown" : gi.name.c_str(),
+                             gi.free_gib, gi.total_gib);
+            }
+        }
     } else {
         std::fprintf(out, "GPU[%d]:        NOT AVAILABLE\n", r.device_id);
     }

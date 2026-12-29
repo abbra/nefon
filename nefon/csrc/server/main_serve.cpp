@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
                 dopt.prefill_chunk = opt.prefill_chunk;
             }
             if (opt.ecfg.max_batch_slots > 0) {
-                dopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+                dopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, dsv41::Dsv41Engine::kMaxBatchSlots);
             }
             dopt.enable_dspark = (std::getenv("NEFON_NO_DSPARK") == nullptr);
             dopt.enable_photon = (opt.prefill_profile != "default" &&

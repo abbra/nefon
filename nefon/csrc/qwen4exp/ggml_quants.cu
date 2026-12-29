@@ -16386,6 +16386,15 @@ void launch_ggml_shexp_down_gated_m1(
                        down_dev, inter_f32, d_shexp_logit, y_out_f32, H, FF, add_to_y, stream);
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
+static inline size_t iq_t32_tile_index(int tn32, int sb, int n_tiles32, int n_sb) {
+    const int band0 = tn32 & ~31;
+    const int band_len = (n_tiles32 - band0 < 32) ? (n_tiles32 - band0) : 32;
+    const int local = tn32 & 31;
+    return size_t(band0) * size_t(n_sb) + size_t(sb) * size_t(band_len) + size_t(local);
+}
+#endif
+
 void repack_iq_to_t32_cpu(uint32_t type, const void* src, void* dst, int N, int K) {
     const size_t rb = row_bytes(type, K);
     const size_t n_sb = size_t(K) >> 8;

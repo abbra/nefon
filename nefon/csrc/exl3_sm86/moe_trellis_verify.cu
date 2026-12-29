@@ -1632,7 +1632,7 @@ void launch_exl3_flat_moe_dev(
     float swiglu_limit,
     cudaStream_t stream
 ) {
-    if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > EXL3_MAX_DECODE_M ||
+    if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > 32 ||
         max_exp > Exl3FlatMoeOp::kMaxExp || max_rows > Exl3FlatMoeOp::kMaxRows ||
         (H & 127) != 0 || (inter & 127) != 0) {
         return;
@@ -1741,6 +1741,7 @@ struct Exl3MultiKernelArgs {
     half*           gdn_conv_out;
     float*          gdn_qkv_silu;
     half*           fuse_silu_mul_out;
+    float           fuse_silu_clamp;
 };
 
 __global__ __launch_bounds__(256)
@@ -1999,6 +2000,12 @@ void wht128_reduce_multi_svh_kernel(
         g2 *= __low2float(sg1); g3 *= __high2float(sg1);
         u0 *= __low2float(su0); u1 *= __high2float(su0);
         u2 *= __low2float(su1); u3 *= __high2float(su1);
+        if (args.fuse_silu_clamp > 0.0f) {
+            const float lim = args.fuse_silu_clamp;
+            g0 = fminf(g0, lim); g1 = fminf(g1, lim); g2 = fminf(g2, lim); g3 = fminf(g3, lim);
+            u0 = fmaxf(-lim, fminf(lim, u0)); u1 = fmaxf(-lim, fminf(lim, u1));
+            u2 = fmaxf(-lim, fminf(lim, u2)); u3 = fmaxf(-lim, fminf(lim, u3));
+        }
         auto silu = [](float x) -> float { return x / (1.0f + __expf(-x)); };
         const half2 h0 = __floats2half2_rn(silu(g0) * u0, silu(g1) * u1);
         const half2 h1 = __floats2half2_rn(silu(g2) * u2, silu(g3) * u3);
@@ -2242,6 +2249,7 @@ void launch_exl3_multi_linear_6bit(
     args.blk128_off[spec.count] = cum_blk128;
     args.total_N = cum_n;
     args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
+    args.fuse_silu_clamp   = spec.fuse_silu_clamp;
     args.gdn_conv_w   = spec.gdn_conv_w;
     args.gdn_conv_in  = spec.gdn_conv_in;
     args.gdn_conv_out = spec.gdn_conv_out;
@@ -2745,6 +2753,7 @@ void launch_exl3_multi_linear_kbit(
     args.blk128_off[spec.count] = cum_blk128;
     args.total_N = cum_n;
     args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
+    args.fuse_silu_clamp   = spec.fuse_silu_clamp;
 
     const int total_kt = args.K >> 4;
     const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
