@@ -259,6 +259,12 @@ if(BUILD_TESTING)
     target_include_directories(test_eval_logits PRIVATE ${NEFON_INCLUDE_DIRS})
     add_test(NAME eval_logits COMMAND test_eval_logits)
 
+    # Layer-0 lookahead async io_uring NVMe prefetch for Engram/PLE tables (CPU, Issue #30).
+    add_executable(test_ple_async_io tests/test_ple_async_io.cpp)
+    target_include_directories(test_ple_async_io PRIVATE ${NEFON_INCLUDE_DIRS})
+    target_link_libraries(test_ple_async_io PRIVATE Threads::Threads)
+    add_test(NAME ple_async_io COMMAND test_ple_async_io)
+
     # Native C++20 constrained decoding: JSON object / JSON Schema / Qwen4 XML
     # tool-call grammar, token bitmask cache, forced-token fast path (CPU).
     add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)

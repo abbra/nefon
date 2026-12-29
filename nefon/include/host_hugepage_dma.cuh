@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "hyperfold_config.hpp"
+#include "ple_async_io.hpp"
 
 namespace hf {
 
@@ -95,16 +96,40 @@ public:
         int32_t* d_ngram_heads_dst
     );
 
-    // Wait on `stream_compute` for the async DMA launched by `prefetch_tokens_async`.
-    void wait_dma_on_stream(cudaStream_t stream_compute) const;
+    // Wait on `stream_compute` for BF16 token embeddings only (allows GPU Layer 0 to overlap
+    // with concurrent NVMe `io_uring` PLE reads before Layer 1 PLE injection).
+    void wait_embed_on_stream(cudaStream_t stream_compute);
+
+    // Join any in-flight async NVMe `io_uring` PLE read batch, launch H2D DMA of PLE rows/inv/heads
+    // on `stream_dma_`, and wait on `stream_compute` right before `launch_ple_engram_forward`.
+    void wait_ple_on_stream(cudaStream_t stream_compute);
+
+    // Wait on `stream_compute` for BOTH embeddings and PLE DMA (backward-compatible full barrier).
+    void wait_dma_on_stream(cudaStream_t stream_compute);
 
     // Zero-overhead M=1 host pack into a single contiguous pinned packet (4096 B embed + 1056 B ngram).
+    // Under `--mmap-ngram`, submits all 16 NVMe row reads concurrently via `io_uring`.
     // Returns true if disjoint-head 16-row fast path was used (always true for Qwen4).
     bool pack_m1_token_host(
         const int64_t hist3[3],
         __nv_bfloat16* dst_embed,
         int16_t* dst_ngram_rows
-    ) const;
+    );
+
+    // Batched multi-token host pack for graphed verify (M=2..8) and batch decode (B=2..8):
+    // hashes all `count` tokens and reads all unique NVMe rows in ONE concurrent `io_uring` burst.
+    bool pack_multi_tokens_host(
+        const int64_t (*hist3_list)[3],
+        int count,
+        __nv_bfloat16* dst_embed,
+        int16_t* dst_ngram_rows
+    );
+
+    bool uses_ple_io_uring() const { return mmap_ngram_ && ple_io_uring_enabled() && ple_io_.uses_io_uring(); }
+    const char* ple_io_backend() const { return mmap_ngram_ ? (ple_io_uring_enabled() ? ple_io_.backend_name() : "mmap-sync") : "ram-hugepage"; }
+    double last_ple_wait_ms() const { return ple_io_.last_wait_ms(); }
+    double total_ple_wait_ms() const { return ple_io_.total_wait_ms(); }
+    uint64_t total_ple_io_reads() const { return ple_io_.total_reads(); }
 
     bool has_disjoint_heads() const { return disjoint_heads_; }
 
@@ -173,9 +198,28 @@ private:
         const uint8_t* ptr = nullptr;
         size_t row_start = 0;
         size_t row_end = 0;
+        int fd = -1;
+        size_t file_offset = 0;
+#if defined(_WIN32)
+        void* win_file = nullptr;
+#endif
     };
     std::vector<NgramMmapFile> ngram_mmap_files_;
     std::vector<NgramShardView> ngram_shards_;
+
+    PleReadOp resolve_ngram_read_op(int64_t row_id, void* dst) const;
+
+    struct PendingPleDma {
+        bool active = false;
+        int num_unique = 0;
+        int seq_len = 0;
+        int16_t* d_ngram_rows_dst = nullptr;
+        int32_t* d_ngram_inv_dst = nullptr;
+        int32_t* d_ngram_heads_dst = nullptr;
+    };
+    PendingPleDma pending_ple_dma_{};
+    PleAsyncIoEngine ple_io_;
+    std::vector<PleReadOp> ple_ops_scratch_;
 
     // Pinned host staging buffers for low-latency DMA bursts
     __nv_bfloat16* h_embed_stage_ = nullptr;
@@ -199,6 +243,7 @@ private:
     bool disjoint_heads_ = false;
 
     cudaStream_t stream_dma_ = nullptr;
+    cudaEvent_t event_embed_ready_ = nullptr;
     cudaEvent_t event_dma_ready_ = nullptr;
 };
 

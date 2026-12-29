@@ -2275,9 +2275,9 @@ const float* HyperFoldEngine::forward_tokens(
             hist.data(), /*ctx_len=*/2, chunk,
             d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, /*fetch_embed=*/true);
 
-        // Wait for embed_tokens (tiny 4 KB/tok, already first in stream_dma; full sync before PLE happens after L0)
-        // Note: For M=1, embed + ngram together is 5.1 KB (~0.3 us PCIe!).
-        host_dma_.wait_dma_on_stream(stream_compute_);
+        // Wait for embed_tokens only (tiny 4 KB/tok, first on stream_dma); Layer 0 executes on GPU
+        // concurrently while async io_uring NVMe reads populate PLE rows before PLE_LAYER_IDX!
+        host_dma_.wait_embed_on_stream(stream_compute_);
 
         if (hooks && hooks->on_snap) {
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
@@ -2334,6 +2334,7 @@ const float* HyperFoldEngine::forward_tokens(
                     pend_post = nullptr;
                 }
                 prof_begin();
+                host_dma_.wait_ple_on_stream(stream_compute_);
                 launch_ple_engram_forward(
                     d_streams_, weights_.ple,
                     d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
@@ -2592,7 +2593,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
         const int num_unique = host_dma_.prefetch_tokens_async(
             hist.data(), /*ctx_len=*/2, chunk,
             d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, /*fetch_embed=*/true);
-        host_dma_.wait_dma_on_stream(stream_compute_);
+        host_dma_.wait_embed_on_stream(stream_compute_);
 
         launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, chunk, stream_compute_);
 
@@ -2608,6 +2609,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                     pend_y = nullptr;
                     pend_post = nullptr;
                 }
+                host_dma_.wait_ple_on_stream(stream_compute_);
                 launch_ple_engram_forward(
                     d_streams_, weights_.ple,
                     d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
@@ -2833,6 +2835,7 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
 
     int max_past = 0;
     bool has_extra_slot = false;
+    int64_t batch_hists[MAX_BATCH_SLOTS][3] = {};
     for (int m = 0; m < B; ++m) {
         const int s = slot_ids[m];
         if (s < 0 || s >= max_batch_slots_) {
@@ -2848,11 +2851,9 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
         if (plen > max_past) max_past = plen;
 
         const int64_t* last2 = (s == 0) ? state_.ple_last_ids : extra_slots_[s - 1].ple_last_ids;
-        int64_t hist3[3] = { last2[0], last2[1], tokens[m] };
-        host_dma_.pack_m1_token_host(
-            hist3,
-            h_batch_pkt_->embed + static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE,
-            h_batch_pkt_->ngram_rows + static_cast<size_t>(m) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
+        batch_hists[m][0] = last2[0];
+        batch_hists[m][1] = last2[1];
+        batch_hists[m][2] = tokens[m];
 
         h_batch_pkt_->past_len[m]       = plen;
         h_batch_pkt_->kv_base[m]        = s * slot_kv_cap_;
@@ -2862,6 +2863,7 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
         h_batch_pkt_->ple_conv_ptrs[m]  = (s == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[s - 1].ple_conv;
         h_batch_pkt_->idx_raw_ptrs[m]   = (s == 0) ? kv_.idx_raw                        : extra_slots_[s - 1].qsa_idx_raw;
     }
+    host_dma_.pack_multi_tokens_host(batch_hists, B, h_batch_pkt_->embed, h_batch_pkt_->ngram_rows);
     if (has_extra_slot) {
         session_prompt_.clear();
         ckpt_sys_.len = ckpt_last_.len = 0;
@@ -2933,7 +2935,7 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
     }
     const int num_unique = host_dma_.prefetch_tokens_async(
         hist.data(), 2, M, d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, true);
-    host_dma_.wait_dma_on_stream(stream_compute_);
+    host_dma_.wait_embed_on_stream(stream_compute_);
 
     launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, M, stream_compute_);
     const float* pend_y = nullptr;
@@ -2948,6 +2950,7 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
                 pend_y = nullptr;
                 pend_post = nullptr;
             }
+            host_dma_.wait_ple_on_stream(stream_compute_);
             launch_ple_engram_forward(
                 d_streams_, weights_.ple,
                 d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
@@ -3846,7 +3849,7 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
         const int num_unique = host_dma_.prefetch_spans_async(
             full_tokens, batch_starts, batch_n, SPAN_LEN,
             d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_);
-        host_dma_.wait_dma_on_stream(stream_compute_);
+        host_dma_.wait_embed_on_stream(stream_compute_);
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_span_starts, batch_starts, static_cast<size_t>(batch_n) * sizeof(int32_t),
             cudaMemcpyHostToDevice, stream_compute_));
@@ -3875,6 +3878,7 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
                     pend_y = nullptr;
                     pend_post = nullptr;
                 }
+                host_dma_.wait_ple_on_stream(stream_compute_);
                 launch_ple_engram_forward(
                     d_streams_, weights_.ple,
                     d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
@@ -4368,7 +4372,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             const int num_unique = host_dma_.prefetch_tokens_async(
                 hist.data(), /*ctx_len=*/2, sub,
                 d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, true);
-            host_dma_.wait_dma_on_stream(stream_compute_);
+            host_dma_.wait_embed_on_stream(stream_compute_);
             launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, sub, stream_compute_);
 
             const float* pend_y = nullptr;
@@ -4384,6 +4388,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                         pend_y = nullptr;
                         pend_post = nullptr;
                     }
+                    host_dma_.wait_ple_on_stream(stream_compute_);
                     launch_ple_engram_forward(
                         d_streams_, weights_.ple,
                         d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
@@ -4823,7 +4828,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             const int num_unique = host_dma_.prefetch_tokens_async(
                 hist.data(), /*ctx_len=*/2, sub,
                 d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, true);
-            host_dma_.wait_dma_on_stream(stream_compute_);
+            host_dma_.wait_embed_on_stream(stream_compute_);
             launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, sub, stream_compute_);
 
             const float* pend_y = nullptr;
@@ -4836,6 +4841,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                         launch_gated_residual_apply(d_streams_, pend_y, pend_post, sub, stream_compute_);
                         pend_y = nullptr; pend_post = nullptr;
                     }
+                    host_dma_.wait_ple_on_stream(stream_compute_);
                     launch_ple_engram_forward(
                         d_streams_, weights_.ple,
                         d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
@@ -5743,7 +5749,7 @@ void HyperFoldEngine::run_photon_trace_pair(
         }
         const int num_unique = host_dma_.prefetch_tokens_async(
             hist.data(), 2, sub, d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, true);
-        host_dma_.wait_dma_on_stream(stream_compute_);
+        host_dma_.wait_embed_on_stream(stream_compute_);
         launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, sub, stream_compute_);
 
         const float* pend_y = nullptr;
@@ -5757,6 +5763,7 @@ void HyperFoldEngine::run_photon_trace_pair(
                     launch_gated_residual_apply(d_streams_, pend_y, pend_post, sub, stream_compute_);
                     pend_y = nullptr; pend_post = nullptr;
                 }
+                host_dma_.wait_ple_on_stream(stream_compute_);
                 launch_ple_engram_forward(
                     d_streams_, weights_.ple, d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
                     state_, false, d_work_scratch_, cublas_, sub, stream_compute_);
@@ -5930,21 +5937,20 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     const bool allow_ver_graph = (M <= 6 || branch_b > 0 || graph_ver_exec_[ver_slot][M][ver_is_sparse] != nullptr);
     if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
+        int64_t ver_hists[DualSlotRecurrentState::MAX_VERIFY_TOK][3] = {};
         for (int i = 0; i < M; ++i) {
             if (branch_b > 0 && i >= branch_b) {
                 const int ld = fork_d + 1 + (i - branch_b);
-                int64_t bb_hist[3] = { tok_at_b(ld - 2), tok_at_b(ld - 1), tok_at_b(ld) };
-                host_dma_.pack_m1_token_host(
-                    bb_hist,
-                    h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
-                    h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
+                ver_hists[i][0] = tok_at_b(ld - 2);
+                ver_hists[i][1] = tok_at_b(ld - 1);
+                ver_hists[i][2] = tok_at_b(ld);
             } else {
-                host_dma_.pack_m1_token_host(
-                    hist + i,
-                    h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
-                    h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
+                ver_hists[i][0] = hist[i + 0];
+                ver_hists[i][1] = hist[i + 1];
+                ver_hists[i][2] = hist[i + 2];
             }
         }
+        host_dma_.pack_multi_tokens_host(ver_hists, M, h_ver_pkt_->embed, h_ver_pkt_->ngram_rows);
         h_ver_pkt_->past_len = past_len;
         h_ver_pkt_->branch_b_idx = branch_b_idx;
 
@@ -5983,7 +5989,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     const int num_unique = host_dma_.prefetch_tokens_async(
         hist, /*ctx_len=*/2, M,
         d_embed_stage_, d_ngram_rows_, d_ngram_inv_, d_ngram_heads_, /*fetch_embed=*/true);
-    host_dma_.wait_dma_on_stream(stream_compute_);
+    host_dma_.wait_embed_on_stream(stream_compute_);
 
     launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, M, stream_compute_);
 
@@ -6013,6 +6019,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
                 pend_y = nullptr;
                 pend_post = nullptr;
             }
+            host_dma_.wait_ple_on_stream(stream_compute_);
             launch_ple_engram_forward(
                 d_streams_, weights_.ple,
                 d_ngram_rows_, d_ngram_heads_, d_ngram_inv_, num_unique,
