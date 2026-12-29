@@ -2164,7 +2164,7 @@ static void launch_gdn_forward_impl(
     const half* conv_in  = is_batch_mode ? nullptr : (state.gdn_conv[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
     half*       conv_out = is_batch_mode ? nullptr : (state.gdn_conv[speculative_verify ? state.working : state.committed]
                          + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
-    const bool fuse_m1_conv = (M == 1 && !speculative_verify && !is_batch_mode);
+    const bool fuse_m1_conv = (M == 1 && !speculative_verify && !is_batch_mode && gdn.in_proj_qkv.bits == gdn.in_proj_z.bits);
     const bool use_fused_conv_norm =
         flags.fused_conv_norm &&
         !is_batch_mode && M >= 32 && !speculative_verify &&

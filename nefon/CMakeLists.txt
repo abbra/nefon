@@ -208,6 +208,7 @@ if(BUILD_TESTING)
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
             tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu
             tests/test_fixed_frame_kv.cu tests/test_mtp_idx_reuse.cu
+            tests/test_exl3_multi_bpw.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -344,6 +345,12 @@ if(BUILD_TESTING)
     add_executable(test_bounded_log_mass_bias tests/test_bounded_log_mass_bias.cpp)
     target_include_directories(test_bounded_log_mass_bias PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME bounded_log_mass_bias COMMAND test_bounded_log_mass_bias)
+
+    # EXL3 multi-BPW dequant + linear parity (K = 1,2,3,4,5,6,8).
+    add_executable(test_exl3_multi_bpw tests/test_exl3_multi_bpw.cu)
+    target_link_libraries(test_exl3_multi_bpw PRIVATE nefon_core)
+    add_test(NAME exl3_multi_bpw COMMAND test_exl3_multi_bpw)
+    set_tests_properties(exl3_multi_bpw PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)

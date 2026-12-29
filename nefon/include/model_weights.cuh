@@ -19,7 +19,7 @@ struct Exl3Linear {
     const half* svh = nullptr;         // [N] fp16 output Hadamard sign/scale
     int in_features = 0;
     int out_features = 0;
-    int bits = 4;                      // 4 (routed MoE / MTP) or 6 (GDN / QSA / shared / lm_head)
+    int bits = 4;                      // EXL3 bpw: 1, 2, 3, 4, 5, 6 or 8
 };
 
 struct GatedResidualWeights {
@@ -109,22 +109,31 @@ struct MoEWeights {
     SharedExpLoraWeights shared_lora;
 
     // Routed experts packed contiguously [256, ...] with zero bit-stream repacking!
-    // Stride per expert (in elements):
-    //   gate/up trellis: 128 * 32 * 64 = 262,144 uint16 (512 KiB)
-    //   down trellis:    32 * 128 * 64 = 262,144 uint16 (512 KiB)
+    // Stride per expert is *_trellis_stride below (262,144 u16 = 512 KiB at 4 bpw; scales with bits):
+    //   gate/up trellis: (2048/16) * (512/16) * 16 * bits = 65,536 * bits uint16
+    //   down trellis:    (512/16) * (2048/16) * 16 * bits = 65,536 * bits uint16
     //   gate/up suh: 2048 half, svh: 512 half
     //   down suh: 512 half, svh: 2048 half
-    const uint16_t* gate_trellis = nullptr;   // [256, 128, 32, 64]
+    const uint16_t* gate_trellis = nullptr;   // [256, 128, 32, 16 * gate_bits]
     const half* gate_suh = nullptr;           // [256, 2048]
     const half* gate_svh = nullptr;           // [256, 512]
-    const uint16_t* up_trellis = nullptr;     // [256, 128, 32, 64]
+    const uint16_t* up_trellis = nullptr;     // [256, 128, 32, 16 * up_bits]
     const half* up_suh = nullptr;             // [256, 2048]
     const half* up_svh = nullptr;             // [256, 512]
-    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 64]
+    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 16 * down_bits]
     const half* down_suh = nullptr;           // [256, 512]
     const half* down_svh = nullptr;           // [256, 2048]
 
     static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16
+
+    // Per-projection routed-expert bit widths and packed trellis strides (u16 elements).
+    // Stride = (K/16) * (N/16) * 16 * bits = 65,536 * bits = EXPERT_TRELLIS_U16_STRIDE * bits / 4.
+    int gate_bits = 4;
+    int up_bits = 4;
+    int down_bits = 4;
+    size_t gate_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+    size_t up_trellis_stride   = EXPERT_TRELLIS_U16_STRIDE;
+    size_t down_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
 };
 
 struct LayerWeights {

@@ -94,6 +94,10 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
         throw std::runtime_error("Unexpected EXL3 trellis shape for " + tkey);
     }
     w.bits = static_cast<int>(tinfo.shape[2] / 16);
+    if ((tinfo.shape[2] % 16) != 0 ||
+        (w.bits != 1 && w.bits != 2 && w.bits != 3 && w.bits != 4 && w.bits != 5 && w.bits != 6 && w.bits != 8)) {
+        throw std::runtime_error("Unsupported EXL3 bit width " + std::to_string(w.bits) + " for " + tkey);
+    }
 
     uint16_t* d_trellis = arena.alloc_typed<uint16_t>(tinfo.nbytes / 2, tkey.c_str());
     loader.copy_to_gpu(tkey, d_trellis, tinfo.nbytes, stream);
@@ -173,45 +177,66 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                        ModelConfig::SHARED_INTERMEDIATE, ModelConfig::HIDDEN_SIZE, stream);
 
     constexpr int E = ModelConfig::NUM_EXPERTS;
-    constexpr size_t TS = MoEWeights::EXPERT_TRELLIS_U16_STRIDE; // 262,144 u16 = 512 KiB
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
 
-    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
+    auto detect_family = [&](const char* proj, size_t in_f, size_t out_f, int& bits, size_t& stride) {
+        const std::string ep0 = prefix + ".experts.0." + proj + ".trellis";
+        const auto& info0 = loader.get_info(ep0);
+        if (info0.shape.size() != 3 || info0.shape[0] != static_cast<int64_t>(in_f / 16) ||
+            info0.shape[1] != static_cast<int64_t>(out_f / 16) || (info0.shape[2] % 16) != 0) {
+            throw std::runtime_error("Unexpected routed EXL3 trellis shape for " + ep0);
+        }
+        bits = static_cast<int>(info0.shape[2] / 16);
+        if (bits != 1 && bits != 2 && bits != 3 && bits != 4 && bits != 5 && bits != 6 && bits != 8) {
+            throw std::runtime_error("Unsupported routed EXL3 bit width " + std::to_string(bits) + " for " + ep0);
+        }
+        stride = static_cast<size_t>(info0.nbytes / sizeof(uint16_t));
+    };
+    detect_family("gate_proj", H, I, moe.gate_bits, moe.gate_trellis_stride);
+    detect_family("up_proj",   H, I, moe.up_bits,   moe.up_trellis_stride);
+    detect_family("down_proj", I, H, moe.down_bits, moe.down_trellis_stride);
+    // The grouped gate+up kernel decodes both projections with one BITS template parameter.
+    if (moe.gate_bits != moe.up_bits) {
+        throw std::runtime_error("Routed gate/up experts must share a bit width (gate=" +
+                                 std::to_string(moe.gate_bits) + ", up=" + std::to_string(moe.up_bits) + ")");
+    }
+
+    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
     half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.up.trellis");
+    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
     half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
     half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.down.trellis");
+    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
     half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
     half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
     // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-    std::vector<uint16_t> h_tr(E * TS);
-    std::vector<half> h_h(E * H);
-    std::vector<half> h_i(E * I);
-
-    auto load_family = [&](const char* proj, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+    auto load_family = [&](const char* proj, size_t ts, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+        std::vector<uint16_t> h_tr(E * ts);
         std::vector<half> hb1(E * s1_dim);
         std::vector<half> hb2(E * s2_dim);
         for (int e = 0; e < E; ++e) {
             std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
-            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * TS, TS * 2);
+            if (loader.get_info(ep + ".trellis").nbytes != ts * sizeof(uint16_t)) {
+                throw std::runtime_error("Heterogeneous per-expert EXL3 bit widths are not supported: " + ep);
+            }
+            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * ts, ts * sizeof(uint16_t));
             loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
             loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * TS * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * ts * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    load_family("gate_proj", g_tr, g_su, g_sv, H, I);
-    load_family("up_proj",   u_tr, u_su, u_sv, H, I);
-    load_family("down_proj", d_tr, d_su, d_sv, I, H);
+    load_family("gate_proj", moe.gate_trellis_stride, g_tr, g_su, g_sv, H, I);
+    load_family("up_proj",   moe.up_trellis_stride,   u_tr, u_su, u_sv, H, I);
+    load_family("down_proj", moe.down_trellis_stride, d_tr, d_su, d_sv, I, H);
 
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
