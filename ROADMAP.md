@@ -7,7 +7,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 
 | Issue | Priority | Baseline Status (`v0.4.13`) | Area / Labels | Title |
 | :--- | :---: | :---: | :--- | :--- |
-| [#24](https://github.com/catonooka/nefon/issues/24) | **P0** | PARTIAL in `v0.4.13` | `enhancement`, `photon`, `accuracy` | feat(photon): Implement Exact-Tail and Entropy-Gated PHOTON compression (dynamic 1:1 / 4:1 / 8:1 ratios) |
+| [#24](https://github.com/catonooka/nefon/issues/24) | **P0** | DONE (`v0.7.14`, [PR #124](https://github.com/catonooka/nefon/pull/124)) | `enhancement`, `photon`, `accuracy` | feat(photon): Implement Exact-Tail and Entropy-Gated PHOTON compression (dynamic 1:1 / 4:1 / 8:1 ratios) |
 | [#25](https://github.com/catonooka/nefon/issues/25) | **P1** | TODO in `v0.4.13` | `enhancement`, `photon`, `tooling` | feat(photon): Add on-device CLI self-calibration tool for checkpoint-specific `.hfp` adapters |
 | [#26](https://github.com/catonooka/nefon/issues/26) | **P0** | DONE (`PR #120`) | `enhancement`, `kernels`, `quantization` | feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints |
 | [#27](https://github.com/catonooka/nefon/issues/27) | **P0** | 90% DONE in `v0.4.13` | `performance`, `rocm`, `kernels` | perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity |
@@ -25,7 +25,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 
 ## 1. PHOTON Prefill & Long-Context Fidelity
 
-- [ ] **[#24](https://github.com/catonooka/nefon/issues/24) — [P0] feat(photon): Implement Exact-Tail and Entropy-Gated PHOTON compression (dynamic 1:1 / 4:1 / 8:1 ratios)** *(PARTIAL in `v0.4.13`)*
+- [x] **[#24](https://github.com/catonooka/nefon/issues/24) — [P0] feat(photon): Implement Exact-Tail and Entropy-Gated PHOTON compression (dynamic 1:1 / 4:1 / 8:1 ratios)** *(DONE in `v0.7.14`, [PR #124](https://github.com/catonooka/nefon/pull/124))*
   - **Labels:** `P0`, `enhancement`, `photon`, `accuracy`
   - **Target:** Retain **>= 98%** variable-name and line-number accuracy vs. uncompressed lossless baseline on **LongCodeBench 128K** while sustaining **> 5,500 tok/s** cold prefill on a single 24 GB GPU.
 - [ ] **[#25](https://github.com/catonooka/nefon/issues/25) — [P1] feat(photon): Add on-device CLI self-calibration tool for checkpoint-specific `.hfp` adapters** *(TODO in `v0.4.13`)*
