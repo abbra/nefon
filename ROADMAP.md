@@ -9,7 +9,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | :--- | :---: | :---: | :--- | :--- |
 | [#24](https://github.com/catonooka/nefon/issues/24) | **P0** | PARTIAL in `v0.4.13` | `enhancement`, `photon`, `accuracy` | feat(photon): Implement Exact-Tail and Entropy-Gated PHOTON compression (dynamic 1:1 / 4:1 / 8:1 ratios) |
 | [#25](https://github.com/catonooka/nefon/issues/25) | **P1** | TODO in `v0.4.13` | `enhancement`, `photon`, `tooling` | feat(photon): Add on-device CLI self-calibration tool for checkpoint-specific `.hfp` adapters |
-| [#26](https://github.com/catonooka/nefon/issues/26) | **P0** | PARTIAL in `v0.4.13` | `enhancement`, `kernels`, `quantization` | feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints |
+| [#26](https://github.com/catonooka/nefon/issues/26) | **P0** | DONE (`PR #120`) | `enhancement`, `kernels`, `quantization` | feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints |
 | [#27](https://github.com/catonooka/nefon/issues/27) | **P0** | 90% DONE in `v0.4.13` | `performance`, `rocm`, `kernels` | perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity |
 | [#28](https://github.com/catonooka/nefon/issues/28) | **P1** | DONE (`PR #118`) | `performance`, `kernels` | perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage |
 | [#29](https://github.com/catonooka/nefon/issues/29) | **P0** | DONE (`PR #119`) | `performance`, `cuda`, `rocm` | perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics |
@@ -34,7 +34,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 
 ## 2. EXL3 Kernels, ROCm/HIP & Graph Execution
 
-- [ ] **[#26](https://github.com/catonooka/nefon/issues/26) — [P0] feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints** *(PARTIAL in `v0.4.13`)*
+- [x] **[#26](https://github.com/catonooka/nefon/issues/26) — [P0] feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints** *(DONE via PR #120)*
   - **Labels:** `P0`, `enhancement`, `kernels`, `quantization`
   - **Target:** Load community `mul1` mixed-bit quants (such as `5.12 bpw` mixed builds and `3.5 bpw`-expert builds) natively with lower KLD than MCG at equal VRAM footprint and **+10–15%** single-stream decode throughput when routed experts use lower bpw.
 - [ ] **[#27](https://github.com/catonooka/nefon/issues/27) — [P0] perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity** *(90% DONE in `v0.4.13`)*
