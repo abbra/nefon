@@ -861,75 +861,79 @@ void test_multiuser_and_l3_spill(int device) {
 
         // 7c. L3 Cold Disk Spillover + bit-exact restore + restart persistence
         const std::string spill_dir = (std::filesystem::temp_directory_path() / ("test_nefon_l3_spill_" + std::to_string(getpid()))).string();
-        PrefixRingCache ring_l3;
-        ring_l3.init(mem.p, ring_bytes);
-        check(ring_l3.init_disk_spill(spill_dir, 1ULL << 30), "L3 disk spill initialized");
+        {
+            PrefixRingCache ring_l3;
+            ring_l3.init(mem.p, ring_bytes);
+            check(ring_l3.init_disk_spill(spill_dir, 1ULL << 30), "L3 disk spill initialized");
 
-        // Capture userA (4 blocks) and promote to protected via lookup
-        upload_kv_pattern(g, e);
-        for (int b = 1; b <= 4; ++b) {
-            upload_state(g, b * BLOCK, 300 + b, 400 + b);
-            ring_l3.capture_boundary(b == 1 ? Hash128{} : hash_after(userA, b - 1),
-                                     hash_after(userA, b), b * BLOCK, g.st, g.kv, g.scratch, g.compute,
-                                     /*comp_start=*/BLOCK, /*comp_end=*/3 * BLOCK,
-                                     /*pin=*/false, /*supersede_parent_state=*/true,
-                                     (b == 2) ? partial_mask.data() : nullptr);
+            // Capture userA (4 blocks) and promote to protected via lookup
+            upload_kv_pattern(g, e);
+            for (int b = 1; b <= 4; ++b) {
+                upload_state(g, b * BLOCK, 300 + b, 400 + b);
+                ring_l3.capture_boundary(b == 1 ? Hash128{} : hash_after(userA, b - 1),
+                                         hash_after(userA, b), b * BLOCK, g.st, g.kv, g.scratch, g.compute,
+                                         /*comp_start=*/BLOCK, /*comp_end=*/3 * BLOCK,
+                                         /*pin=*/false, /*supersede_parent_state=*/true,
+                                         (b == 2) ? partial_mask.data() : nullptr);
+            }
+            ring_l3.update_kv_chunk_exact(hash_after(userA, 2), 2 * BLOCK, g.kv, expanded_mask.data(), g.scratch, g.compute);
+            ring_l3.mark_leaf_exact_mask_live(hash_after(userA, 4));
+            g.sync();
+
+            Hash128 h_before{};
+            check(ring_l3.lookup_longest_prefix(userA.data(), 5 * BLOCK, h_before) == 4 * BLOCK,
+                  "L3 setup: userA protected (4 blocks)");
+
+            // Flood L2 with another protected userB (16 blocks -> completely evicts userA from 15-slot L2!)
+            const auto userB = make_tokens(18 * BLOCK + 100, 303);
+            for (int b = 1; b <= 16; ++b) {
+                upload_state(g, b * BLOCK, 500 + b, 600 + b);
+                ring_l3.capture_boundary(b == 1 ? Hash128{} : hash_after(userB, b - 1),
+                                         hash_after(userB, b), b * BLOCK, g.st, g.kv, g.scratch, g.compute,
+                                         0, 0, false, /*supersede_parent_state=*/true);
+                Hash128 tmp{};
+                ring_l3.lookup_longest_prefix(userB.data(), b * BLOCK + 10, tmp);
+            }
+            g.sync();
+            ring_l3.flush_disk_spill();
+
+            check(ring_l3.disk_spill().l3_spills() > 0, "L3 spill: evicted protected chunks/state written to disk");
+
+            // Restore userA transparently through L3 -> L2 promotion and verify bit-exact KV + state + exact_mask!
+            wipe(g);
+            Hash128 h_after{};
+            check(ring_l3.lookup_longest_prefix(userA.data(), 5 * BLOCK, h_after) == 4 * BLOCK,
+                  "L3 lookup: evicted userA still found via L3 index");
+            PrefixRingCache::LeafInfo info{};
+            std::vector<uint8_t> out_mask;
+            const int got = ring_l3.restore_prefix(h_after, g.st, g.kv, g.scratch, g.dma, g.compute, &info, &out_mask);
+            check(got == 4 * BLOCK, "L3 restore: returns 8,192 tokens");
+            check(ring_l3.disk_spill().l3_kv_hits() > 0, "L3 telemetry: l3_kv_hits incremented");
+            check(verify_kv(g, e, 4 * BLOCK) == 0, "L3 restore: KV [0 .. 8,192) bit-exact after disk round-trip");
+            check(verify_state(g, 4 * BLOCK, 304, 404) == 0, "L3 restore: recurrent state bit-exact after disk round-trip");
+            check(info.kv_has_exact_mask && info.comp_start == BLOCK && info.comp_end == 3 * BLOCK,
+                  "L3 restore: LeafInfo preserves kv_has_exact_mask and comp range");
+            bool mask_ok = (out_mask.size() == 4 * PrefixRingCache::BLOCK_IDX_BLKS);
+            for (int i = 0; mask_ok && i < 128; ++i) {
+                mask_ok = (out_mask[PrefixRingCache::BLOCK_IDX_BLKS + static_cast<size_t>(i)] == 1u);
+            }
+            for (int i = 128; mask_ok && i < PrefixRingCache::BLOCK_IDX_BLKS; ++i) {
+                mask_ok = (out_mask[PrefixRingCache::BLOCK_IDX_BLKS + static_cast<size_t>(i)] == 0u);
+            }
+            check(mask_ok, "L3 restore: stitched 64-byte per-chunk exact_mask matches unioned write-back bits");
+
+            // 7d. Restart persistence: graceful shutdown spills remaining live L2 leaves to disk
+            //     and releases the exclusive spill_dir lock before the restarted process remounts it.
+            ring_l3.spill_all_live_to_disk();
         }
-        ring_l3.update_kv_chunk_exact(hash_after(userA, 2), 2 * BLOCK, g.kv, expanded_mask.data(), g.scratch, g.compute);
-        ring_l3.mark_leaf_exact_mask_live(hash_after(userA, 4));
-        g.sync();
-
-        Hash128 h_before{};
-        check(ring_l3.lookup_longest_prefix(userA.data(), 5 * BLOCK, h_before) == 4 * BLOCK,
-              "L3 setup: userA protected (4 blocks)");
-
-        // Flood L2 with another protected userB (16 blocks -> completely evicts userA from 15-slot L2!)
-        const auto userB = make_tokens(18 * BLOCK + 100, 303);
-        for (int b = 1; b <= 16; ++b) {
-            upload_state(g, b * BLOCK, 500 + b, 600 + b);
-            ring_l3.capture_boundary(b == 1 ? Hash128{} : hash_after(userB, b - 1),
-                                     hash_after(userB, b), b * BLOCK, g.st, g.kv, g.scratch, g.compute,
-                                     0, 0, false, /*supersede_parent_state=*/true);
-            Hash128 tmp{};
-            ring_l3.lookup_longest_prefix(userB.data(), b * BLOCK + 10, tmp);
-        }
-        g.sync();
-        ring_l3.flush_disk_spill();
-
-        check(ring_l3.disk_spill().l3_spills() > 0, "L3 spill: evicted protected chunks/state written to disk");
-
-        // Restore userA transparently through L3 -> L2 promotion and verify bit-exact KV + state + exact_mask!
-        wipe(g);
-        Hash128 h_after{};
-        check(ring_l3.lookup_longest_prefix(userA.data(), 5 * BLOCK, h_after) == 4 * BLOCK,
-              "L3 lookup: evicted userA still found via L3 index");
-        PrefixRingCache::LeafInfo info{};
-        std::vector<uint8_t> out_mask;
-        const int got = ring_l3.restore_prefix(h_after, g.st, g.kv, g.scratch, g.dma, g.compute, &info, &out_mask);
-        check(got == 4 * BLOCK, "L3 restore: returns 8,192 tokens");
-        check(ring_l3.disk_spill().l3_kv_hits() > 0, "L3 telemetry: l3_kv_hits incremented");
-        check(verify_kv(g, e, 4 * BLOCK) == 0, "L3 restore: KV [0 .. 8,192) bit-exact after disk round-trip");
-        check(verify_state(g, 4 * BLOCK, 304, 404) == 0, "L3 restore: recurrent state bit-exact after disk round-trip");
-        check(info.kv_has_exact_mask && info.comp_start == BLOCK && info.comp_end == 3 * BLOCK,
-              "L3 restore: LeafInfo preserves kv_has_exact_mask and comp range");
-        bool mask_ok = (out_mask.size() == 4 * PrefixRingCache::BLOCK_IDX_BLKS);
-        for (int i = 0; mask_ok && i < 128; ++i) {
-            mask_ok = (out_mask[PrefixRingCache::BLOCK_IDX_BLKS + static_cast<size_t>(i)] == 1u);
-        }
-        for (int i = 128; mask_ok && i < PrefixRingCache::BLOCK_IDX_BLKS; ++i) {
-            mask_ok = (out_mask[PrefixRingCache::BLOCK_IDX_BLKS + static_cast<size_t>(i)] == 0u);
-        }
-        check(mask_ok, "L3 restore: stitched 64-byte per-chunk exact_mask matches unioned write-back bits");
-
-        // 7d. Restart persistence: graceful shutdown spills remaining live L2 leaves to disk,
-        //     then a brand new PrefixRingCache mounting the same spill_dir recovers userA!
-        ring_l3.spill_all_live_to_disk();
         {
             PrefixRingCache ring_restarted;
             ring_restarted.init(mem.p, ring_bytes);
             check(ring_restarted.init_disk_spill(spill_dir, 1ULL << 30), "L3 restart: remounted spill dir");
             wipe(g);
             Hash128 h_re{};
+            PrefixRingCache::LeafInfo info{};
+            std::vector<uint8_t> out_mask;
             check(ring_restarted.lookup_longest_prefix(userA.data(), 5 * BLOCK, h_re) == 4 * BLOCK,
                   "L3 restart: cold ring recovers evicted userA from disk headers");
             const int got2 = ring_restarted.restore_prefix(h_re, g.st, g.kv, g.scratch, g.dma, g.compute, &info, &out_mask);

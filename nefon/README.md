@@ -1,6 +1,6 @@
 # Nefon (`nefon-serve`)
 
-Standalone C++20 inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
+Standalone C++20 inference server for **Qwen4-35B-A3B**, **Muse-Glimmer-1.5-30B**, **Inkling-2-Mini**, and **Qwen3.8-Flash-Next 176B** on a single 24 GB+ GPU (NVIDIA CUDA or AMD ROCm/HIP), plus **DeepSeek-V4.1-Flash-1214 (543B MoE EXL3 v3, TP=4)** on 4× 24 GB NVIDIA GPUs. Zero Python at runtime.
 
 Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
 
@@ -26,6 +26,16 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthrop
      --local-dir ./models/nefon-adapters
    ```
    Both adapters are **optional** and can be enabled independently (`--photon`, `--dfly2`).
+
+3. **DeepSeek-V4.1-Flash-1214 Antigravity v6 (All-in-One ~389 GiB, 4× 24 GB CUDA GPUs, `TP=4`)**:
+   - Hugging Face: [catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6](https://huggingface.co/catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6)
+   - Bundles all `41` frozen EXL3 v3 `2.9 bpw` base shards (credit: [Mia-AiLab](https://huggingface.co/Mia-AiLab)), both FP8 Engram tables in `engram/` (credit: [DeepSeek AI](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)), permanent L20–L39 `000_weight_edits.safetensors`, zero-loss 4-Head LoRA-MoE (`001_core_v6_champion_moe4.safetensors`), Vision Aligner v6 (`003_vision_v6_champion.safetensors`, `0 MiB` static VRAM), Runtime Unbound Switch (`002_unbound_svd_v1.safetensors`, `0.59 MiB`), bilingual hot-expert profile, and 1-command `scripts/launch_nefon_v6.sh`.
+   ```bash
+   hf download catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6 \
+     --local-dir ./models/dsv41-antigravity-v6
+   NEFON_BIN=./build/nefon-serve bash ./models/dsv41-antigravity-v6/scripts/launch_nefon_v6.sh
+   ```
+   Toggle **Runtime Unbound (Uncensored)** per request via model alias `deepseek-v4.1-flash-unbound`, JSON `"uncensored": true` / `"unbound_alpha": 0.0..2.0`, or HTTP header `x-nefon-unbound: on|off` (bit-exact `0%` drift when OFF; see [4× RTX 3090 Report](../reports/dsv41-antigravity-v6-4x3090/README.md)).
 
 ## Requirements
 
@@ -124,7 +134,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--lora <dir>` | *(off)* | Optional Hugging Face PEFT QSA LoRA / rsLoRA adapter directory (`F32`/`F16`/`BF16`, rank `1..128`) |
 | `--lora-scale <float>` | `1.0` | Scaling multiplier for `--lora` (range `[0.0, 8.0]`) |
 | `--kv-cache <mode>` | `int8` | QSA KV cache format: `int8`, `kvarn-k4v2` (4-bit K / 2-bit V), or `kvarn-k4v4` (4-bit K / 4-bit V) |
-| `--max-batch <1..8>` | `1` | Enable continuous batching with up to `8` concurrent decode slots |
+| `--max-batch <1..32>` | `1` | Enable continuous batching (up to `16` concurrent slots on `dsv41`, up to `8` on single-GPU engines) |
 | `--moe-ram-gib <GiB>` | *(auto)* | Host RAM budget for 3-tier VRAM/RAM/NVMe MoE expert offload (`qwen4exp` 176B GGUF) |
 | `--draft-model <path.gguf>` | *(off)* | Optional GGUF speculative draft model for `qwen4exp` |
 | `--mmproj <path.gguf>` | *(off)* | Optional Vision multimodal projector GGUF (`qwen4exp`) |
@@ -230,6 +240,7 @@ Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_ena
 
 | Machine | Build | Model that fits | Best Recorded Speeds |
 | :--- | :--- | :--- | :--- |
+| NVIDIA 4× 24 GB (4× RTX 3090, `sm_86`, `TP=4`) | CUDA | **DeepSeek-V4.1-Flash-1214 Antigravity v6** (543B EXL3 `2.9 bpw` + 4-Head LoRA-MoE + Vision v6 + Runtime Unbound `0.59 MiB`, `262K–500K` FP4 KV, `--max-batch 16`) | **76.73/100** 10-Gate (`0%` loops, `5/6` Harbor Docker); **53.4 tok/s** lossless EN/VI prose, **60.8 tok/s** thinking, **95.9 tok/s** 4×35K DSML swarm, **1,804 tok/s** prefill ([report](../reports/dsv41-antigravity-v6-4x3090/README.md)) |
 | AMD 24 GB (RX 7900 XTX, `gfx1100`, 96 CUs) | HIP | Qwen4-35B-A3B, Inkling-2-Mini EXL3, or Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`) + PHOTON + KVarN + DFlash-2/MTP/D-Spark + `--lora` + `--max-batch 1..8` | Qwen4: **19,845 tok/s** PHOTON (142K), **6,895.5 tok/s** lossless (255K), **265.8 tok/s** MTP/LoRA decode, **555 tok/s** B=8 GPU; 176B GGUF: **10,300 tok/s** PHOTON, **75–123 tok/s** decode; Inkling-2: **12,390 tok/s** PHOTON, **191.5 tok/s** tree decode |
 | NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
 | NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
@@ -260,6 +271,7 @@ With session resume on, a small unrelated request (title generation, prediction;
 - `POST /v1/chat/completions` — OpenAI Chat Completions API (streaming SSE and non-streaming, `reasoning_effort` / `enable_thinking`, function `tools`)
 - `POST /v1/messages` — Native Anthropic Messages API (streaming SSE `thinking` / `text` / `tool_use` blocks and non-streaming JSON)
 - `POST /v1/messages/count_tokens` — Exact token counter for Anthropic Messages requests
+- `GET /admin/sidecar_status` · `POST /admin/reload_sidecar` · `POST /admin/tune_perf` (`dsv41`) — Inspect, zero-downtime hot-reload (`<350 ms`), or tune Core/Vision/Unbound sidecars & MoE promotion live
 
 ### OpenAI example
 
@@ -317,7 +329,15 @@ This engine builds on and references the work of the following projects, papers,
   - [nlohmann/json](https://github.com/nlohmann/json) v3.11.3 by Niels Lohmann (MIT License, vendored in `third_party/json.hpp`)
   - [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) specification (prefix cache hashing)
   - [PCRE2](https://github.com/PCRE2Project/pcre2) (`libpcre2-8`, linked dynamically for UTF-8 pre-tokenization)
-- **Model Weights** — Abliterated EXL3 4.0bpw target build published at [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw).
+- **DeepSeek AI** — DeepSeek-V4.1-Flash-1214 architecture, base weights, FP8 Engram tables, MLA/DSA sparse attention, and DSML tool-calling format.
+- **[Mia-AiLab](https://huggingface.co/Mia-AiLab)** — Base `EXL3 v3 2.9 bpw` (`mul1`, `cal_v3.1`) quantization of DeepSeek-V4.1-Flash-1214 upon which Antigravity v6 is built.
+- **Model Weights** — Published on Hugging Face at [catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6](https://huggingface.co/catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6) and [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw).
+
+## Documentation & Operations Guides
+
+- [Recipes & Presets](docs/RECIPES.md) — ready-to-run `--preset`, `--save-preset`, `--config`, and 3-tier memory offload recipes.
+- [Client Integration](docs/CLIENTS.md) — OpenAI, Anthropic Messages, Continue, OpenCode, and `smoke_clients.py`.
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — `--doctor`, `--dry-run`, `--inspect-model`, OOM/KV-cache diagnostics, and `systemd` service setup.
 
 ## License
 

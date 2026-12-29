@@ -3,7 +3,12 @@
 #include "dsv41_engine.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_vision.cuh"
+#include "dsv41_dsml_drafter.hpp"
+#include "constrained_grammar.hpp"
+#include "http_common.hpp"
 #include "http_server.hpp"
+#include "prefix_telemetry.hpp"
+#include "web_ui.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -47,11 +52,25 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> busy_{false};
     std::atomic<uint64_t> total_requests_{0};
+    std::atomic<uint64_t> total_completed_{0};
+    std::atomic<uint64_t> total_errors_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_cached_tokens_{0};
     std::atomic<uint64_t> total_output_tokens_{0};
+    std::atomic<uint64_t> total_decode_tokens_{0};
     std::atomic<uint64_t> total_spec_steps_{0};
     std::atomic<uint64_t> total_spec_accepted_{0};
+    std::atomic<uint64_t> total_prefill_us_{0};
+    std::atomic<uint64_t> total_decode_us_{0};
+    std::atomic<uint64_t> queue_depth_{0};
+    LiveTelemetry telemetry_;
+    PrefixHitTelemetry prefix_telemetry_;
+    http_common::LogRingBuffer log_ring_{128};
+    std::mutex grammar_vocab_mtx_;
+    std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;
+    std::shared_ptr<const GrammarVocabIndex> get_grammar_vocab();
+    void record_completed_request(uint64_t req_id, const char* api, size_t prompt_toks,
+                                  const Dsv41GenResult& r, const std::string& finish_reason, bool stream);
     struct VisionCacheKey {
         uint64_t hash = 0;
         std::string src;
@@ -69,6 +88,8 @@ private:
         std::shared_ptr<const Dsv41EncodedImage> img;
         size_t bytes = 0;
     };
+    std::mutex vision_init_mtx_;
+    std::mutex vision_gpu_mtx_[4];
     std::mutex vision_cache_mtx_;
     std::list<VisionCacheEntry> vision_lru_;
     std::unordered_map<VisionCacheKey, std::list<VisionCacheEntry>::iterator, VisionCacheKeyHash> vision_index_;
@@ -101,11 +122,17 @@ private:
     int exclusive_waiters_ = 0;
     std::atomic<bool> yield_flag_{false};
     std::atomic<int> active_batch_{0};
+    std::atomic<bool> dspark_tree_enabled_{false};
+    std::atomic<int> tree_max_nodes_{8};
     void start_batch_loop();
     void stop_batch_loop();
     void batch_loop();
     void acquire_exclusive();
     void release_exclusive();
+    std::mutex dsml_cache_mtx_;
+    std::unordered_map<uint64_t, std::shared_ptr<const DsmlTrieDrafter>> dsml_trie_cache_;
+    std::shared_ptr<const DsmlTrieDrafter> get_or_compile_dsml_trie(const std::string& tools_json);
+
     Dsv41GenResult execute_generation(
         const std::vector<int32_t>& prompt_ids,
         Dsv41GenParams params,

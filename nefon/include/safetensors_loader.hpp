@@ -71,11 +71,15 @@ private:
     };
 
     void add_file(const std::string& path);
+    void init_stage();
 
     std::vector<MappedFile> files_;
     std::unordered_map<std::string, TensorInfo> tensors_;
-    mutable void* h_stage_ = nullptr;
-    static constexpr size_t STAGE_BYTES = 32ULL << 20; // 32 MiB pinned bounce buffer
+    void* h_stage_[2] = {nullptr, nullptr};
+    cudaEvent_t stage_ev_[2] = {nullptr, nullptr};
+    mutable bool stage_ev_armed_[2] = {false, false};
+    mutable int stage_idx_ = 0;
+    static constexpr size_t STAGE_BYTES = 32ULL << 20; // 32 MiB pinned bounce buffer (x2 double-buffered)
 };
 
 } // namespace hf

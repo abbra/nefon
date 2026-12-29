@@ -110,6 +110,18 @@ public:
     PrefixDiskSpill& disk_spill() { return spill_; }
     const PrefixDiskSpill& disk_spill() const { return spill_; }
 
+    // CacheScout helpers: host-RAM ring warm-up from L3 disk spill (pure CPU + disk I/O,
+    // never touches GPU memory/streams). `has_resident_kv` / `install_prefetched_kv_chunk`
+    // require serialization with ring users; the async engine path runs them under its gate.
+    bool has_resident_kv(const Hash128& hash) const;
+    bool install_prefetched_kv_chunk(const Hash128& hash, const uint8_t* payload,
+                                     const PrefixDiskSpill::KvDiskMeta& meta);
+    size_t prefetch_blocks_from_disk(const int64_t* tokens, int total_len,
+                                     const std::atomic<bool>* stop = nullptr);
+    uint64_t prefetch_warmed_chunks() const {
+        return prefetch_warmed_chunks_.load(std::memory_order_relaxed);
+    }
+
     // Pin a boundary (both its KV chunk and state slot, if live) so routine eviction
     // does not drop system/tools prefixes or PHOTON front anchors (capped at <=20% KV / <=25% state).
     void pin_boundary(const Hash128& boundary_hash);
@@ -188,7 +200,9 @@ public:
         LeafInfo* out_info = nullptr,
         std::vector<uint8_t>* out_exact_blk_mask = nullptr,
         bool skip_state_copy = false,
-        Tier2ColdKvPool* tier2 = nullptr
+        Tier2ColdKvPool* tier2 = nullptr,
+        int tok_base_offset = 0,
+        int kv_slot_id = 0
     ) const;
 
     // KV chunks (L2 DRAM or L3) served by the last restore_prefix() call.
@@ -218,7 +232,9 @@ public:
         bool pin = false,
         bool supersede_parent_state = false,
         const uint8_t* chunk_exact_blk_mask_512 = nullptr,
-        const Tier2ColdKvPool* tier2 = nullptr
+        const Tier2ColdKvPool* tier2 = nullptr,
+        int tok_base_offset = 0,
+        int kv_slot_id = 0
     );
 
     // Capture ONLY the 22.5 MiB QSA KV chunk at `[prefix_len - 2048 .. prefix_len - 1]`
@@ -321,6 +337,7 @@ private:
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
     mutable uint64_t dram_chunk_hits_ = 0;
+    mutable std::atomic<uint64_t> prefetch_warmed_chunks_{0};
 
     kvarn::KVarNMode kv_mode_ = kvarn::KVarNMode::OFF;
     size_t kv_chunk_bytes_ = KV_CHUNK_BYTES;
@@ -370,7 +387,9 @@ void gdn_state_i8_to_fp32_kernel(const int8_t* __restrict__ src_i8,
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a
 // contiguous GPU staging buffer of PrefixRingCache::KV_CHUNK_BYTES (all 10 layers, K/V int8 + scales + idx pool).
-void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream);
-void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream);
+void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream,
+                   int tok_base_offset = 0, int kv_slot_id = 0);
+void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream,
+                     int tok_base_offset = 0, int kv_slot_id = 0);
 
 } // namespace hf

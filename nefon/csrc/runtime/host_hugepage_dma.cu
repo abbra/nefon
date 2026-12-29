@@ -177,7 +177,12 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     int low_prio = 0, high_prio = 0;
     HF_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio));
     HF_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_dma_, cudaStreamNonBlocking, high_prio));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&event_embed_ready_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&event_dma_ready_, cudaEventDisableTiming));
+    pending_ple_dma_ = {};
+    if (mmap_ngram_ && ple_io_uring_enabled()) {
+        ple_io_.init();
+    }
 
     // 1. 9.84 GiB EXL3-4bpw ngram_embedding table (skipped when --mmap-ngram streams directly from SSD!)
     if (!mmap_ngram_) {
@@ -231,6 +236,8 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
 }
 
 void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDesc>& shards) {
+    (void)ple_io_.wait_async();
+    pending_ple_dma_ = {};
     for (auto& f : ngram_mmap_files_) {
 #if defined(_WIN32)
         hf::win::FileMap fm;
@@ -288,6 +295,9 @@ void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDe
                 throw std::runtime_error("HostHugePageDma: mmap failed for " + s.path);
             }
             madvise(addr, fsize, MADV_RANDOM);
+#if defined(POSIX_FADV_RANDOM)
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
             fidx = ngram_mmap_files_.size();
             ngram_mmap_files_.push_back({fd, addr, fsize});
             path_to_idx.emplace(s.path, fidx);
@@ -301,16 +311,45 @@ void HostHugePageDma::mount_mmap_ngram_shards(const std::vector<NgramMmapShardDe
         }
         const size_t n_rows = s.nbytes / ModelConfig::PLE_ROW_BYTES;
         NgramShardView view{};
-        view.ptr       = static_cast<const uint8_t*>(mf.addr) + s.file_offset;
-        view.row_start = row_cursor;
-        view.row_end   = row_cursor + n_rows;
+        view.ptr         = static_cast<const uint8_t*>(mf.addr) + s.file_offset;
+        view.row_start   = row_cursor;
+        view.row_end     = row_cursor + n_rows;
+        view.fd          = mf.fd;
+        view.file_offset = s.file_offset;
+#if defined(_WIN32)
+        view.win_file    = mf.win_file;
+#endif
         ngram_shards_.push_back(view);
         row_cursor  += n_rows;
         total_bytes += s.nbytes;
     }
+    if (ple_io_uring_enabled() && !ple_io_.initialized()) {
+        ple_io_.init();
+    }
     std::fprintf(stderr,
-                 "[Loader] Mounted %zu EXL3-4bpw ngram shards (%.2f GiB) via SSD mmap (0 GiB pinned RAM)\n",
-                 ngram_shards_.size(), double(total_bytes) / double(1ULL << 30));
+                 "[Loader] Mounted %zu EXL3-4bpw ngram shards (%.2f GiB) via SSD mmap + %s (0 GiB pinned RAM)\n",
+                 ngram_shards_.size(), double(total_bytes) / double(1ULL << 30), ple_io_backend());
+}
+
+PleReadOp HostHugePageDma::resolve_ngram_read_op(int64_t row_id, void* dst) const {
+    if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
+    const size_t r = static_cast<size_t>(row_id);
+    size_t lo = 0, hi = ngram_shards_.size();
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (ngram_shards_[mid].row_end <= r) lo = mid + 1;
+        else hi = mid;
+    }
+    const auto& sh = ngram_shards_[(lo < ngram_shards_.size()) ? lo : 0];
+    PleReadOp op{};
+    op.fd = sh.fd;
+#if defined(_WIN32)
+    op.win_file = sh.win_file;
+#endif
+    op.offset = static_cast<uint64_t>(sh.file_offset + (r - sh.row_start) * ModelConfig::PLE_ROW_BYTES);
+    op.dst = dst;
+    op.len = ModelConfig::PLE_ROW_BYTES;
+    return op;
 }
 
 const int16_t* HostHugePageDma::ngram_row_ptr(int64_t row_id) const {
@@ -333,6 +372,9 @@ const int16_t* HostHugePageDma::ngram_row_ptr(int64_t row_id) const {
 }
 
 void HostHugePageDma::release() {
+    ple_io_.shutdown();
+    pending_ple_dma_ = {};
+    ple_ops_scratch_.clear();
     if (h_embed_stage_) { cudaFreeHost(h_embed_stage_); h_embed_stage_ = nullptr; }
     if (h_ngram_stage_) { cudaFreeHost(h_ngram_stage_); h_ngram_stage_ = nullptr; }
     if (h_ngram_inv_stage_) { cudaFreeHost(h_ngram_inv_stage_); h_ngram_inv_stage_ = nullptr; }
@@ -361,6 +403,7 @@ void HostHugePageDma::release() {
     free_hugepage(embed_region_);
     free_hugepage(ngram_region_);
 
+    if (event_embed_ready_) { cudaEventDestroy(event_embed_ready_); event_embed_ready_ = nullptr; }
     if (event_dma_ready_) { cudaEventDestroy(event_dma_ready_); event_dma_ready_ = nullptr; }
     if (stream_dma_) { cudaStreamDestroy(stream_dma_); stream_dma_ = nullptr; }
 }
@@ -504,6 +547,12 @@ int HostHugePageDma::prefetch_tokens_async(
     if (seq_len > max_tokens_) {
         throw std::runtime_error("HostHugePageDma: seq_len exceeds max_batch_tokens");
     }
+    // Ensure any previous unfinished async NVMe batch (e.g., cancelled mid-Layer-0) is drained
+    // before mutating pinned staging buffers.
+    if (pending_ple_dma_.active) {
+        (void)ple_io_.wait_async();
+        pending_ple_dma_.active = false;
+    }
 
     // 1. Gather BF16 token embeddings from 2 MB HugePages -> pinned stage -> async DMA
     if (fetch_embed && d_embed_dst != nullptr) {
@@ -535,12 +584,34 @@ int HostHugePageDma::prefetch_tokens_async(
             static_cast<size_t>(seq_len) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
             cudaMemcpyHostToDevice, stream_dma_));
     }
+    HF_CUDA_CHECK(cudaEventRecord(event_embed_ready_, stream_dma_));
 
-    // 2. Compute exact eos-segmented n-gram hashes & gather 66 B EXL3-4bpw rows from HugePages
+    // 2. Pre-Layer-0 Lookahead: compute & deduplicate all 8 bigram + 8 trigram row indices
     const int num_unique = compute_ngram_hashes_cpu(
         history_ids, ctx_len, seq_len,
         h_uids_scratch_.data(), h_ngram_inv_stage_, h_ngram_heads_stage_);
 
+    // 3a. Async io_uring NVMe path (--mmap-ngram + NEFON_PLE_IO_URING=1): submit all unique
+    //     reads to the persistent background worker and return immediately so GPU Layer 0
+    //     executes concurrently with NVMe I/O; H2D DMA chains inside `wait_ple_on_stream`.
+    if (!ngram_shards_.empty() && ple_io_uring_enabled()) {
+        ple_ops_scratch_.resize(static_cast<size_t>(num_unique));
+        for (int u = 0; u < num_unique; ++u) {
+            ple_ops_scratch_[static_cast<size_t>(u)] = resolve_ngram_read_op(
+                h_uids_scratch_[static_cast<size_t>(u)],
+                h_ngram_stage_ + static_cast<size_t>(u) * ModelConfig::PLE_ROW_WORDS);
+        }
+        ple_io_.submit_async(ple_ops_scratch_);
+        pending_ple_dma_.active = true;
+        pending_ple_dma_.num_unique = num_unique;
+        pending_ple_dma_.seq_len = seq_len;
+        pending_ple_dma_.d_ngram_rows_dst = d_ngram_rows_dst;
+        pending_ple_dma_.d_ngram_inv_dst = d_ngram_inv_dst;
+        pending_ple_dma_.d_ngram_heads_dst = d_ngram_heads_dst;
+        return num_unique;
+    }
+
+    // 3b. RAM HugePage path (or NEFON_PLE_IO_URING=0 legacy mmap baseline)
     for (int u = 0; u < num_unique; ++u) {
         int64_t row_id = h_uids_scratch_[static_cast<size_t>(u)];
         std::memcpy(h_ngram_stage_ + static_cast<size_t>(u) * ModelConfig::PLE_ROW_WORDS,
@@ -548,7 +619,6 @@ int HostHugePageDma::prefetch_tokens_async(
                     ModelConfig::PLE_ROW_BYTES);
     }
 
-    // 3. Burst async PCIe Gen4 DMA on high-priority stream_dma_
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_ngram_rows_dst, h_ngram_stage_,
         static_cast<size_t>(num_unique) * ModelConfig::PLE_ROW_BYTES,
@@ -586,6 +656,10 @@ int HostHugePageDma::prefetch_spans_async(
     if (seq_len > max_tokens_) {
         throw std::runtime_error("HostHugePageDma: batched span seq_len exceeds max_batch_tokens");
     }
+    if (pending_ple_dma_.active) {
+        (void)ple_io_.wait_async();
+        pending_ple_dma_.active = false;
+    }
 
     // 1. Gather BF16 embeddings across all spans in contiguous order
     const __nv_bfloat16* emb_base = embed_table_ptr();
@@ -617,6 +691,7 @@ int HostHugePageDma::prefetch_spans_async(
         d_embed_dst, h_embed_stage_,
         static_cast<size_t>(seq_len) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
         cudaMemcpyHostToDevice, stream_dma_));
+    HF_CUDA_CHECK(cudaEventRecord(event_embed_ready_, stream_dma_));
 
     // 2. Hash every span using its exact preceding 2 tokens from `full_tokens`, then deduplicate globally
     struct HK { int64_t hash; int32_t idx; };
@@ -668,6 +743,23 @@ int HostHugePageDma::prefetch_spans_async(
     }
     const int num_unique = u + 1;
 
+    if (!ngram_shards_.empty() && ple_io_uring_enabled()) {
+        ple_ops_scratch_.resize(static_cast<size_t>(num_unique));
+        for (int i = 0; i < num_unique; ++i) {
+            ple_ops_scratch_[static_cast<size_t>(i)] = resolve_ngram_read_op(
+                h_uids_scratch_[static_cast<size_t>(i)],
+                h_ngram_stage_ + static_cast<size_t>(i) * ModelConfig::PLE_ROW_WORDS);
+        }
+        ple_io_.submit_async(ple_ops_scratch_);
+        pending_ple_dma_.active = true;
+        pending_ple_dma_.num_unique = num_unique;
+        pending_ple_dma_.seq_len = seq_len;
+        pending_ple_dma_.d_ngram_rows_dst = d_ngram_rows_dst;
+        pending_ple_dma_.d_ngram_inv_dst = d_ngram_inv_dst;
+        pending_ple_dma_.d_ngram_heads_dst = d_ngram_heads_dst;
+        return num_unique;
+    }
+
     for (int i = 0; i < num_unique; ++i) {
         int64_t row_id = h_uids_scratch_[static_cast<size_t>(i)];
         std::memcpy(h_ngram_stage_ + static_cast<size_t>(i) * ModelConfig::PLE_ROW_WORDS,
@@ -692,15 +784,42 @@ int HostHugePageDma::prefetch_spans_async(
     return num_unique;
 }
 
-void HostHugePageDma::wait_dma_on_stream(cudaStream_t stream_compute) const {
+void HostHugePageDma::wait_embed_on_stream(cudaStream_t stream_compute) {
+    HF_CUDA_CHECK(cudaStreamWaitEvent(stream_compute, event_embed_ready_, 0));
+}
+
+void HostHugePageDma::wait_ple_on_stream(cudaStream_t stream_compute) {
+    if (pending_ple_dma_.active) {
+        (void)ple_io_.wait_async();
+        const PendingPleDma p = pending_ple_dma_;
+        pending_ple_dma_.active = false;
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            p.d_ngram_rows_dst, h_ngram_stage_,
+            static_cast<size_t>(p.num_unique) * ModelConfig::PLE_ROW_BYTES,
+            cudaMemcpyHostToDevice, stream_dma_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            p.d_ngram_inv_dst, h_ngram_inv_stage_,
+            static_cast<size_t>(p.seq_len) * ModelConfig::PLE_NUM_HEADS * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream_dma_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            p.d_ngram_heads_dst, h_ngram_heads_stage_,
+            static_cast<size_t>(p.num_unique) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream_dma_));
+        HF_CUDA_CHECK(cudaEventRecord(event_dma_ready_, stream_dma_));
+    }
     HF_CUDA_CHECK(cudaStreamWaitEvent(stream_compute, event_dma_ready_, 0));
+}
+
+void HostHugePageDma::wait_dma_on_stream(cudaStream_t stream_compute) {
+    wait_embed_on_stream(stream_compute);
+    wait_ple_on_stream(stream_compute);
 }
 
 bool HostHugePageDma::pack_m1_token_host(
     const int64_t hist3[3],
     __nv_bfloat16* dst_embed,
     int16_t* dst_ngram_rows
-) const {
+) {
     if (!disjoint_heads_) return false;
     int64_t tid = hist3[2];
     if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = ModelConfig::PLE_EOS_TOKEN_ID;
@@ -713,11 +832,67 @@ bool HostHugePageDma::pack_m1_token_host(
     int32_t heads[ModelConfig::PLE_NUM_HEADS];
     compute_ngram_hashes_cpu(hist3, /*ctx_len=*/2, /*seq_len=*/1, uids, inv, heads);
 
+    if (!ngram_shards_.empty() && ple_io_uring_enabled()) {
+        PleReadOp ops[ModelConfig::PLE_NUM_HEADS];
+        for (int h = 0; h < ModelConfig::PLE_NUM_HEADS; ++h) {
+            ops[h] = resolve_ngram_read_op(
+                uids[h], dst_ngram_rows + static_cast<size_t>(h) * ModelConfig::PLE_ROW_WORDS);
+        }
+        ple_io_.read_batch_sync(ops, ModelConfig::PLE_NUM_HEADS);
+        return true;
+    }
+
     for (int h = 0; h < ModelConfig::PLE_NUM_HEADS; ++h) {
         int64_t row_id = uids[h];
         std::memcpy(dst_ngram_rows + static_cast<size_t>(h) * ModelConfig::PLE_ROW_WORDS,
                     ngram_row_ptr(row_id),
                     ModelConfig::PLE_ROW_BYTES);
+    }
+    return true;
+}
+
+bool HostHugePageDma::pack_multi_tokens_host(
+    const int64_t (*hist3_list)[3],
+    int count,
+    __nv_bfloat16* dst_embed,
+    int16_t* dst_ngram_rows
+) {
+    if (!disjoint_heads_ || count <= 0) return false;
+    const __nv_bfloat16* emb_base = embed_table_ptr();
+    const bool use_async_batch = !ngram_shards_.empty() && ple_io_uring_enabled();
+    if (use_async_batch) {
+        ple_ops_scratch_.clear();
+        ple_ops_scratch_.reserve(static_cast<size_t>(count) * ModelConfig::PLE_NUM_HEADS);
+    }
+    for (int m = 0; m < count; ++m) {
+        int64_t tid = hist3_list[m][2];
+        if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = ModelConfig::PLE_EOS_TOKEN_ID;
+        std::memcpy(dst_embed + static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE,
+                    emb_base + static_cast<size_t>(tid) * ModelConfig::HIDDEN_SIZE,
+                    ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16));
+
+        int64_t uids[ModelConfig::PLE_NUM_HEADS];
+        int32_t inv[ModelConfig::PLE_NUM_HEADS];
+        int32_t heads[ModelConfig::PLE_NUM_HEADS];
+        compute_ngram_hashes_cpu(hist3_list[m], /*ctx_len=*/2, /*seq_len=*/1, uids, inv, heads);
+
+        int16_t* row_dst_base = dst_ngram_rows +
+            static_cast<size_t>(m) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS;
+        if (use_async_batch) {
+            for (int h = 0; h < ModelConfig::PLE_NUM_HEADS; ++h) {
+                ple_ops_scratch_.push_back(resolve_ngram_read_op(
+                    uids[h], row_dst_base + static_cast<size_t>(h) * ModelConfig::PLE_ROW_WORDS));
+            }
+        } else {
+            for (int h = 0; h < ModelConfig::PLE_NUM_HEADS; ++h) {
+                std::memcpy(row_dst_base + static_cast<size_t>(h) * ModelConfig::PLE_ROW_WORDS,
+                            ngram_row_ptr(uids[h]),
+                            ModelConfig::PLE_ROW_BYTES);
+            }
+        }
+    }
+    if (use_async_batch && !ple_ops_scratch_.empty()) {
+        ple_io_.read_batch_sync(ple_ops_scratch_.data(), ple_ops_scratch_.size());
     }
     return true;
 }

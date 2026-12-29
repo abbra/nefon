@@ -453,7 +453,8 @@ void prefix_pack_kvarn_chunk_kernel(
     int max_blocks,
     int tok_start,
     size_t idx_base,
-    size_t sink_base
+    size_t sink_base,
+    int tok_base_offset = 0
 ) {
     constexpr int TILES_CHUNK = PrefixRingCache::BLOCK_TOKENS / 128; // 16
     constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS;               // 512
@@ -465,7 +466,7 @@ void prefix_pack_kvarn_chunk_kernel(
     const size_t layer_chunk_bytes = static_cast<size_t>(TILES_CHUNK) * 2ULL * kvarn_tile_bytes;
     const size_t tile_u4 = layer_chunk_bytes / 16;
     const size_t l_tile_stride = static_cast<size_t>(kvarn_num_tiles) * 2ULL * kvarn_tile_bytes;
-    const int tile_start = tok_start >> 7;
+    const int tile_start = (tok_base_offset + tok_start) >> 7;
     const uint4* src_t = reinterpret_cast<const uint4*>(
         kvarn_tiles + l * l_tile_stride + static_cast<size_t>(tile_start) * 2ULL * kvarn_tile_bytes);
     uint4* dst_t = reinterpret_cast<uint4*>(packed_dst + static_cast<size_t>(l) * layer_chunk_bytes);
@@ -476,7 +477,7 @@ void prefix_pack_kvarn_chunk_kernel(
     // 2. Indexer pool at compact offset: 512 * 128 halfs = 131,072 B per layer (1.25 MiB total)
     constexpr int IDX_U4 = (B * 128 * 2) / 16;
     const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
-    const int blk_start = tok_start >> 2;
+    const int blk_start = (tok_base_offset + tok_start) >> 2;
     const uint4* src_idx = reinterpret_cast<const uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
     uint4* dst_idx = reinterpret_cast<uint4*>(packed_dst + idx_base + static_cast<size_t>(l) * B * 128 * 2);
     for (int i = tid; i < IDX_U4; i += stride) {
@@ -510,7 +511,8 @@ void prefix_unpack_kvarn_chunk_kernel(
     int max_blocks,
     int tok_start,
     size_t idx_base,
-    size_t sink_base
+    size_t sink_base,
+    int tok_base_offset = 0
 ) {
     constexpr int TILES_CHUNK = PrefixRingCache::BLOCK_TOKENS / 128; // 16
     constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS;               // 512
@@ -521,7 +523,7 @@ void prefix_unpack_kvarn_chunk_kernel(
     const size_t layer_chunk_bytes = static_cast<size_t>(TILES_CHUNK) * 2ULL * kvarn_tile_bytes;
     const size_t tile_u4 = layer_chunk_bytes / 16;
     const size_t l_tile_stride = static_cast<size_t>(kvarn_num_tiles) * 2ULL * kvarn_tile_bytes;
-    const int tile_start = tok_start >> 7;
+    const int tile_start = (tok_base_offset + tok_start) >> 7;
     const uint4* src_t = reinterpret_cast<const uint4*>(packed_src + static_cast<size_t>(l) * layer_chunk_bytes);
     uint4* dst_t = reinterpret_cast<uint4*>(
         kvarn_tiles + l * l_tile_stride + static_cast<size_t>(tile_start) * 2ULL * kvarn_tile_bytes);
@@ -531,7 +533,7 @@ void prefix_unpack_kvarn_chunk_kernel(
 
     constexpr int IDX_U4 = (B * 128 * 2) / 16;
     const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
-    const int blk_start = tok_start >> 2;
+    const int blk_start = (tok_base_offset + tok_start) >> 2;
     const uint4* src_idx = reinterpret_cast<const uint4*>(packed_src + idx_base + static_cast<size_t>(l) * B * 128 * 2);
     uint4* dst_idx = reinterpret_cast<uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
     for (int i = tid; i < IDX_U4; i += stride) {
@@ -709,34 +711,42 @@ void gdn_state_i8_to_fp32_kernel(const int8_t* __restrict__ src_i8,
     }
 }
 
-void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream) {
+void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream,
+                   int tok_base_offset, int kv_slot_id) {
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
         const KVarNRingLayout lay = make_kvarn_ring_layout(kv.kvarn_tile_bytes);
+        constexpr size_t SLOT_SINK_STRIDE = 10ULL * 128ULL * 2ULL * 256ULL;
+        const half* ks = kv.k_kvarn_sink + static_cast<size_t>(kv_slot_id) * SLOT_SINK_STRIDE;
+        const half* vs = kv.v_kvarn_sink + static_cast<size_t>(kv_slot_id) * SLOT_SINK_STRIDE;
         prefix_pack_kvarn_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
-            kv.kvarn_tiles, kv.k_kvarn_sink, kv.v_kvarn_sink, kv.idx_pool, d_dst,
+            kv.kvarn_tiles, ks, vs, kv.idx_pool, d_dst,
             kv.kvarn_num_tiles, kv.kvarn_tile_bytes, max_blocks, tok_start,
-            lay.main_idx_off, lay.main_sink_off);
+            lay.main_idx_off, lay.main_sink_off, tok_base_offset);
         return;
     }
     prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool, d_dst,
-        kv.max_tokens, max_blocks, tok_start);
+        kv.max_tokens, max_blocks, tok_base_offset + tok_start);
 }
 
-void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream) {
+void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream,
+                     int tok_base_offset, int kv_slot_id) {
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
         const KVarNRingLayout lay = make_kvarn_ring_layout(kv.kvarn_tile_bytes);
+        constexpr size_t SLOT_SINK_STRIDE = 10ULL * 128ULL * 2ULL * 256ULL;
+        half* ks = kv.k_kvarn_sink + static_cast<size_t>(kv_slot_id) * SLOT_SINK_STRIDE;
+        half* vs = kv.v_kvarn_sink + static_cast<size_t>(kv_slot_id) * SLOT_SINK_STRIDE;
         prefix_unpack_kvarn_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
-            d_src, kv.kvarn_tiles, kv.k_kvarn_sink, kv.v_kvarn_sink, kv.idx_pool,
+            d_src, kv.kvarn_tiles, ks, vs, kv.idx_pool,
             kv.kvarn_num_tiles, kv.kvarn_tile_bytes, max_blocks, tok_start,
-            lay.main_idx_off, lay.main_sink_off);
+            lay.main_idx_off, lay.main_sink_off, tok_base_offset);
         return;
     }
     prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
         d_src, kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-        kv.max_tokens, max_blocks, tok_start);
+        kv.max_tokens, max_blocks, tok_base_offset + tok_start);
 }
 
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count) {
@@ -775,6 +785,78 @@ Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks) {
         h = blake3_128_chain(h, tokens + static_cast<size_t>(b) * BLOCK_TOKENS, BLOCK_TOKENS);
     }
     return h;
+}
+
+bool PrefixRingCache::has_resident_kv(const Hash128& hash) const {
+    if (!enabled_ || hash.is_zero()) return false;
+    auto it = entries_.find(hash);
+    return it != entries_.end() && kv_slot_live(it->second);
+}
+
+bool PrefixRingCache::install_prefetched_kv_chunk(const Hash128& hash, const uint8_t* payload,
+                                                  const PrefixDiskSpill::KvDiskMeta& meta) {
+    if (!enabled_ || hash.is_zero() || payload == nullptr || kv_chunk_bytes_ == 0) return false;
+    auto it = entries_.find(hash);
+    if (it != entries_.end() && kv_slot_live(it->second)) return false;
+
+    const int ks = alloc_kv_slot_locked();
+    if (ks < 0) return false;
+    kv_slot_gen_[ks] = 0; // invalidate victim before overwriting its host buffer
+    uint8_t* dst = kv_pool_base_ + static_cast<size_t>(ks) * kv_chunk_bytes_;
+    std::memcpy(dst, payload, kv_chunk_bytes_);
+
+    const uint64_t kg = ++gen_counter_;
+    kv_slot_gen_[ks] = kg;
+    kv_slot_owner_[ks] = hash;
+    kv_slot_epoch_[ks] = ++access_epoch_;
+    kv_slot_hits_[ks] = 1;
+    kv_slot_pinned_[ks] = 0;
+    kv_slot_has_exact_mask_[ks] = meta.has_exact_mask ? 1 : 0;
+    std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], meta.exact_mask, 8 * sizeof(uint64_t));
+
+    if (it == entries_.end()) {
+        auto [ins_it, inserted] = entries_.try_emplace(hash);
+        (void)inserted;
+        ImprintEntry& e = ins_it->second;
+        e.hash = hash;
+        e.parent_hash = meta.parent_hash;
+        e.prefix_len = meta.prefix_tokens;
+        e.state_slot = -1;
+        e.state_gen = 0;
+        e.kv_slot = ks;
+        e.kv_gen = kg;
+        e.kv_has_exact_mask = meta.has_exact_mask;
+    } else {
+        ImprintEntry& e = it->second;
+        if (e.parent_hash.is_zero() && !meta.parent_hash.is_zero()) e.parent_hash = meta.parent_hash;
+        if (e.prefix_len == 0) e.prefix_len = meta.prefix_tokens;
+        e.kv_slot = ks;
+        e.kv_gen = kg;
+        if (meta.has_exact_mask) e.kv_has_exact_mask = true;
+    }
+    prefetch_warmed_chunks_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+size_t PrefixRingCache::prefetch_blocks_from_disk(const int64_t* tokens, int total_len,
+                                                  const std::atomic<bool>* stop) {
+    if (!enabled_ || !spill_.enabled() || tokens == nullptr || total_len <= BLOCK_TOKENS) return 0;
+    const int num_blocks = (total_len - 1) / BLOCK_TOKENS;
+    size_t warmed = 0;
+    Hash128 h{};
+    for (int i = 0; i < num_blocks; ++i) {
+        if (stop && stop->load(std::memory_order_relaxed)) break;
+        h = blake3_128_chain(h, tokens + static_cast<size_t>(i) * BLOCK_TOKENS, BLOCK_TOKENS);
+        if (has_resident_kv(h)) continue;
+        PrefixDiskSpill::KvDiskMeta km{};
+        if (!spill_.has_kv(h, &km)) continue;
+        if (stop && stop->load(std::memory_order_relaxed)) break;
+        std::vector<uint8_t> payload(kv_chunk_bytes_);
+        if (!spill_.read_kv(h, payload.data(), payload.size(), &km)) continue;
+        if (stop && stop->load(std::memory_order_relaxed)) break;
+        if (install_prefetched_kv_chunk(h, payload.data(), km)) ++warmed;
+    }
+    return warmed;
 }
 
 void PrefixRingCache::pack_exact_mask_512(const uint8_t* bytes_512, uint64_t out_mask[8]) {
@@ -860,6 +942,17 @@ void PrefixRingCache::note_vram_capture_(const Hash128& parent_hash, const Hash1
 }
 
 void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, kvarn::KVarNMode kv_mode, int gdn_state_int8_override) {
+    // NEFON_QSA_IDX_INT8=1 changes the compressed indexer key layout to INT8, which the
+    // FP16 packed prefix blob cannot represent. Disable prefix reuse cleanly (with a
+    // warning) instead of restoring stale/garbage indexer keys.
+    // shortcut: dual-format prefix blobs, upgrade when INT8 indexer + prefix caching must coexist.
+    if (qsa_idx_int8_enabled()) {
+        std::fprintf(stderr,
+                     "[PrefixRing] NEFON_QSA_IDX_INT8=1: prefix KV caching disabled (prefix blob stores FP16 idx_pool).\n");
+        clear(/*clear_disk=*/false);
+        enabled_ = false;
+        return;
+    }
     clear(/*clear_disk=*/false);
     kv_mode_ = kv_mode;
     gdn_state_int8_ = (gdn_state_int8_override >= 0) ? (gdn_state_int8_override != 0) : statetier_int8_enabled();
@@ -1412,7 +1505,9 @@ int PrefixRingCache::restore_prefix(
     LeafInfo* out_info,
     std::vector<uint8_t>* out_exact_blk_mask,
     bool skip_state_copy,
-    Tier2ColdKvPool* tier2
+    Tier2ColdKvPool* tier2,
+    int tok_base_offset,
+    int kv_slot_id
 ) const {
     if (!enabled_) return 0;
     const auto t_start = std::chrono::steady_clock::now();
@@ -1480,16 +1575,18 @@ int PrefixRingCache::restore_prefix(
         if (!resolved) return 0;
     }
 
-    const int tier2_cap = (tier2 && tier2->enabled && kv_mode_ == kvarn::KVarNMode::OFF) ? tier2->cold_max_tokens : 0;
-    const int total_cap = kv.max_tokens + tier2_cap;
+    const bool is_extra_slot = (tok_base_offset != 0 || kv_slot_id != 0);
+    const int avail_vram = std::max(0, kv.max_tokens - tok_base_offset);
+    const int tier2_cap = (!is_extra_slot && tier2 && tier2->enabled && kv_mode_ == kvarn::KVarNMode::OFF) ? tier2->cold_max_tokens : 0;
+    const int total_cap = avail_vram + tier2_cap;
     if (leaf_meta.prefix_len <= 0 || (leaf_meta.prefix_len % BLOCK_TOKENS) != 0 || leaf_meta.prefix_len > total_cap) {
         return 0;
     }
 
     // 2. Walk ancestor chain from leaf back to block 0 (checking both L2 and L3 metadata first)
     const int num_chunks = leaf_meta.prefix_len / BLOCK_TOKENS;
-    const int vram_chunks = std::min(num_chunks, kv.max_tokens / BLOCK_TOKENS);
-    const bool use_tier2 = (tier2 != nullptr) && tier2->enabled &&
+    const int vram_chunks = std::min(num_chunks, avail_vram / BLOCK_TOKENS);
+    const bool use_tier2 = !is_extra_slot && (tier2 != nullptr) && tier2->enabled &&
                            kv_mode_ == kvarn::KVarNMode::OFF && leaf_meta.prefix_len > kv.max_tokens;
     std::vector<Hash128> chain_hashes(static_cast<size_t>(num_chunks));
     std::vector<int> kv_slots(static_cast<size_t>(num_chunks), -1);
@@ -1516,10 +1613,10 @@ int PrefixRingCache::restore_prefix(
         }
     }
 
-    // 2b. Zero-copy VRAM shared-prefix skip: chunks already live in VRAM with the same chain hash
-    //     (and valid for the current VRAM context) need neither DMA nor unpack.
+    // 2b. Zero-copy VRAM shared-prefix skip (slot 0 only): chunks already live in VRAM with the same
+    //     chain hash need neither DMA nor unpack.
     int skip_c = 0;
-    {
+    if (!is_extra_slot) {
         int valid_tokens = kv.seq_len;
         if (valid_tokens <= 0) valid_tokens = vram_preserved_tokens_;
         const int valid_chunks = valid_tokens / BLOCK_TOKENS;
@@ -1630,7 +1727,7 @@ int PrefixRingCache::restore_prefix(
             HF_CUDA_CHECK(cudaEventRecord(ev_dma_done_[buf], stream_dma));
 
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream_compute, ev_dma_done_[buf], 0));
-            kv_chunk_unpack(kv, c * BLOCK_TOKENS, stage[buf], stream_compute);
+            kv_chunk_unpack(kv, c * BLOCK_TOKENS, stage[buf], stream_compute, tok_base_offset, kv_slot_id);
             HF_CUDA_CHECK(cudaEventRecord(ev_gpu_done_[buf], stream_compute));
         }
         HF_CUDA_CHECK(cudaEventRecord(ev_all_dma_, stream_dma));
@@ -1656,7 +1753,7 @@ int PrefixRingCache::restore_prefix(
             for (int i = 0; i < n; ++i) {
                 const int c = c0 + i;
                 uint8_t* stage = stage_base + static_cast<size_t>(i) * kv_chunk_bytes_;
-                kv_chunk_unpack(kv, c * BLOCK_TOKENS, stage, stream_compute);
+                kv_chunk_unpack(kv, c * BLOCK_TOKENS, stage, stream_compute, tok_base_offset, kv_slot_id);
             }
         }
     }
@@ -1706,9 +1803,11 @@ int PrefixRingCache::restore_prefix(
         out_info->kv_has_exact_mask = leaf_meta.kv_has_exact_mask;
     }
 
-    // All VRAM chunks [0 .. vram_chunks) are now bit-exact in VRAM for this chain.
-    vram_chunk_hashes_.assign(chain_hashes.begin(), chain_hashes.begin() + vram_chunks);
-    vram_preserved_tokens_ = 0;
+    // All VRAM chunks [0 .. vram_chunks) are now bit-exact in VRAM for this chain (slot 0 tracking only).
+    if (!is_extra_slot) {
+        vram_chunk_hashes_.assign(chain_hashes.begin(), chain_hashes.begin() + vram_chunks);
+        vram_preserved_tokens_ = 0;
+    }
 
     const auto t_end = std::chrono::steady_clock::now();
     const uint64_t restore_us = static_cast<uint64_t>(
@@ -1917,13 +2016,16 @@ void PrefixRingCache::capture_boundary(
     bool pin,
     bool supersede_parent_state,
     const uint8_t* chunk_exact_blk_mask_512,
-    const Tier2ColdKvPool* tier2
+    const Tier2ColdKvPool* tier2,
+    int tok_base_offset,
+    int kv_slot_id
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
+    const bool is_extra_slot = (tok_base_offset != 0 || kv_slot_id != 0);
     // The newest chunk sits either in the VRAM pool or (beyond its cap) in Tier-2 Cold KV.
     const int tok_start = prefix_len - BLOCK_TOKENS;
-    const bool fits_vram = tok_start + BLOCK_TOKENS <= kv.max_tokens;
-    const bool use_tier2 = !fits_vram && kv_mode_ == kvarn::KVarNMode::OFF &&
+    const bool fits_vram = (tok_base_offset + tok_start + BLOCK_TOKENS <= kv.max_tokens);
+    const bool use_tier2 = !is_extra_slot && !fits_vram && kv_mode_ == kvarn::KVarNMode::OFF &&
                            tier2 != nullptr && tier2->enabled &&
                            tok_start + BLOCK_TOKENS <= kv.max_tokens + tier2->cold_max_tokens;
     if (!fits_vram && !use_tier2) return;
@@ -1943,7 +2045,7 @@ void PrefixRingCache::capture_boundary(
         const auto& e = existing->second;
         if (kv_slot_live(e) && state_slot_live(e)) {
             if (pin) pin_boundary(boundary_hash);
-            if (fits_vram) note_vram_capture_(parent_hash, boundary_hash, prefix_len);
+            if (!is_extra_slot && fits_vram) note_vram_capture_(parent_hash, boundary_hash, prefix_len);
             return;
         }
     }
@@ -1975,7 +2077,7 @@ void PrefixRingCache::capture_boundary(
         if (fits_vram) {
             ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
             uint8_t* stage = static_cast<uint8_t*>(sb.alloc(kv_chunk_bytes_, 256));
-            kv_chunk_pack(kv, tok_start, stage, stream_compute);
+            kv_chunk_pack(kv, tok_start, stage, stream_compute, tok_base_offset, kv_slot_id);
             const size_t copy_bytes = (tok_start == 0) ? kv_chunk_bytes_ : kv_non_sink_bytes_;
             HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, copy_bytes, cudaMemcpyDeviceToHost, stream_compute));
         } else {
@@ -2022,7 +2124,7 @@ void PrefixRingCache::capture_boundary(
     e.comp_end   = comp_end;
     entries_[boundary_hash] = e;
 
-    if (fits_vram) note_vram_capture_(parent_hash, boundary_hash, prefix_len);
+    if (!is_extra_slot && fits_vram) note_vram_capture_(parent_hash, boundary_hash, prefix_len);
     if (pin) pin_boundary(boundary_hash);
 }
 

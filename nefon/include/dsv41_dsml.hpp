@@ -135,6 +135,34 @@ inline size_t utf8_complete_prefix(const std::string& s) {
     return i;
 }
 
+// Escape raw UTF-8 text as an inner JSON string fragment (without enclosing quotes).
+inline std::string json_escape_fragment(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    static const char* kHex = "0123456789abcdef";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0xF]);
+                    out.push_back(kHex[c & 0xF]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 } // namespace detail
 
 inline DsmlParsedCompletion parse_dsv41_completion(
@@ -226,10 +254,21 @@ inline DsmlParsedCompletion parse_dsv41_completion(
     return out;
 }
 
+struct DsmlToolDelta {
+    int index = 0;
+    std::string id;              // populated on is_start
+    std::string name;            // populated on is_start
+    std::string arguments_delta; // incremental JSON object fragment
+    bool is_start = false;
+    bool is_end = false;
+};
+
 struct DsmlStreamEvents {
     std::string reasoning_delta;
     std::string content_delta;
     std::vector<DsmlParsedCall> tool_calls;
+    std::vector<DsmlToolDelta> tool_deltas;
+    bool calls_closed = false;   // true the instant </｜DSML｜ calls> completes with >=1 tool call
 };
 
 class DsmlStreamParser {
@@ -255,16 +294,30 @@ public:
     }
 
     int tool_call_count() const { return call_idx_; }
+    bool in_calls() const { return state_ == State::Calls; }
 
 private:
     enum class State { Thinking, Content, Calls };
+    enum class CallsSub { WaitInvoke, WaitParam, InStrParam, InRawParam };
     State state_ = State::Content;
+    CallsSub csub_ = CallsSub::WaitInvoke;
     std::string id_prefix_;
     std::string buf_;
     std::string calls_raw_;
     std::string utf8_r_hold_;
     std::string utf8_c_hold_;
+    std::string utf8_p_hold_;
     int call_idx_ = 0;
+    int block_calls_emitted_ = 0;
+    bool any_started_in_block_ = false;
+
+    // Active invoke streaming state
+    std::string cur_call_id_;
+    std::string cur_call_name_;
+    std::string cur_args_acc_;
+    int cur_param_count_ = 0;
+    std::string cur_param_name_;
+    std::string cur_raw_param_val_;
 
     static void emit_utf8_safe(std::string& hold, const std::string& s, std::string& out, bool flush_all) {
         if (s.empty() && !flush_all) return;
@@ -274,6 +327,12 @@ private:
             out.append(hold, 0, n);
             hold.erase(0, n);
         }
+    }
+
+    void emit_tool_delta(DsmlStreamEvents& ev, int idx, const std::string& id, const std::string& name,
+                         const std::string& arg_delta, bool is_start, bool is_end) {
+        if (!arg_delta.empty()) cur_args_acc_.append(arg_delta);
+        ev.tool_deltas.push_back(DsmlToolDelta{idx, id, name, arg_delta, is_start, is_end});
     }
 
     void pump(DsmlStreamEvents& ev, bool eof) {
@@ -309,6 +368,9 @@ private:
                     calls_raw_ = buf_.substr(cend, cs - cend + std::strlen(detail::kDsmlCallsOpen));
                     buf_.erase(0, cs + std::strlen(detail::kDsmlCallsOpen));
                     state_ = State::Calls;
+                    csub_ = CallsSub::WaitInvoke;
+                    block_calls_emitted_ = 0;
+                    any_started_in_block_ = false;
                     continue;
                 }
                 if (eof) {
@@ -325,32 +387,183 @@ private:
                 return;
             }
             if (state_ == State::Calls) {
-                const size_t ce = buf_.find(detail::kDsmlCallsClose);
-                if (ce != std::string::npos) {
-                    calls_raw_.append(buf_, 0, ce + std::strlen(detail::kDsmlCallsClose));
-                    buf_.erase(0, ce + std::strlen(detail::kDsmlCallsClose));
-                    auto pc = parse_dsv41_completion(calls_raw_, false, id_prefix_);
-                    if (!pc.tool_calls.empty()) {
-                        for (auto& c : pc.tool_calls) {
-                            c.id = id_prefix_ + std::to_string(call_idx_++);
-                            ev.tool_calls.push_back(std::move(c));
+                if (csub_ == CallsSub::WaitInvoke) {
+                    const size_t is = buf_.find(detail::kDsmlInvPrefix);
+                    const size_t ce = buf_.find(detail::kDsmlCallsClose);
+                    if (ce != std::string::npos && (is == std::string::npos || ce < is)) {
+                        calls_raw_.append(buf_, 0, ce + std::strlen(detail::kDsmlCallsClose));
+                        buf_.erase(0, ce + std::strlen(detail::kDsmlCallsClose));
+                        if (block_calls_emitted_ > 0) {
+                            ev.calls_closed = true;
+                        } else if (!any_started_in_block_) {
+                            emit_utf8_safe(utf8_c_hold_, calls_raw_, ev.content_delta, true);
                         }
-                    } else {
-                        emit_utf8_safe(utf8_c_hold_, calls_raw_, ev.content_delta, true);
+                        calls_raw_.clear();
+                        state_ = State::Content;
+                        continue;
                     }
-                    calls_raw_.clear();
-                    state_ = State::Content;
-                    continue;
-                }
-                if (eof) {
-                    calls_raw_.append(buf_);
-                    buf_.clear();
-                    emit_utf8_safe(utf8_c_hold_, calls_raw_, ev.content_delta, true);
-                    calls_raw_.clear();
-                    state_ = State::Content;
+                    if (is != std::string::npos) {
+                        const size_t gt = buf_.find('>', is + std::strlen(detail::kDsmlInvPrefix));
+                        if (gt == std::string::npos) {
+                            if (eof) {
+                                calls_raw_.append(buf_); buf_.clear();
+                                if (!any_started_in_block_) emit_utf8_safe(utf8_c_hold_, calls_raw_, ev.content_delta, true);
+                                calls_raw_.clear(); state_ = State::Content;
+                            }
+                            return;
+                        }
+                        const std::string hdr = buf_.substr(is + std::strlen(detail::kDsmlInvPrefix), gt - (is + std::strlen(detail::kDsmlInvPrefix)));
+                        const size_t np = hdr.find("name=\"");
+                        const size_t nq = (np != std::string::npos) ? hdr.find('"', np + 6) : std::string::npos;
+                        calls_raw_.append(buf_, 0, gt + 1);
+                        buf_.erase(0, gt + 1);
+                        if (np != std::string::npos && nq != std::string::npos) {
+                            cur_call_id_ = id_prefix_ + std::to_string(call_idx_);
+                            cur_call_name_ = hdr.substr(np + 6, nq - (np + 6));
+                            cur_args_acc_.clear();
+                            cur_param_count_ = 0;
+                            any_started_in_block_ = true;
+                            emit_tool_delta(ev, call_idx_, cur_call_id_, cur_call_name_, "{", true, false);
+                            csub_ = CallsSub::WaitParam;
+                            continue;
+                        }
+                        continue;
+                    }
+                    if (eof) {
+                        calls_raw_.append(buf_); buf_.clear();
+                        if (!any_started_in_block_) emit_utf8_safe(utf8_c_hold_, calls_raw_, ev.content_delta, true);
+                        calls_raw_.clear(); state_ = State::Content;
+                        return;
+                    }
                     return;
                 }
-                return;
+                if (csub_ == CallsSub::WaitParam) {
+                    const size_t ps = buf_.find(detail::kDsmlParPrefix);
+                    const size_t ie = buf_.find(detail::kDsmlInvClose);
+                    if (ie != std::string::npos && (ps == std::string::npos || ie < ps)) {
+                        calls_raw_.append(buf_, 0, ie + std::strlen(detail::kDsmlInvClose));
+                        buf_.erase(0, ie + std::strlen(detail::kDsmlInvClose));
+                        emit_tool_delta(ev, call_idx_, "", "", "}", false, true);
+                        ev.tool_calls.push_back(DsmlParsedCall{cur_call_id_, cur_call_name_, cur_args_acc_});
+                        ++call_idx_;
+                        ++block_calls_emitted_;
+                        csub_ = CallsSub::WaitInvoke;
+                        continue;
+                    }
+                    if (ps != std::string::npos) {
+                        const size_t pgt = buf_.find('>', ps + std::strlen(detail::kDsmlParPrefix));
+                        if (pgt == std::string::npos) {
+                            if (eof) {
+                                // Truncated inside open invoke: close JSON cleanly so client doesn't hang on malformed JSON
+                                emit_tool_delta(ev, call_idx_, "", "", "}", false, true);
+                                ++call_idx_;
+                                buf_.clear(); calls_raw_.clear(); state_ = State::Content;
+                            }
+                            return;
+                        }
+                        const std::string phdr = buf_.substr(ps + std::strlen(detail::kDsmlParPrefix), pgt - (ps + std::strlen(detail::kDsmlParPrefix)));
+                        const size_t pnp = phdr.find("name=\"");
+                        const size_t pnq = (pnp != std::string::npos) ? phdr.find('"', pnp + 6) : std::string::npos;
+                        calls_raw_.append(buf_, 0, pgt + 1);
+                        buf_.erase(0, pgt + 1);
+                        if (pnp != std::string::npos && pnq != std::string::npos) {
+                            cur_param_name_ = phdr.substr(pnp + 6, pnq - (pnp + 6));
+                            const bool is_str = (phdr.find("string=\"true\"") != std::string::npos);
+                            if (is_str) {
+                                std::string prefix = (cur_param_count_ > 0 ? ",\"" : "\"") +
+                                                     detail::json_escape_fragment(cur_param_name_) + "\":\"";
+                                ++cur_param_count_;
+                                utf8_p_hold_.clear();
+                                emit_tool_delta(ev, call_idx_, "", "", prefix, false, false);
+                                csub_ = CallsSub::InStrParam;
+                            } else {
+                                cur_raw_param_val_.clear();
+                                csub_ = CallsSub::InRawParam;
+                            }
+                            continue;
+                        }
+                        continue;
+                    }
+                    if (eof) {
+                        emit_tool_delta(ev, call_idx_, "", "", "}", false, true);
+                        ++call_idx_;
+                        buf_.clear(); calls_raw_.clear(); state_ = State::Content;
+                        return;
+                    }
+                    return;
+                }
+                if (csub_ == CallsSub::InStrParam) {
+                    const size_t pe = buf_.find(detail::kDsmlParClose);
+                    if (pe != std::string::npos) {
+                        std::string clean;
+                        emit_utf8_safe(utf8_p_hold_, buf_.substr(0, pe), clean, true);
+                        std::string frag = detail::json_escape_fragment(clean);
+                        frag.push_back('"');
+                        emit_tool_delta(ev, call_idx_, "", "", frag, false, false);
+                        calls_raw_.append(buf_, 0, pe + std::strlen(detail::kDsmlParClose));
+                        buf_.erase(0, pe + std::strlen(detail::kDsmlParClose));
+                        csub_ = CallsSub::WaitParam;
+                        continue;
+                    }
+                    if (eof) {
+                        std::string clean;
+                        emit_utf8_safe(utf8_p_hold_, buf_, clean, true);
+                        std::string frag = detail::json_escape_fragment(clean);
+                        frag += "\"}";
+                        emit_tool_delta(ev, call_idx_, "", "", frag, false, true);
+                        ++call_idx_;
+                        buf_.clear(); calls_raw_.clear(); state_ = State::Content;
+                        return;
+                    }
+                    const char* ptags[1] = {detail::kDsmlParClose};
+                    const size_t keep = detail::pending_suffix_match(buf_, ptags, 1);
+                    if (buf_.size() > keep) {
+                        std::string clean;
+                        emit_utf8_safe(utf8_p_hold_, buf_.substr(0, buf_.size() - keep), clean, false);
+                        calls_raw_.append(buf_, 0, buf_.size() - keep);
+                        buf_.erase(0, buf_.size() - keep);
+                        if (!clean.empty()) {
+                            emit_tool_delta(ev, call_idx_, "", "", detail::json_escape_fragment(clean), false, false);
+                        }
+                    }
+                    return;
+                }
+                if (csub_ == CallsSub::InRawParam) {
+                    const size_t pe = buf_.find(detail::kDsmlParClose);
+                    if (pe != std::string::npos) {
+                        cur_raw_param_val_.append(buf_, 0, pe);
+                        calls_raw_.append(buf_, 0, pe + std::strlen(detail::kDsmlParClose));
+                        buf_.erase(0, pe + std::strlen(detail::kDsmlParClose));
+                        std::string dumped;
+                        try {
+                            auto jv = nlohmann::ordered_json::parse(cur_raw_param_val_);
+                            dumped = jv.dump();
+                        } catch (...) {
+                            dumped = nlohmann::ordered_json(cur_raw_param_val_).dump();
+                        }
+                        std::string frag = (cur_param_count_ > 0 ? ",\"" : "\"") +
+                                           detail::json_escape_fragment(cur_param_name_) + "\":" + dumped;
+                        ++cur_param_count_;
+                        emit_tool_delta(ev, call_idx_, "", "", frag, false, false);
+                        cur_raw_param_val_.clear();
+                        csub_ = CallsSub::WaitParam;
+                        continue;
+                    }
+                    if (eof) {
+                        emit_tool_delta(ev, call_idx_, "", "", "}", false, true);
+                        ++call_idx_;
+                        buf_.clear(); calls_raw_.clear(); state_ = State::Content;
+                        return;
+                    }
+                    const char* ptags[1] = {detail::kDsmlParClose};
+                    const size_t keep = detail::pending_suffix_match(buf_, ptags, 1);
+                    if (buf_.size() > keep) {
+                        cur_raw_param_val_.append(buf_, 0, buf_.size() - keep);
+                        calls_raw_.append(buf_, 0, buf_.size() - keep);
+                        buf_.erase(0, buf_.size() - keep);
+                    }
+                    return;
+                }
             }
         }
     }

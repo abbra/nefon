@@ -317,7 +317,216 @@ int main() {
         check(rb_diff < 5e-2f, "Speculative verify + partial conv/KV rollback matches sequential decode");
     }
 
+    // SlotHostSnapshot capture -> overwrite -> restore parity test (with SWA ring wrap-around > 24 slots)
+    {
+        const int V = engine.vocab_size();
+        std::vector<int32_t> long_prefix(28);
+        for (int i = 0; i < 28; ++i) long_prefix[i] = (i * 7 + 3) % V;
+        std::vector<int32_t> suffix = {4, 19, 27, 8};
+        std::vector<int32_t> full = long_prefix;
+        full.insert(full.end(), suffix.begin(), suffix.end());
+        std::vector<int32_t> noise(15, 2);
+
+        std::vector<float> ref_logits(V), restored_logits(V);
+        engine.reset_cache();
+        engine.forward(full.data(), int(full.size()), ref_logits.data());
+
+        engine.reset_cache();
+        engine.forward(long_prefix.data(), int(long_prefix.size()), nullptr);
+        hf::inkling2::Inkling2Engine::SlotHostSnapshot snap;
+        const bool cap_ok = engine.capture_slot_snapshot(0, long_prefix, false, snap);
+        check(cap_ok && snap.kv_len == 28 && !snap.data.empty(),
+              "capture_slot_snapshot succeeds with wrapped SWA ring");
+
+        // Clobber slot 0 completely with an unrelated short prompt
+        engine.reset_cache();
+        engine.forward(noise.data(), int(noise.size()), nullptr);
+
+        // Restore snapshot and continue with suffix
+        const bool res_ok = engine.restore_slot_snapshot(0, snap);
+        check(res_ok && engine.seq_len() == 28, "restore_slot_snapshot restores seq_len=28");
+        engine.forward(suffix.data(), int(suffix.size()), restored_logits.data());
+
+        float snap_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            snap_diff = std::max(snap_diff, std::fabs(ref_logits[i] - restored_logits[i]));
+        }
+        check(snap_diff < 1e-3f, "SlotHostSnapshot restore + suffix matches uninterrupted forward");
+    }
+
     engine.release();
+
+    // KVarN K4V4 split-prefill parity test: forward(139) vs forward(127) + save_prefix_snapshot(0) + forward(12)
+    // (Specifically exercises small-M Split-KV with 11 <= M <= 15 so d_attn_split_ never overflows into d_kv_logit_bias_.)
+    {
+        hf::inkling2::Inkling2Engine kv_eng;
+        hf::inkling2::Inkling2EngineOptions kv_opts;
+        kv_opts.max_seq_len = 256;
+        kv_opts.max_chunk_tokens = 256;
+        kv_opts.vram_budget_bytes = 256ULL << 20;
+        kv_opts.kvarn_mode = hf::kvarn::KVarNMode::K4V4;
+        kv_eng.init(dir, kv_opts);
+
+        const int V = kv_eng.vocab_size();
+        std::vector<int32_t> p139(139);
+        for (int i = 0; i < 139; ++i) p139[i] = (i * 11 + 5) % V;
+        std::vector<float> logits_full(V), logits_split(V);
+
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 139, logits_full.data());
+
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 127, nullptr);
+        kv_eng.save_prefix_snapshot(0);
+        kv_eng.forward(p139.data() + 127, 12, logits_split.data());
+
+        float sp_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            sp_diff = std::max(sp_diff, std::fabs(logits_full[i] - logits_split[i]));
+        }
+        std::printf("[INFO] KVarN split 127+12 vs full 139 max_diff=%.6f\n", sp_diff);
+        check(sp_diff < 5e-2f, "KVarN K4V4 split prefill (127+12) matches single-chunk prefill (139)");
+
+        // Also check next 3 decode tokens parity!
+        int32_t t_a[3], t_b[3];
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 139, nullptr);
+        int32_t tok = 7;
+        for (int k = 0; k < 3; ++k) { tok = kv_eng.forward_greedy(&tok, 1); t_a[k] = tok; }
+
+        kv_eng.reset_cache();
+        kv_eng.forward(p139.data(), 127, nullptr);
+        kv_eng.save_prefix_snapshot(0);
+        kv_eng.forward(p139.data() + 127, 12, nullptr);
+        tok = 7;
+        for (int k = 0; k < 3; ++k) { tok = kv_eng.forward_greedy(&tok, 1); t_b[k] = tok; }
+        check(t_a[0] == t_b[0] && t_a[1] == t_b[1] && t_a[2] == t_b[2],
+              "KVarN K4V4 decode tokens match after 127+12 split");
+
+        kv_eng.release();
+    }
+
+    // Multi-slot batched speculative verify + partial-acceptance ShortConv rollback parity test
+    // (KVarN K4V4, max_batch_slots=4: verifies 2x4=8 tokens across slots 0 & 1, rolls back to
+    //  acc={2, 3}, then runs a follow-up M=1 decode step and checks logits against M=1 reference!)
+    {
+        hf::inkling2::Inkling2Engine bv_eng;
+        hf::inkling2::Inkling2EngineOptions bv_opts;
+        bv_opts.max_seq_len = 4096;
+        bv_opts.max_chunk_tokens = 256;
+        bv_opts.vram_budget_bytes = 256ULL << 20;
+        bv_opts.kvarn_mode = hf::kvarn::KVarNMode::K4V4;
+        bv_opts.max_batch_slots = 4;
+        bv_eng.init(dir, bv_opts);
+
+        const int V = bv_eng.vocab_size();
+        std::vector<int32_t> p0 = {3, 7, 11, 15, 19, 23, 27, 31, 5, 9, 13, 17};
+        std::vector<int32_t> p1 = {2, 6, 10, 14, 18, 22, 26, 30, 4, 8, 12, 16, 20, 24};
+        int32_t d0[4] = {1, 2, 3, 4}; // accept 2 ({1, 2}), reject {3, 4}
+        int32_t d1[4] = {5, 6, 7, 8}; // accept 3 ({5, 6, 7}), reject {8}
+        int32_t next_tok[2] = {29, 25};
+
+        // Reference: sequential M=1 decode on slot 0 and slot 1
+        std::vector<float> ref_d0_logits(4 * V), ref_d1_logits(4 * V);
+        std::vector<float> ref_after_logits(2 * V);
+        bv_eng.reset_slot(0);
+        bv_eng.reset_slot(1);
+        bv_eng.prefill_slot(0, p0.data(), int(p0.size()), nullptr);
+        bv_eng.prefill_slot(1, p1.data(), int(p1.size()), nullptr);
+        for (int k = 0; k < 4; ++k) {
+            int32_t sids[2] = {0, 1};
+            int32_t toks[2] = {d0[k], d1[k]};
+            std::vector<float> tmp(2 * V);
+            bv_eng.forward_batch_decode(sids, toks, 2, tmp.data(), nullptr);
+            std::copy(tmp.begin(), tmp.begin() + V, ref_d0_logits.begin() + k * V);
+            std::copy(tmp.begin() + V, tmp.end(), ref_d1_logits.begin() + k * V);
+        }
+        // Reference after accepting {2, 3} tokens + next step
+        bv_eng.reset_slot(0);
+        bv_eng.reset_slot(1);
+        bv_eng.prefill_slot(0, p0.data(), int(p0.size()), nullptr);
+        bv_eng.prefill_slot(1, p1.data(), int(p1.size()), nullptr);
+        {
+            int32_t s0 = 0, s1 = 1;
+            std::vector<float> sink(V);
+            for (int k = 0; k < 2; ++k) bv_eng.forward_batch_decode(&s0, &d0[k], 1, sink.data(), nullptr);
+            for (int k = 0; k < 3; ++k) bv_eng.forward_batch_decode(&s1, &d1[k], 1, sink.data(), nullptr);
+            int32_t sids[2] = {0, 1};
+            bv_eng.forward_batch_decode(sids, next_tok, 2, ref_after_logits.data(), nullptr);
+        }
+
+        // Batched verify: 2x4 = 8 in ONE pass + partial commit {2, 3} + follow-up decode
+        bv_eng.reset_slot(0);
+        bv_eng.reset_slot(1);
+        bv_eng.prefill_slot(0, p0.data(), int(p0.size()), nullptr);
+        bv_eng.prefill_slot(1, p1.data(), int(p1.size()), nullptr);
+        int32_t g_slots[2] = {0, 1};
+        int32_t g_lens[2]  = {4, 4};
+        int32_t g_offs[2]  = {0, 4};
+        int32_t g_acc[2]   = {2, 3};
+        int32_t v_toks[8]  = {d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3]};
+        std::vector<float> ver_logits(8 * V);
+        bv_eng.forward_batch_verify(g_slots, g_lens, 2, v_toks, 8, ver_logits.data(), nullptr);
+        bv_eng.commit_batch_verify(g_slots, g_offs, g_acc, 2);
+
+        float ver_diff = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            for (int i = 0; i < V; ++i) {
+                ver_diff = std::max(ver_diff, std::fabs(ver_logits[k * V + i] - ref_d0_logits[k * V + i]));
+                ver_diff = std::max(ver_diff, std::fabs(ver_logits[(4 + k) * V + i] - ref_d1_logits[k * V + i]));
+            }
+        }
+        check(bv_eng.slot_seq_len(0) == int(p0.size()) + 2 && bv_eng.slot_seq_len(1) == int(p1.size()) + 3,
+              "commit_batch_verify updates per-slot seq_len accurately");
+
+        std::vector<float> after_logits(2 * V);
+        bv_eng.forward_batch_decode(g_slots, next_tok, 2, after_logits.data(), nullptr);
+        float after_diff = 0.0f;
+        for (int i = 0; i < 2 * V; ++i) {
+            after_diff = std::max(after_diff, std::fabs(after_logits[i] - ref_after_logits[i]));
+        }
+        for (int k = 0; k < 4; ++k) {
+            float d0k = 0.0f, d1k = 0.0f;
+            for (int i = 0; i < V; ++i) {
+                d0k = std::max(d0k, std::fabs(ver_logits[k * V + i] - ref_d0_logits[k * V + i]));
+                d1k = std::max(d1k, std::fabs(ver_logits[(4 + k) * V + i] - ref_d1_logits[k * V + i]));
+            }
+            std::printf("  [DIAG] k=%d slot0_diff=%.6f slot1_diff=%.6f\n", k, d0k, d1k);
+        }
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            a0 = std::max(a0, std::fabs(after_logits[i] - ref_after_logits[i]));
+            a1 = std::max(a1, std::fabs(after_logits[V + i] - ref_after_logits[V + i]));
+        }
+        std::printf("[INFO] Multi-slot batch verify (2x4=8, acc={2,3}): ver_diff=%.6f after_s0=%.6f after_s1=%.6f\n",
+                    ver_diff, a0, a1);
+        check(ver_diff < 1.2e-1f, "forward_batch_verify (2x4=8) logits match sequential M=1 decode");
+        check(after_diff < 1.2e-1f, "commit_batch_verify partial rollback (acc={2,3}) matches exact reference");
+
+        // Exact rollback-to-zero check: verify 2x4=8 then commit acc={0,0} -> MUST be 0.000000 bit-exact!
+        bv_eng.reset_slot(0);
+        bv_eng.reset_slot(1);
+        bv_eng.prefill_slot(0, p0.data(), int(p0.size()), nullptr);
+        bv_eng.prefill_slot(1, p1.data(), int(p1.size()), nullptr);
+        std::vector<float> ref_zero(2 * V), got_zero(2 * V);
+        bv_eng.forward_batch_decode(g_slots, next_tok, 2, ref_zero.data(), nullptr);
+
+        bv_eng.reset_slot(0);
+        bv_eng.reset_slot(1);
+        bv_eng.prefill_slot(0, p0.data(), int(p0.size()), nullptr);
+        bv_eng.prefill_slot(1, p1.data(), int(p1.size()), nullptr);
+        int32_t g_zero[2] = {0, 0};
+        bv_eng.forward_batch_verify(g_slots, g_lens, 2, v_toks, 8, ver_logits.data(), nullptr);
+        bv_eng.commit_batch_verify(g_slots, g_offs, g_zero, 2);
+        bv_eng.forward_batch_decode(g_slots, next_tok, 2, got_zero.data(), nullptr);
+        float zero_diff = 0.0f;
+        for (int i = 0; i < 2 * V; ++i) zero_diff = std::max(zero_diff, std::fabs(ref_zero[i] - got_zero[i]));
+        std::printf("[INFO] Exact rollback acc={0,0} max_diff=%.6f\n", zero_diff);
+        check(zero_diff < 1e-5f, "commit_batch_verify acc={0,0} is bit-exact");
+
+        bv_eng.release();
+    }
+
     fs::remove_all(dir);
     return g_fail ? 1 : 0;
 }

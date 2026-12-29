@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "prefix_telemetry.hpp"
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
 #include "vision_tower.hpp"
@@ -56,10 +57,14 @@ struct ServerConfig {
     // Derive a thinking budget from the request's reasoning_effort (see effort_think_budget) when the
     // request sends no explicit budget. Off by default for the same reason as think_budget.
     bool think_budget_from_effort = false;
+    float think_budget_ratio = 0.0f;       // --think-budget-ratio <0..0.95>: cap reasoning as fraction of max_tokens
+    int idle_exit_s = 0;                   // --idle-exit-s <sec>: cleanly exit after N idle seconds (0=off)
+    int max_queue = 0;                     // --max-queue <N>: return 429 when queue_depth >= N (0=unlimited)
     int photon_threshold = 8192;
     int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
     bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)
     bool web_search_enabled = false;       // --web-tools / --web-search / --no-web-search (opt-in by default)
+    std::string ext_tools_path;            // --ext-tools <script>: external tool provider (--list / --call <name>)
     // Phase-1 Multi-Tenant PHOTON-LSA Memory Bank
     std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
     std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
@@ -127,11 +132,14 @@ private:
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
+    std::atomic<int64_t> last_activity_s_{0};
+    std::atomic<bool> spill_dirty_{false};
+    std::atomic<bool> stop_requested_{false};
     float calibrated_m1_ms_[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // [0]=<2K, [1]=2K..32K, [2]=32K..128K, [3]=>=128K; guarded by gen_mtx_
     // Cumulative totals for GET /metrics. Times are microseconds so they stay integral atomics.
-    struct Stats {
+    struct Stats : PrefixHitTelemetry {
         std::atomic<uint64_t> completed{0}, cancelled{0}, zero_output{0};
-        std::atomic<uint64_t> prompt_tokens{0}, prefix_hit_tokens{0}, output_tokens{0}, reasoning_tokens{0};
+        std::atomic<uint64_t> prompt_tokens{0}, output_tokens{0}, reasoning_tokens{0};
         std::atomic<uint64_t> prefill_us{0}, decode_us{0}, decode_tokens{0};
         std::atomic<uint64_t> spec_steps{0}, spec_accepted{0}, m1_steps{0}, think_forced{0};
     } stats_;

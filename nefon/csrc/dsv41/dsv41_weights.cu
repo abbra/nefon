@@ -761,31 +761,36 @@ size_t Dsv41Weights::promote_hot_experts(
     if (tp_mode_) {
         const int nl = static_cast<int>(tp_layers_[0].size());
         struct SwapPair { int li; int e_hot; int e_cold; };
-        std::vector<SwapPair> plan;
+        std::vector<SwapPair> plan_r[kTpRanks];
+        size_t total_planned = 0;
+        const uint32_t margin = has_hot_profile_ ? 16u : 1u;
         for (int li = 0; li < nl; ++li) {
-            const auto& lw0 = tp_layers_[0][li];
-            std::vector<int> cold_cands, vram_cands;
-            for (int e = 0; e < lw0.num_experts; ++e) {
-                if (lw0.expert_host_ptrs[e] != nullptr && lw0.expert_hits[e] > 0) cold_cands.push_back(e);
-                else if (lw0.expert_vram_ptrs[e] != nullptr) vram_cands.push_back(e);
-            }
-            if (cold_cands.empty() || vram_cands.empty()) continue;
-            std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) { return lw0.expert_hits[a] > lw0.expert_hits[b]; });
-            std::sort(vram_cands.begin(), vram_cands.end(), [&](int a, int b) { return lw0.expert_hits[a] < lw0.expert_hits[b]; });
-            const int lim = std::min(max_swaps_per_layer, static_cast<int>(std::min(cold_cands.size(), vram_cands.size())));
-            const uint32_t margin = has_hot_profile_ ? 4u : 1u;
-            for (int k = 0; k < lim; ++k) {
-                if (lw0.expert_hits[cold_cands[k]] <= lw0.expert_hits[vram_cands[k]] + margin) break;
-                plan.push_back({li, cold_cands[k], vram_cands[k]});
+            auto& hits = tp_layers_[0][li].expert_hits;
+            for (int r = 0; r < kTpRanks; ++r) {
+                const auto& lwr = tp_layers_[r][li];
+                std::vector<int> cold_cands, vram_cands;
+                for (int e = 0; e < lwr.num_experts; ++e) {
+                    if (lwr.expert_host_ptrs[e] != nullptr && hits[e] > 0) cold_cands.push_back(e);
+                    else if (lwr.expert_vram_ptrs[e] != nullptr) vram_cands.push_back(e);
+                }
+                if (cold_cands.empty() || vram_cands.empty()) continue;
+                std::sort(cold_cands.begin(), cold_cands.end(), [&](int a, int b) { return hits[a] > hits[b]; });
+                std::sort(vram_cands.begin(), vram_cands.end(), [&](int a, int b) { return hits[a] < hits[b]; });
+                const int lim = std::min(max_swaps_per_layer, static_cast<int>(std::min(cold_cands.size(), vram_cands.size())));
+                for (int k = 0; k < lim; ++k) {
+                    if (hits[cold_cands[k]] <= hits[vram_cands[k]] + margin) break;
+                    plan_r[r].push_back({li, cold_cands[k], vram_cands[k]});
+                    ++total_planned;
+                }
             }
             // Gentle EMA decay when counters grow large so the cache stays adaptable across topics
             uint32_t mx_h = 0;
-            for (uint32_t v : lw0.expert_hits) if (v > mx_h) mx_h = v;
+            for (uint32_t v : hits) if (v > mx_h) mx_h = v;
             if (mx_h > 4096u) {
-                for (uint32_t& v : lw0.expert_hits) v = (v + 1u) >> 1;
+                for (uint32_t& v : hits) v = (v + 1u) >> 1;
             }
         }
-        if (plan.empty()) return 0;
+        if (total_planned == 0) return 0;
         if (swap_bounce_pin_.size() != kTpRanks) {
             for (uint8_t* p : swap_bounce_pin_) if (p) cudaFreeHost(p);
             swap_bounce_pin_.assign(kTpRanks, nullptr);
@@ -796,6 +801,7 @@ size_t Dsv41Weights::promote_hot_experts(
         }
         std::vector<std::thread> ths;
         for (int r = 0; r < kTpRanks; ++r) {
+            if (plan_r[r].empty()) continue;
             ths.emplace_back([&, r]() {
                 HF_CUDA_CHECK(cudaSetDevice(gpus_[r]));
                 if (!swap_stream_[r]) HF_CUDA_CHECK(cudaStreamCreateWithFlags(&swap_stream_[r], cudaStreamNonBlocking));
@@ -819,7 +825,7 @@ size_t Dsv41Weights::promote_hot_experts(
                     pend[sl].hptr = nullptr;
                 };
                 int sl = 0;
-                for (const auto& sp : plan) {
+                for (const auto& sp : plan_r[r]) {
                     finish_slot(sl);
                     auto& lw = tp_layers_[r][sp.li];
                     const size_t eb = lw.expert_layout.total_bytes;
@@ -836,7 +842,7 @@ size_t Dsv41Weights::promote_hot_experts(
             });
         }
         for (auto& th : ths) th.join();
-        return plan.size();
+        return total_planned;
     }
     const int ng = static_cast<int>(gpus_.size());
     std::atomic<size_t> total_swaps{0};
@@ -1045,6 +1051,9 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
 
         lw.gate_weight = static_cast<const half*>(upload_raw_tensor(st, pfx + "ffn.gate.weight", arena, bounce, bounce_cap, stream));
         lw.gate_bias   = upload_as_f32(st, pfx + "ffn.gate.bias", arena, bounce, bounce_cap, stream);
+        if (!is_mtp && st.has_tensor(pfx + "ffn.gate.bias_vl")) {
+            lw.gate_bias_vl = upload_as_f32(st, pfx + "ffn.gate.bias_vl", arena, bounce, bounce_cap, stream);
+        }
         lw.shared_w1   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w1", arena, bounce, bounce_cap, stream,
                                                   H, inter, 0, H, inter_off, inter_r);
         lw.shared_w3   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w3", arena, bounce, bounce_cap, stream,
@@ -1135,7 +1144,11 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
         for (int li = 0; li < nl; ++li) {
             vcnt[li] = std::clamp(static_cast<int>(std::floor(lo * lw_wt[li])), 0, cfg_.n_routed_experts);
         }
-        std::vector<uint8_t> in_vram(static_cast<size_t>(nl) * cfg_.n_routed_experts, 0);
+        // Per-rank independent static expert pinning (100% lossless!):
+        // Under asymmetric NEFON_DSV41_TP4_SHARDS (e.g. 6,5,4,3;5,6,4,3), ranks with smaller tile shards
+        // (e.g. PCIe Gen3 x8 GPU 3) automatically pin 1.5x-2.2x MORE static hot experts in their 24 GiB VRAM!
+        std::vector<uint8_t> in_vram_r[kTpRanks];
+        for (int r = 0; r < ng; ++r) in_vram_r[r].assign(static_cast<size_t>(nl) * cfg_.n_routed_experts, 0);
         bool used_hot_profile = false;
         std::string hp_path;
         if (const char* env_hp = std::getenv("NEFON_DSV41_HOT_PROFILE"); env_hp && env_hp[0] != '\0') {
@@ -1157,34 +1170,32 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
                 }
                 if (ok_read) {
                     struct Item { double gain; int li; int e; bool operator<(const Item& o) const { return gain < o.gain; } };
-                    std::priority_queue<Item> pq;
-                    for (int li = 0; li < nl; ++li) {
-                        size_t max_b = 0;
-                        for (int r = 0; r < ng; ++r) max_b = std::max(max_b, tp_layers_[r][li].expert_layout.total_bytes);
-                        double inv_b = 1.0 / static_cast<double>(std::max<size_t>(1, max_b));
-                        for (int e = 0; e < cfg_.n_routed_experts; ++e) {
-                            double g = static_cast<double>(hcnt[static_cast<size_t>(li) * cfg_.n_routed_experts + e] + 1ULL) * inv_b;
-                            pq.push({g, li, e});
+                    size_t picked_r[kTpRanks] = {};
+                    for (int r = 0; r < ng; ++r) {
+                        std::priority_queue<Item> pq;
+                        for (int li = 0; li < nl; ++li) {
+                            const size_t eb = std::max<size_t>(1, tp_layers_[r][li].expert_layout.total_bytes);
+                            const double inv_b = 1.0 / static_cast<double>(eb);
+                            for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                                const double g = static_cast<double>(hcnt[static_cast<size_t>(li) * cfg_.n_routed_experts + e] + 1ULL) * inv_b;
+                                pq.push({g, li, e});
+                            }
+                        }
+                        size_t rem_r = avail[r];
+                        while (!pq.empty()) {
+                            Item it = pq.top(); pq.pop();
+                            const size_t eb = tp_layers_[r][it.li].expert_layout.total_bytes;
+                            if (rem_r >= eb) {
+                                rem_r -= eb;
+                                in_vram_r[r][static_cast<size_t>(it.li) * cfg_.n_routed_experts + it.e] = 1;
+                                ++picked_r[r];
+                            }
                         }
                     }
-                    std::vector<size_t> rem(avail, avail + ng);
-                    size_t picked = 0;
-                    while (!pq.empty()) {
-                        Item it = pq.top(); pq.pop();
-                        bool fits = true;
-                        for (int r = 0; r < ng; ++r) {
-                            if (rem[r] < tp_layers_[r][it.li].expert_layout.total_bytes) { fits = false; break; }
-                        }
-                        if (fits) {
-                            for (int r = 0; r < ng; ++r) rem[r] -= tp_layers_[r][it.li].expert_layout.total_bytes;
-                            in_vram[static_cast<size_t>(it.li) * cfg_.n_routed_experts + it.e] = 1;
-                            ++picked;
-                        }
-                    }
-                    used_hot_profile = (picked > 0);
+                    used_hot_profile = (picked_r[0] > 0);
                     if (used_hot_profile) {
                         has_hot_profile_ = true;
-                        uint32_t prior_max = 256;
+                        uint32_t prior_max = 512;
                         if (const char* pm = std::getenv("NEFON_DSV41_HOT_PRIOR_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
                             prior_max = static_cast<uint32_t>(std::strtoul(pm, nullptr, 10));
                         }
@@ -1203,16 +1214,29 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
                             }
                         }
                         if (opts.verbose) {
-                            std::printf("[Dsv41Weights TP=4] Loaded greedy Zipf hot-expert profile from %s (%zu experts pinned to VRAM, prior_max=%u)\n",
-                                        hp_path.c_str(), picked, prior_max);
+                            std::printf("[Dsv41Weights TP=4] Loaded per-rank greedy Zipf hot-expert profile from %s (pinned r=[%zu,%zu,%zu,%zu], prior_max=%u)\n",
+                                        hp_path.c_str(), picked_r[0], picked_r[1], picked_r[2], picked_r[3], prior_max);
                         }
                     }
                 }
             }
         }
         if (!used_hot_profile) {
-            for (int li = 0; li < nl; ++li) {
-                for (int e = 0; e < vcnt[li]; ++e) in_vram[static_cast<size_t>(li) * cfg_.n_routed_experts + e] = 1;
+            for (int r = 0; r < ng; ++r) {
+                double lo_r = 0.0, hi_r = static_cast<double>(cfg_.n_routed_experts) * 10.0;
+                for (int it = 0; it < 40; ++it) {
+                    double mid = 0.5 * (lo_r + hi_r);
+                    size_t used = 0;
+                    for (int li = 0; li < nl; ++li) {
+                        int cnt = std::clamp(static_cast<int>(std::floor(mid * lw_wt[li])), 0, tp_layers_[r][li].num_experts);
+                        used += static_cast<size_t>(cnt) * tp_layers_[r][li].expert_layout.total_bytes;
+                    }
+                    if (used <= avail[r]) lo_r = mid; else hi_r = mid;
+                }
+                for (int li = 0; li < nl; ++li) {
+                    int cnt = std::clamp(static_cast<int>(std::floor(lo_r * lw_wt[li])), 0, cfg_.n_routed_experts);
+                    for (int e = 0; e < cnt; ++e) in_vram_r[r][static_cast<size_t>(li) * cfg_.n_routed_experts + e] = 1;
+                }
             }
         }
 
@@ -1236,34 +1260,38 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
         constexpr size_t kMaxSlabBytes = 2ULL << 30;
         std::vector<size_t> slab_sizes;
         size_t cur_sb = 0;
+        size_t rank_vram_cnt[kTpRanks] = {};
+        size_t rank_host_cnt[kTpRanks] = {};
         for (int li = 0; li < nl; ++li) {
             for (int e = 0; e < cfg_.n_routed_experts; ++e) {
-                bool can_vram = (in_vram[static_cast<size_t>(li) * cfg_.n_routed_experts + e] != 0);
-                for (int r = 0; r < ng && can_vram; ++r) {
-                    if (arenas_[r]->remaining() < tp_layers_[r][li].expert_layout.total_bytes) can_vram = false;
-                }
-                if (can_vram) {
-                    for (int r = 0; r < ng; ++r) {
-                        const size_t eb = tp_layers_[r][li].expert_layout.total_bytes;
+                for (int r = 0; r < ng; ++r) {
+                    const size_t eb = tp_layers_[r][li].expert_layout.total_bytes;
+                    const bool want_vram = (in_vram_r[r][static_cast<size_t>(li) * cfg_.n_routed_experts + e] != 0) &&
+                                           (arenas_[r]->remaining() >= eb);
+                    if (want_vram) {
                         uint8_t* dp = static_cast<uint8_t*>(arenas_[r]->alloc(eb, "tp_vram_exp", 256));
                         tp_layers_[r][li].expert_vram_ptrs[e] = dp;
                         vjobs[r].push_back({li, e, dp});
-                    }
-                    ++vram_expert_count_;
-                } else {
-                    for (int r = 0; r < ng; ++r) {
-                        const size_t eb = tp_layers_[r][li].expert_layout.total_bytes;
+                        ++rank_vram_cnt[r];
+                    } else {
                         if (cur_sb + eb > kMaxSlabBytes && cur_sb > 0) {
                             slab_sizes.push_back(cur_sb);
                             cur_sb = 0;
                         }
                         hjobs.push_back({li, r, e, slab_sizes.size(), cur_sb});
                         cur_sb += eb;
+                        ++rank_host_cnt[r];
                     }
-                    ++host_expert_count_;
                 }
             }
         }
+        size_t sum_vram = 0, max_host = 0;
+        for (int r = 0; r < ng; ++r) {
+            sum_vram += rank_vram_cnt[r];
+            max_host = std::max(max_host, rank_host_cnt[r]);
+        }
+        vram_expert_count_ += (sum_vram + static_cast<size_t>(ng / 2)) / static_cast<size_t>(ng);
+        host_expert_count_ += max_host;
         if (cur_sb > 0) slab_sizes.push_back(cur_sb);
         std::vector<uint8_t*> slab_bases;
         for (size_t sb : slab_sizes) slab_bases.push_back(static_cast<uint8_t*>(alloc_host_pinned_slab(sb)));
@@ -1528,6 +1556,9 @@ void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& op
         lw.gate_weight = static_cast<const half*>(
             upload_raw_tensor(st, pfx + "ffn.gate.weight", arena, bounce, bounce_cap, stream));
         lw.gate_bias = upload_as_f32(st, pfx + "ffn.gate.bias", arena, bounce, bounce_cap, stream);
+        if (!is_mtp && st.has_tensor(pfx + "ffn.gate.bias_vl")) {
+            lw.gate_bias_vl = upload_as_f32(st, pfx + "ffn.gate.bias_vl", arena, bounce, bounce_cap, stream);
+        }
         lw.shared_w1 = upload_exl3_linear(st, pfx + "ffn.shared_experts.w1", arena, bounce, bounce_cap, stream, H, inter);
         lw.shared_w3 = upload_exl3_linear(st, pfx + "ffn.shared_experts.w3", arena, bounce, bounce_cap, stream, H, inter);
         lw.shared_w2 = upload_exl3_linear(st, pfx + "ffn.shared_experts.w2", arena, bounce, bounce_cap, stream, inter, H);

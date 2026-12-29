@@ -1110,4 +1110,41 @@ void launch_speculative_verify_248k(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+
+// ============================================================================
+// Constrained decoding: apply a token bitmask to the FP32 logits.
+// Bit i of `bitmask` (word i/32, bit i%32) allows token i; every other logit
+// becomes -INFINITY, so the existing greedy / top-p / speculative-verify kernels
+// run unchanged. A nullptr mask is a no-op: unconstrained steps pay zero.
+// ============================================================================
+namespace {
+
+__global__ __launch_bounds__(256)
+void apply_token_bitmask_kernel(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ bitmask,
+    int vocab_size
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= vocab_size) return;
+    const uint32_t words = __ldg(bitmask + (i >> 5));
+    if (((words >> (i & 31)) & 1u) == 0u) {
+        logits[i] = -INFINITY;
+    }
+}
+
+} // namespace
+
+void launch_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream
+) {
+    if (d_logits == nullptr || d_bitmask == nullptr || vocab_size <= 0) return;
+    const int blocks = (vocab_size + 255) / 256;
+    apply_token_bitmask_kernel<<<blocks, 256, 0, stream>>>(d_logits, d_bitmask, vocab_size);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 } // namespace hf

@@ -11,6 +11,9 @@
 
 #include "dsv41_config.hpp"
 #include "dsv41_kernels.cuh"
+#include "dsv41_paged_kv.hpp"
+#include "dsv41_sidecar.cuh"
+#include "dsv41_dsml_drafter.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_tp4_comm.cuh"
 #include "dsv41_weights.cuh"
@@ -30,7 +33,7 @@ struct Dsv41EngineOptions {
     int attn_tile_t = 512;
     int moe_slice_t = 1024;
     size_t vram_reserve_bytes = 2432ULL << 20;
-    size_t lru_safety_margin_bytes = 512ULL << 20;
+    size_t lru_safety_margin_bytes = 800ULL << 20;  // Reserve headroom for 366 MiB KV pool + BF16 sidecars + concurrent VisionEncoder/cuBLAS
     bool enable_dspark = true;
     float dspark_conf_threshold = 0.35f;
     bool enable_photon = true;
@@ -41,7 +44,7 @@ struct Dsv41EngineOptions {
     bool verbose = true;
     size_t prefix_cache_bytes = 16384ULL << 20; // 0 = disabled (--no-prefix-ring); env NEFON_DSV41_PREFIX_CACHE_MIB overrides
     std::string session_file;      // optional disk persistence file (--session-resume / --prefix-ring-file)
-    int max_batch_slots = 1;       // 1..4 concurrent KV slots for lockstep batched decode (--max-batch)
+    int max_batch_slots = 1;       // 1..16 concurrent KV slots for paged continuous batching (--max-batch)
 };
 
 struct Dsv41GenParams {
@@ -49,11 +52,29 @@ struct Dsv41GenParams {
     float temperature = 0.0f;
     float top_p = 0.95f;
     int top_k = 40;
+    float min_p = 0.0f;
+    bool adaptive_sampling = false; // true when client omitted temperature and NEFON_DSV41_ADAPTIVE_SAMPLER!=0
+    float unbound_alpha = 0.0f;     // >0 activates Runtime Unbound Switch (0.0 = default OFF, 0% perturbation)
     bool use_dspark = true;
     int harness_prefix_tokens = 0; // if >= 256 and < N, pin an exact full-ring snapshot at this boundary
     std::vector<int32_t> stop_token_ids;
     std::function<bool(int32_t token_id)> on_token;
     const std::atomic<bool>* should_yield = nullptr; // optional: return finish_reason="yield" after current step (keeps KV intact)
+    const std::atomic<bool>* clean_stop = nullptr;   // optional: set by on_token on clean DSML fast-stop (preserves prefix cache)
+    int think_budget_tokens = 0;                     // soft think-budget ceiling (auto 80% reserve when >=512)
+    int reasoning_effort = 75;                       // 1..100 parsed reasoning effort
+    int min_think_tokens = 0;                        // soft </think> logit floor for xhigh/max deep/creative prompts
+    bool creative_post_think = false;                // auto creative T=0.70, min_p=0.045 AFTER </think> on poetry/music/story
+    bool started_in_thinking = false;                // true if generation prompt ends inside <think>
+    bool enable_loop_guard = true;                   // Dsv41LoopGuard (also gated by NEFON_DSV41_LOOP_GUARD!=0)
+    std::shared_ptr<const DsmlTrieDrafter> dsml_drafter; // optional compiled per-request DSML Token-ID Trie drafter
+    std::string response_format_json;                // optional serialized OpenAI response_format for ConstrainedGrammar
+    // DeepSeek Harness (/v1/messages) scheduling & session metadata
+    std::string session_id;
+    std::string parent_session_id;
+    std::string user_id;
+    bool is_compact = false;
+    int priority_lane = -1; // -1=auto, 0=micro/urgent, 1=interactive, 2=bulk
 };
 
 struct Dsv41GenResult {
@@ -68,8 +89,11 @@ struct Dsv41GenResult {
     int spec_accepted = 0;
     int suffix_steps = 0;
     int suffix_accepted = 0;
+    int dsml_trie_steps = 0;
+    int dsml_trie_accepted = 0;
     int decode_steps = 0;
     bool used_photon = false;
+    bool loop_guard_triggered = false;
     bool aborted = false;
 };
 
@@ -90,6 +114,9 @@ struct Dsv41KvState {
         int cap = 0;
         int causal_offset = 0;
         bool use_fp4 = true;
+        bool paged = false;            // if true, ckv_codes..ik_b256_max alias Dsv41PagedKvPool (non-owning!)
+        int32_t* d_page_table = nullptr;
+        int page_table_cap = 0;
         float* ckv = nullptr;
         float* ik  = nullptr;
         uint8_t* ckv_codes = nullptr;
@@ -134,6 +161,7 @@ struct Dsv41KvState {
 
     void init(const Dsv41Weights& w, int max_seq);
     void init_for_rank(const Dsv41Weights& w, int max_seq, int rank);
+    void init_for_rank_paged(const Dsv41Weights& w, int max_seq, int rank, const Dsv41PagedKvPool& pool);
     void reset(const std::vector<cudaStream_t>& streams);
     void release(const Dsv41Weights& w);
     void save_spec_checkpoint(int n_tokens, const std::vector<cudaStream_t>& streams, const std::vector<int>& gpus);
@@ -180,7 +208,8 @@ public:
         float temperature,
         float top_p,
         int top_k,
-        uint64_t& rng_state
+        uint64_t& rng_state,
+        float min_p = 0.0f
     );
 
     void dspark_seed(int p0, int n_rows, int tap_row_offset = 0);
@@ -196,15 +225,106 @@ public:
     const Dsv41Config& config() const { return weights_.config(); }
     const Dsv41EngineOptions& options() const { return opts_; }
     const Dsv41KvState& kv_state() const { return kv_; }
+    static constexpr int kMaxBatchSlots = 16;
     int max_batch_slots() const { return max_batch_slots_; }
+    bool paged_kv_enabled() const { return paged_kv_enabled_; }
     int active_slot() const { return active_slot_; }
     void set_active_slot(int slot);
+    void set_slot_unbound_alpha(int slot, float alpha);
+    float slot_unbound_alpha(int slot) const;
+    void set_slot_has_vision(int slot, bool has_vis);
+    bool slot_has_vision(int slot) const;
+    struct SidecarStatus {
+        uint64_t epoch = 0;
+        std::string core_path;
+        std::string unbound_path;
+        int core_ffn_layers = 0;
+        int core_bias_layers = 0;
+        int unbound_ffn_layers = 0;
+        int unbound_proj_layers = 0;
+    };
+    // Hot-reload Core (Slot 0) and/or Unbound (Slot 1) sidecars on all TP4 GPUs (<1s). Caller must hold exclusive access.
+    void reload_sidecar_tp4(bool update_core, const std::string& core_path,
+                            bool update_unbound, const std::string& unbound_path);
+    void set_vision_overlay_path(const std::string& path) { vision_overlay_path_ = path; }
+    uint64_t sidecar_fingerprint() const;
+    SidecarStatus sidecar_status() const;
+    // Run exact TP4 forward on `tokens` (<= prefill_chunk) and capture HC-averaged last-token residual [5120] F32
+    // at each layer in `layers`, plus optional per-layer [384] routed expert hit counts. Resets slot 0 afterwards.
+    void extract_last_layer_states_tp4(
+        const std::vector<int32_t>& tokens,
+        const std::vector<int>& layers,
+        std::vector<std::vector<float>>& out_mean_h,
+        std::vector<std::vector<uint32_t>>* out_moe_hist = nullptr,
+        float unbound_alpha = 0.0f
+    );
     size_t prefix_match_len(const std::vector<int32_t>& prompt_tokens) const;
     void prefill_for_batch_slot(int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
                                 std::vector<float>& out_logits, int& out_cached, bool& out_photon);
     void save_slot_prefix_cache(int slot);
     void decode_batch_tp4(const int* slots, const int32_t* tokens, int B, bool all_greedy,
                           int32_t* out_argmax, std::vector<float>* out_logits);
+
+    struct RaggedSpecSlotIn {
+        int slot = 0;
+        int32_t cur_tok = 0;
+        float temperature = 0.0f;
+        float top_p = 1.0f;
+        int top_k = 0;
+        float min_p = 0.0f;
+        int32_t suppress_tok = -1;                   // optional token ID to softly bias (e.g. </think>)
+        float suppress_bias = 0.0f;                  // additive logit bias (negative suppresses)
+        uint64_t* rng = nullptr;
+        std::vector<int32_t> drafts;
+        std::vector<float> confs;
+        // Optional speculative tree topology (size == 1 + drafts.size(), [0] = -1, [i] = parent row in [0, i-1]).
+        // Empty => standard linear chain verification.
+        std::vector<int32_t> tree_parents;
+        // Optional Constrained JSON grammar mask (GaaD-lite): drafts[0..forced_accept_count-1] are
+        // deterministically forced (100% accepted without sampling), then row `forced_accept_count`
+        // is sampled via `sample_masked_token` against `grammar_mask`.
+        const uint32_t* grammar_mask = nullptr;
+        int forced_accept_count = 0;
+        // Optional boundary token (e.g. </think>): stop verifying speculative drafts right after emitting it
+        // so grammar constraints activate cleanly on the very next token.
+        int32_t stop_spec_at_tok = -1;
+    };
+    struct RaggedSpecSlotOut {
+        int accepted = 0;
+        std::vector<int32_t> emitted; // always 1 + accepted lossless verified tokens
+    };
+    bool dspark_enabled() const { return opts_.enable_dspark && weights_.num_mtp_layers() == 3; }
+    int dspark_block_size() const { return weights_.config().dspark_block_size; }
+    void get_slot_token_history(int slot, std::vector<int32_t>& out) const;
+    void dspark_draft_batch_tp4(
+        const int* slots, const int32_t* prev_toks, int B_ds,
+        std::vector<int32_t>* out_tokens, std::vector<float>* out_confs
+    );
+    // 3-Branch 8-Node lossless DSpark Markov Tree drafter for solo B=1 decode (<0.15ms extra Markov GEMV).
+    void dspark_draft_tree_tp4(
+        int slot, int32_t prev_tok, int max_nodes,
+        std::vector<int32_t>& out_drafts,
+        std::vector<float>& out_confs,
+        std::vector<int32_t>& out_parents
+    );
+    void decode_ragged_spec_tp4(const RaggedSpecSlotIn* inputs, int B, RaggedSpecSlotOut* outputs);
+
+    struct MultiPrefillReq {
+        int slot = 0;
+        const int32_t* tokens = nullptr;
+        int len = 0;
+        bool run_l21_39 = true;
+        std::vector<float>* out_last_logits = nullptr;
+        const std::unordered_map<int, const __nv_bfloat16*>* embed_overrides = nullptr;
+    };
+    void prefill_multi_tp4(const MultiPrefillReq* reqs, int K);
+    int prepare_slot_prefix_tp4(int slot, const std::vector<int32_t>& prompt_tokens,
+                                std::vector<float>* out_exact_logits = nullptr, int max_hit_pos = -1);
+    void finalize_slot_prefill_tp4(int slot, int N_prompt, int p_hit,
+                                   const std::vector<float>& last_logits,
+                                   bool save_snapshot = true, bool pin_root = false);
+    void dspark_seed_slot_tp4(int slot, int p0, int n_rows, int tap_row_offset);
+
     int slot_pos(int slot) const;
     void invalidate_slot_live_logits();
     void print_tp4_graph_stats() const;
@@ -213,6 +333,12 @@ public:
     uint64_t get_pg_hits() const { return ws_.empty() ? 0 : ws_[0].stat_pg_hits; }
     uint64_t get_ghost_skipped() const { return ws_.empty() ? 0 : ws_[0].stat_ghost_skipped; }
     void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
+    void set_dspark_cum_threshold(float v) { dspark_cum_th_ = v; }
+    float dspark_cum_threshold() const { return dspark_cum_th_; }
+    void set_moe_tail_skip(float frac, int min_keep);
+    float moe_tail_skip_frac() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->frac : 0.0f; }
+    int moe_tail_min_keep() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->min_keep : 4; }
+    bool tp4_ar_bf16() const { return tp4_comm_.ar_bf16(); }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
     void set_tp4_ar_int16(bool v) { if (tp4_comm_.ar_int16() != v) { tp4_comm_.set_ar_int16(v); invalidate_tp4_graphs(); } }
     void clear_prefix_cache();
@@ -228,6 +354,14 @@ public:
     size_t load_prefix_ring_disk(const std::string& path);
     void set_embed_overrides(std::vector<int> positions, std::vector<__nv_bfloat16> rows_bf16);
     void clear_embed_overrides();
+    void extract_l20_boundary_tp4(
+        const std::vector<int32_t>& tokens,
+        std::vector<uint16_t>& out_h20_bf16,
+        std::vector<float>& out_pre19,
+        std::vector<float>& out_ref_logprobs,
+        std::vector<int32_t>& out_top1_ids,
+        std::vector<float>& out_top1_vals
+    );
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
         if (weights_.is_tp() && !ws_.empty()) {
@@ -273,6 +407,8 @@ private:
         int32_t* moe_idx = nullptr;
         float*   moe_w = nullptr;
         half*    moe_sc = nullptr;
+        uint8_t* d_is_vis = nullptr; // [T_act] 1=vision token, 0=text
+        float*   d_row_alphas = nullptr; // [T_act] per-row Unbound Switch alpha (0.0 = OFF)
 
         float2* rope_win = nullptr;
         float2* rope_comp = nullptr;
@@ -303,6 +439,15 @@ private:
         half*  d_ds_m1_f16 = nullptr;
         float* d_ds_conf = nullptr;
         __nv_bfloat16* d_ds_noise = nullptr;
+        int32_t* d_ds_prev_toks = nullptr;
+        Dsv41RaggedMeta* d_ragged_meta = nullptr;
+        int32_t* d_ragged_keep = nullptr;
+        // Tiny (<1 MiB/GPU) scratch buffers for lossless DSpark 8-node tree verification:
+        float*    d_tree_kv_save   = nullptr; // [40, 8, head_dim]
+        half*     d_tree_comp_x    = nullptr; // [4, 8, H]
+        uint32_t* d_tree_comp_mask = nullptr; // [4, 8]
+        int32_t*  d_tree_pair_pos  = nullptr; // [8]
+        int32_t*  d_tree_win_rows  = nullptr; // [8]
     };
 
     void run_layer_range(
@@ -337,6 +482,8 @@ private:
     bool last_flat_moe_ = true;
     bool record_pf_hist_ = false;
     bool pf_hist_valid_ = false;
+    bool has_vis_toks_ = false;
+    float dspark_cum_th_ = -1.0f; // <0 => use default/env NEFON_DSV41_DSPARK_CUM
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;
@@ -388,6 +535,16 @@ private:
     bool compute_head_sample_tp4(int T_rows, int max_chk, float temperature, float top_p, int top_k,
                                  uint64_t& rng_state, const int32_t* drafts, int K,
                                  std::vector<int32_t>& out_toks);
+    void compute_head_sample_ragged_tp4(
+        int M_rows, int B,
+        const int32_t* slot_off, const int32_t* slot_len,
+        const float* slot_temp, const float* slot_top_p, const int* slot_top_k,
+        const float* slot_min_p,
+        uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
+        std::vector<int32_t>& out_toks,
+        const int32_t* slot_sup_tok = nullptr, const float* slot_sup_bias = nullptr,
+        const uint32_t* const* slot_grammar_mask = nullptr, const int* slot_forced_cnt = nullptr);
+    void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
     void save_spec_checkpoint_tp4(int n_tokens);
@@ -401,6 +558,7 @@ private:
     int try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits, int max_hit_pos = -1);
     bool save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits, bool pinned = false);
     void capture_mid_ckpt_tp4(int pos);
+    void capture_mid_ckpt_slot_tp4(int slot, int pos);
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
@@ -413,6 +571,11 @@ private:
             return start == o.start && len == o.len && hash_lo == o.hash_lo && hash_hi == o.hash_hi;
         }
     };
+    struct PrefixRingCkpt {
+        int pos = 0;
+        std::vector<float> rings21;
+        size_t bytes() const { return rings21.size() * sizeof(float); }
+    };
     struct BatchSlotState {
         Dsv41KvState tp_kv[4];
         float** d_ring_ptrs[4] = {};
@@ -424,16 +587,48 @@ private:
         int live_last_logits_pos = -1;
         int live_first_img_pos = -1;
         std::vector<ImgOverrideSpan> live_img_spans;
+        std::vector<PrefixRingCkpt> active_mid_ckpts;
+        std::vector<int32_t> comp_pages[Dsv41KvState::kNumKvSrc];
     };
     int max_batch_slots_ = 1;
     int active_slot_ = 0;
     std::vector<BatchSlotState> batch_slots_;
+    bool paged_kv_enabled_ = false;
+    int paged_kv_num_pages_ = 0;
+    Dsv41PagedKvPool tp_kv_pool_[4];
+    Dsv41RadixPageManager kv_page_mgr_;
+    std::vector<int32_t> slot_comp_pages_[Dsv41KvState::kNumKvSrc];
+
+    std::vector<int32_t>& slot_pages_ref(int slot, int ks) {
+        return (slot == active_slot_) ? slot_comp_pages_[ks] : batch_slots_[slot].comp_pages[ks];
+    }
+    const std::vector<int32_t>& slot_pages_cref(int slot, int ks) const {
+        return (slot == active_slot_) ? slot_comp_pages_[ks] : batch_slots_[slot].comp_pages[ks];
+    }
+    void sync_slot_page_table_tp4(int slot, int ks);
+    void prepare_slot_pages_for_write_tp4(int slot, int ks, int old_clen, int new_clen);
+    void clear_slot_pages_tp4(int slot);
+    void publish_slot_radix_tp4(int slot, bool pin_root);
+    bool fork_slot_cow_tp4(int src_slot, int dst_slot);
     __nv_bfloat16* h_embed_stage_ = nullptr;
+    uint8_t* h_is_vis_stage_ = nullptr;
+    float*   h_row_alphas_stage_ = nullptr;
+    Dsv41SidecarSlot core_sidecar_;
+    Dsv41SidecarSlot unbound_sidecar_;
+    std::string vision_overlay_path_;
+    uint64_t sidecar_epoch_ = 0;
+    float    slot_unbound_alpha_[kMaxBatchSlots] = {};
+    uint8_t  slot_has_vision_[kMaxBatchSlots] = {};
+    uint64_t slot_mode_salt_[kMaxBatchSlots] = {};
+    uint64_t live_slot_kv_salt_[kMaxBatchSlots] = {};
+    static uint64_t compute_mode_salt(uint64_t epoch, float unbound_alpha);
     int32_t* h_argmax_pin_ = nullptr;
     float** d_ring_ptrs_[4] = {};
     float** d_bak_ptrs_[4] = {};
 
-    static constexpr int kMaxEgPrefetch = 16;
+    static constexpr int kMaxEgPrefetch = 32;
+    Dsv41RaggedMeta* h_ragged_meta_pin_[4] = {};
+    int32_t*         h_ragged_keep_pin_ = nullptr;
     uint8_t* h_eg_codes_pin_[2] = {};
     uint8_t* h_eg_scales_pin_[2] = {};
     int eg_pf_pos_ = -1;
@@ -446,11 +641,12 @@ private:
     };
     static constexpr int kGraphMaxL = 48;
     static constexpr int kGraphMaxT = 8;
+    static constexpr int kGraphBuckets = 12; // {1,2,3,4,5,6,7,8,12,16,24,32}
     struct Tp4RankGraphs {
-        Tp4GraphSlot attn_pre[kGraphMaxL][kGraphMaxT][2];
-        Tp4GraphSlot attn_post[kGraphMaxL][kGraphMaxT];
-        Tp4GraphSlot moe_pre[kGraphMaxL][kGraphMaxT];
-        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphMaxT];
+        Tp4GraphSlot attn_pre[kGraphMaxL][kGraphBuckets][2];
+        Tp4GraphSlot attn_post[kGraphMaxL][kGraphBuckets];
+        Tp4GraphSlot moe_pre[kGraphMaxL][kGraphBuckets];
+        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphBuckets][2]; // [0]=raw MoE, [1]=MoE + core sidecar baked in
         Tp4GraphSlot ds_pre[4];
         Tp4GraphSlot ds_post[4];
         Tp4GraphSlot ds_head;
@@ -472,14 +668,10 @@ private:
     std::vector<int> last_topk_cnt_per_gpu_;
     bool last_have_cand_ = false;
 
-    struct PrefixRingCkpt {
-        int pos = 0;
-        std::vector<float> rings21;
-        size_t bytes() const { return rings21.size() * sizeof(float); }
-    };
     struct HostPrefixSnapshot {
         std::vector<int32_t> tokens;
         int pos = 0;
+        uint64_t mode_salt = 0;
         int dspark_pos = 0;
         bool has_full_rings = false;
         bool pinned = false;

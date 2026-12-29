@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fixed_frame_controller.hpp"
 #include "http_server.hpp"
 #include "inkling2_chat.hpp"
 #include "inkling2_dflash2.cuh"
@@ -48,7 +49,8 @@ public:
                        DFlash2Drafter* dflash2 = nullptr,
                        bool is_igpu = false,
                        std::string session_file = {},
-                       bool use_photon = false);
+                       bool use_photon = false,
+                       size_t host_cache_bytes = 0);
     ~Inkling2HttpServer();
 
     void run();
@@ -89,6 +91,16 @@ private:
 
     void update_cached_tokens(const std::vector<int32_t>& history);
 
+    // Fixed-Frame [recalled] band & WholeSymbolBloom helpers (delegates to shared FixedFrameSlotController).
+    int find_sys_end(const std::vector<int32_t>& prompt_ids) const;
+    void pin_fixed_frame_subband1(int slot, const std::string& prompt_text);
+    void handle_fixed_frame_post_prefill(
+        int slot,
+        const std::vector<int32_t>& prompt_ids,
+        const std::string& prompt_text,
+        size_t hit_lcp,
+        bool is_cold_or_restored);
+
     // Unified speculative + thinking-budget generation loop (acquires gen_mtx_).
     // `on_token(tok_id)` returns false to abort generation immediately on client disconnect.
     Inkling2GenResult run_generation_loop(
@@ -113,7 +125,13 @@ private:
     std::string session_file_;
     std::mutex gen_mtx_;
     std::vector<int32_t> cached_tokens_;
+    int cached_kv_len_ = 0;
+    bool cached_has_photon_ = false;
     std::vector<int32_t> snap_tokens_[Inkling2Engine::NUM_PREFIX_SNAPS];
+    int snap_kv_len_[Inkling2Engine::NUM_PREFIX_SNAPS] = {};
+    bool snap_has_photon_[Inkling2Engine::NUM_PREFIX_SNAPS] = {};
+    struct HostPrefixCache;
+    std::unique_ptr<HostPrefixCache> host_cache_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_prefix_hit_tokens_{0};
@@ -126,6 +144,8 @@ private:
     std::atomic<uint64_t> total_errors_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<int64_t> last_activity_s_{0};
+    std::atomic<bool> session_dirty_{false};
     LiveTelemetry telemetry_;
     void* svr_ptr_ = nullptr;
 
@@ -135,9 +155,16 @@ private:
     int32_t tok_tool_  = -1;
     int32_t tok_end_msg_ = -1;
     int32_t tok_model_ = -1;
+    int32_t tok_user_  = -1;
     std::vector<int32_t> forced_close_think_;
+    hf::fixed_frame::FixedFrameSlotController ff_ctrl_;
+    std::vector<hf::WholeSymbolBloom> slot_bloom_;
+    std::atomic<uint64_t> bloom_hits_{0};
+    std::atomic<uint64_t> bloom_fp_{0};
     struct BatchScheduler;
     std::unique_ptr<BatchScheduler> scheduler_;
+    struct DiskWriter;
+    std::unique_ptr<DiskWriter> disk_writer_;
     std::atomic<int> exclusive_waiters_{0};
 };
 

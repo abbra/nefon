@@ -1,4 +1,8 @@
 #include "dsv41_tp4_comm.cuh"
+#include "dsv41_weights.cuh"
+#include <cuda_bf16.h>
+#include <cstring>
+#include <thread>
 #include "arena_allocator.cuh"
 
 #include <chrono>
@@ -34,8 +38,8 @@ int main() {
         HF_CUDA_CHECK(cudaStreamCreate(&streams[r]));
         HF_CUDA_CHECK(cudaMalloc(&d_in[r], Tmax * H * 4));
         HF_CUDA_CHECK(cudaMalloc(&d_out[r], Tmax * H * 4));
-        HF_CUDA_CHECK(cudaMalloc(&d_logits[r], 6 * lv * 4));
-        HF_CUDA_CHECK(cudaMalloc(&d_gid[r], 6 * 4));
+        HF_CUDA_CHECK(cudaMalloc(&d_logits[r], 32 * lv * 4));
+        HF_CUDA_CHECK(cudaMalloc(&d_gid[r], 32 * 4));
         h_in[r].resize(Tmax * H);
         for (float& v : h_in[r]) v = ud(rng);
         HF_CUDA_CHECK(cudaMemcpy(d_in[r], h_in[r].data(), Tmax * H * 4, cudaMemcpyHostToDevice));
@@ -267,6 +271,159 @@ int main() {
             }
         }
         std::printf("[PASS] TP4 allgather_fast_f32 (4 x %d floats) bit-exact\n", nf);
+    }
+
+    // 3. C03 tests: T=32 fast AllReduce (FP32/BF16/INT16), T=32 sharded argmax, AVX2 BF16 large host AR parity, shard parser
+    {
+        int sh[8] = {};
+        if (!Dsv41Weights::parse_tp_inter_shards("5,5,3,5", sh) ||
+            sh[0] != 5 || sh[1] != 5 || sh[2] != 3 || sh[3] != 5 ||
+            sh[4] != 5 || sh[5] != 5 || sh[6] != 3 || sh[7] != 5) {
+            std::fprintf(stderr, "[FAIL] parse_tp_inter_shards('5,5,3,5')\n");
+            return 1;
+        }
+        if (!Dsv41Weights::parse_tp_inter_shards("6,5,3,4;5,5,3,5", sh) ||
+            sh[0] != 6 || sh[3] != 4 || sh[4] != 5 || sh[7] != 5) {
+            std::fprintf(stderr, "[FAIL] parse_tp_inter_shards('6,5,3,4;5,5,3,5')\n");
+            return 1;
+        }
+        if (Dsv41Weights::parse_tp_inter_shards("5,5,5,5", sh) ||
+            Dsv41Weights::parse_tp_inter_shards("6,6,6,0", sh) ||
+            Dsv41Weights::parse_tp_inter_shards("bad", sh)) {
+            std::fprintf(stderr, "[FAIL] parse_tp_inter_shards accepted invalid spec\n");
+            return 1;
+        }
+        std::printf("[PASS] Dsv41Weights::parse_tp_inter_shards\n");
+
+        const int T32 = 32, N32 = T32 * H;
+        std::vector<float> ref32(N32, 0.0f);
+        for (int r = 0; r < 4; ++r) {
+            std::vector<float> h(N32);
+            for (int i = 0; i < N32; ++i) {
+                h[i] = std::sin(0.0007f * (i + 3) + 1.1f * r) * 0.5f;
+                ref32[i] += h[i];
+            }
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaMemcpy(d_in[r], h.data(), N32 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        for (int mode = 0; mode < 3; ++mode) {
+            comm.set_ar_bf16(mode == 1);
+            comm.set_ar_int16(mode == 2);
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                comm.allreduce_f32(r, d_in[r], d_out[r], T32, streams[r]);
+            }
+            std::vector<float> o0;
+            float max_err = 0.0f, max_rd = 0.0f;
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaStreamSynchronize(streams[r]));
+                std::vector<float> o(N32);
+                HF_CUDA_CHECK(cudaMemcpy(o.data(), d_out[r], N32 * sizeof(float), cudaMemcpyDeviceToHost));
+                if (r == 0) o0 = o;
+                for (int i = 0; i < N32; ++i) {
+                    max_err = std::max(max_err, std::fabs(o[i] - ref32[i]));
+                    max_rd = std::max(max_rd, std::fabs(o[i] - o0[i]));
+                }
+            }
+            const float tol = (mode == 0) ? 1e-5f : ((mode == 2) ? 1e-3f : 2e-2f);
+            if (max_err > tol || max_rd != 0.0f) {
+                std::fprintf(stderr, "[FAIL] Fast AR T=32 mode=%d: max_err=%.3e max_rd=%.3e\n", mode, max_err, max_rd);
+                return 1;
+            }
+        }
+        comm.set_ar_bf16(false);
+        comm.set_ar_int16(false);
+        std::printf("[PASS] TP4 Fast AllReduce T=32 (FP32/BF16/INT16)\n");
+
+        std::vector<int32_t> exp_gid(T32);
+        for (int t = 0; t < T32; ++t) exp_gid[t] = (t * 3971 + 17) % (4 * lv);
+        for (int r = 0; r < 4; ++r) {
+            std::vector<float> hl(static_cast<size_t>(T32) * lv, -5.0f);
+            for (int t = 0; t < T32; ++t) {
+                if (exp_gid[t] / lv == r) hl[static_cast<size_t>(t) * lv + (exp_gid[t] % lv)] = 9.5f;
+            }
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaMemcpy(d_logits[r], hl.data(), hl.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            comm.argmax_sharded_f32(r, d_logits[r], T32, lv, r * lv, d_gid[r], nullptr, streams[r]);
+        }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaStreamSynchronize(streams[r]));
+            std::vector<int32_t> g(T32);
+            HF_CUDA_CHECK(cudaMemcpy(g.data(), d_gid[r], T32 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T32; ++t) {
+                if (g[t] != exp_gid[t]) {
+                    std::fprintf(stderr, "[FAIL] argmax_sharded T=32 r=%d t=%d got=%d exp=%d\n", r, t, g[t], exp_gid[t]);
+                    return 1;
+                }
+            }
+        }
+        std::printf("[PASS] TP4 argmax_sharded_f32 T=32 (> kMaxCtas=20)\n");
+
+        const int TL = 1024;
+        const size_t NL = static_cast<size_t>(TL) * H;
+        float* d_lin[4] = {}; float* d_lout[4] = {}; void* d_lbf[4] = {};
+        std::vector<uint16_t> h_bf_in[4];
+        auto f2bf_ref = [](float f) -> uint16_t {
+            uint32_t u; std::memcpy(&u, &f, 4);
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        auto bf2f_ref = [](uint16_t b) -> float {
+            uint32_t u = static_cast<uint32_t>(b) << 16;
+            float f; std::memcpy(&f, &u, 4); return f;
+        };
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            HF_CUDA_CHECK(cudaMalloc(&d_lin[r], NL * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_lout[r], NL * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&d_lbf[r], NL * sizeof(uint16_t)));
+            std::vector<float> hf(NL);
+            h_bf_in[r].resize(NL);
+            for (size_t i = 0; i < NL; ++i) {
+                float v = std::sin(0.0011f * static_cast<float>((i % 9973) + 1) + 0.9f * r) * 3.0f;
+                if ((i & 1023) == 17) v = -0.0f;
+                if ((i & 1023) == 19) v = 1.0f + float(r) * 0.00390625f;
+                uint16_t b = f2bf_ref(v);
+                h_bf_in[r][i] = b;
+                hf[i] = bf2f_ref(b);
+            }
+            HF_CUDA_CHECK(cudaMemcpy(d_lin[r], hf.data(), NL * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        comm.set_ar_large_bf16(true);
+        std::thread lths[4];
+        for (int r = 0; r < 4; ++r) {
+            lths[r] = std::thread([&, r]() {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                comm.allreduce_large_host_f32(r, d_lin[r], d_lout[r], TL, streams[r], d_lbf[r]);
+            });
+        }
+        for (int r = 0; r < 4; ++r) lths[r].join();
+        comm.set_ar_large_bf16(false);
+        std::vector<float> got_l(NL);
+        HF_CUDA_CHECK(cudaSetDevice(0));
+        HF_CUDA_CHECK(cudaMemcpy(got_l.data(), d_lout[0], NL * sizeof(float), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < NL; ++i) {
+            float s = ((bf2f_ref(h_bf_in[0][i]) + bf2f_ref(h_bf_in[1][i])) + bf2f_ref(h_bf_in[2][i])) + bf2f_ref(h_bf_in[3][i]);
+            float exp_f = bf2f_ref(f2bf_ref(s));
+            uint32_t ug = 0, ue = 0;
+            std::memcpy(&ug, &got_l[i], 4);
+            std::memcpy(&ue, &exp_f, 4);
+            if (ug != ue) {
+                std::fprintf(stderr, "[FAIL] AVX2 BF16 large host AR mismatch at i=%zu: got=0x%08x exp=0x%08x\n", i, ug, ue);
+                return 1;
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(r));
+            cudaFree(d_lin[r]); cudaFree(d_lout[r]); cudaFree(d_lbf[r]);
+        }
+        std::printf("[PASS] AVX2 allreduce_large_host_f32 BF16 bit-exact parity (T=%d, %zu elems)\n", TL, NL);
     }
 
     for (int r = 0; r < 4; ++r) {

@@ -124,6 +124,9 @@ public:
     int32_t dsml_token_id() const { return dsml_id_; }
     int32_t think_start_id() const { return think_start_id_; }
     int32_t think_end_id() const { return think_end_id_; }
+    bool is_special_token(int32_t id) const {
+        return (id >= 0 && static_cast<size_t>(id) < is_special_.size()) ? (is_special_[static_cast<size_t>(id)] != 0) : false;
+    }
     int32_t added_token_id(const std::string& text) const;
 
 private:

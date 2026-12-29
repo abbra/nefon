@@ -19,9 +19,9 @@ public:
     static constexpr int kRanks = 4;
     static constexpr int kSlots = 16;          // power of 2; >= 4 guarantees zero overwrite race
     static constexpr int kMaxCtas = 20;        // 20 * 256 = 5120 (H)
-    static constexpr int kMaxTokensFast = 16;  // zero-sync mapped fast path for decode/verify
+    static constexpr int kMaxTokensFast = 32;  // zero-sync mapped fast path for ragged batched decode/verify
     static constexpr int kHidden = 5120;
-    static constexpr int kMaxArgmaxTokens = 16;
+    static constexpr int kMaxArgmaxTokens = 32;
 
     Dsv41Tp4Comm() = default;
     ~Dsv41Tp4Comm() { release(); }

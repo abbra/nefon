@@ -1,10 +1,13 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
 #include "server_helpers.hpp"
+#include "http_common.hpp"
 #include "web_ui.hpp"
 #include "web_tools.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
+#include "ngram_draft_matcher.hpp"
+#include "preflight_doctor.hpp"
 #include "video_ingest.hpp"
 #include "json.hpp"
 
@@ -864,6 +867,10 @@ void test_web_ui_telemetry() {
           html.find("/api/stats") != std::string_view::npos &&
           html.find("/v1/chat/completions") != std::string_view::npos,
           "embedded web UI HTML contains realtime stats and chat endpoints");
+    check(html.find("syncSparkCanvasSize") != std::string_view::npos &&
+          html.find("ResizeObserver") != std::string_view::npos &&
+          html.find("main.mode-stats canvas.spark") != std::string_view::npos,
+          "embedded web UI sparklines dynamically resize backing canvas on pane resize");
 
     LiveTelemetry tel;
     check(tel.active_json()["phase"] == "idle", "telemetry starts idle");
@@ -882,7 +889,8 @@ void test_web_ui_telemetry() {
     }
     check(tel.active_json()["phase"] == "idle", "ActiveGuard resets telemetry to idle");
 
-    for (uint64_t i = 1; i <= 40; ++i) {
+    const uint64_t total_recs = LiveTelemetry::kMaxHistory + 8;
+    for (uint64_t i = 1; i <= total_recs; ++i) {
         LiveTelemetry::RequestRecord r;
         r.id = i;
         r.api = (i % 2 == 0) ? "anthropic" : "openai";
@@ -895,7 +903,7 @@ void test_web_ui_telemetry() {
         tel.record_history(std::move(r));
     }
     auto recent = tel.recent_json();
-    check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == 40 &&
+    check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == total_recs &&
           recent[0]["decode_tps"] == 20.0 && recent[0]["prefill_tps"] == 1000.0,
           "telemetry history ring buffer caps at kMaxHistory with newest-first rates");
 
@@ -1078,6 +1086,361 @@ int main() {
     test_web_ui_telemetry();
     test_lora_cli();
     test_moe_cache_health_json();
+    {
+        const char* av1[] = {"nefon-serve", "--model", "m"};
+        auto o1 = parse_serve_cli(3, const_cast<char**>(av1));
+        check(o1.enable_dflash2 == true, "CLI enable_dflash2 defaults to true");
+        const char* av2[] = {"nefon-serve", "--model", "m", "--no-dflash2", "--mtp1-model", "/tmp/mtp1.gguf"};
+        auto o2 = parse_serve_cli(6, const_cast<char**>(av2));
+        check(o2.enable_dflash2 == false && o2.mtp1_model_path == "/tmp/mtp1.gguf",
+              "CLI --no-dflash2 and --mtp1-model parsed cleanly");
+    }
+    {
+        NgramDraftMatcher m;
+        std::vector<int64_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 999, 10, 20, 30};
+        m.seed_prompt(prompt.data(), prompt.size());
+        int64_t blk[8] = {};
+        check(m.try_match_fastpath(40, 8, blk, 8), "NgramDraftMatcher fastpath matches 4-gram");
+        check(blk[0] == 40 && blk[1] == 50 && blk[7] == 110, "NgramDraftMatcher fills exact continuation");
+        m.note_fastpath_result(1);
+        check(!m.try_match_fastpath(40, 8, blk, 8), "NgramDraftMatcher cools down after k_acc=1 miss");
+        int64_t sblk[6] = {30, 40, -1, -1, -1, -1};
+        NgramDraftMatcher m2;
+        std::vector<int64_t> p2 = {10, 20, 30, 40, 50, 60, 70, 80, 999, 10, 20};
+        m2.seed_prompt(p2.data(), p2.size());
+        check(m2.try_splice_tail(30, 6, sblk, 4) && sblk[2] == 50 && sblk[5] == 80,
+              "NgramDraftMatcher splices tail when 3-gram + d1 match");
+    }
+    {
+        ServeCliOptions p_low;
+        p_low.preset = "auto";
+        apply_serve_preset(p_low, /*detected_vram_gib=*/16.0);
+        check(p_low.ecfg.kv_cache_mode == "kvarn-k4v4" && p_low.scfg.max_context_override == 131072,
+              "CLI --preset auto on 16GB selects low-vram defaults");
+
+        ServeCliOptions p_lc;
+        p_lc.preset = "long-context";
+        apply_serve_preset(p_lc, 24.0);
+        check(p_lc.ecfg.kv_cache_mode == "kvarn-k4v4" && p_lc.prefill_profile == "photon-dsa" &&
+                  p_lc.scfg.max_context_override == 524288,
+              "CLI --preset long-context selects kvarn-k4v4 + 512K");
+
+        ServeCliOptions cfg_opt;
+        const json cfg = json::parse(R"({"model":"/tmp/m","alias":"my-model","port":9001,"preset":"balanced"})");
+        apply_serve_config_json(cfg, cfg_opt);
+        apply_serve_preset(cfg_opt, 24.0);
+        check(cfg_opt.model_dir == "/tmp/m" && cfg_opt.scfg.model_id == "my-model" &&
+                  cfg_opt.scfg.port == 9001 && cfg_opt.ecfg.kv_cache_mode == "int8",
+              "apply_serve_config_json + balanced preset populates ServeCliOptions");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--doctor", "--list-models", "--dry-run", "--inspect-model",
+                              "--init-config", "--interactive", "--install-service",
+                              "--save-preset", "/tmp/p.json", "--persist-cache", "--model", "/tmp/m"};
+        const ServeCliOptions cli = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(cli.run_doctor && cli.list_models && cli.dry_run && cli.inspect_model &&
+                  cli.init_config && cli.interactive && cli.install_service &&
+                  cli.save_preset_path == "/tmp/p.json" && cli.ecfg.session_resume &&
+                  cli.model_dir == "/tmp/m",
+              "CLI UX/ops flags parse together cleanly");
+
+        const MemorySplitPlan split = plan_auto_memory_split(
+            /*weight_gib=*/80.0, /*companion_gib=*/2.0,
+            /*vram_free_gib=*/22.0, /*ram_avail_gib=*/96.0, /*disk_free_gib=*/200.0,
+            /*req_ctx=*/131072, /*explicit_kv=*/"", "/tmp/spill");
+        check(split.fits_with_offload && split.vram_arena_mib > 0 && split.moe_ram_gib > 0 &&
+                  split.kv_cache_mode == "kvarn-k4v4",
+              "plan_auto_memory_split enables MoE RAM + 4-bit KV offload for 80GiB model on 22GiB VRAM");
+
+        ServeCliOptions split_opt;
+        split_opt.model_dir = "/tmp/m";
+        apply_memory_split_plan(split, split_opt);
+        const std::string preset_txt = format_memory_split_preset_json(split_opt, split);
+        const json pj = json::parse(preset_txt);
+        ServeCliOptions roundtrip;
+        apply_serve_config_json(pj, roundtrip);
+        check(roundtrip.ecfg.vram_arena_mib == split_opt.ecfg.vram_arena_mib &&
+                  roundtrip.ecfg.moe_ram_gib == split_opt.ecfg.moe_ram_gib &&
+                  roundtrip.ecfg.prefix_ring_gib == split_opt.ecfg.prefix_ring_gib,
+              "format_memory_split_preset_json roundtrips through apply_serve_config_json");
+
+        const std::string init_txt = format_init_config_json("/tmp/m", "alias-m", 8902, "auto", "");
+        const json ij = json::parse(init_txt);
+        check(ij["model"] == "/tmp/m" && ij["alias"] == "alias-m" && ij["port"] == 8902,
+              "format_init_config_json produces valid JSON");
+    }
+    {
+        check(classify_prefix_miss_reason(0, 0, 0, false, false, false) == "cold_empty",
+              "classify_prefix_miss_reason reports cold_empty");
+        check(classify_prefix_miss_reason(1024, 1024, 1024, false, false, false) == "hit",
+              "classify_prefix_miss_reason reports hit");
+        check(classify_prefix_miss_reason(4096, 2048, 512, true, false, false) == "hit_swa_clamped",
+              "classify_prefix_miss_reason reports hit_swa_clamped when clamped with hit > 0");
+        check(classify_prefix_miss_reason(4096, 2048, 0, false, false, true) == "swa_window_miss",
+              "classify_prefix_miss_reason reports swa_window_miss when reuse fails");
+        check(classify_prefix_miss_reason(2048, 128, 0, false, true, false) == "photon_min_tokens",
+              "classify_prefix_miss_reason reports photon_min_tokens");
+        check(classify_prefix_miss_reason(2048, 37, 0, false, false, false) == "mismatch_at_37",
+              "classify_prefix_miss_reason reports mismatch_at_<pos>");
+        check(classify_prefix_miss_reason(2048, 0, 0, false, false, false, true) == "session_switched",
+              "classify_prefix_miss_reason reports session_switched");
+        check(classify_prefix_miss_reason(2943, 132000, 131968, false, false, false, false, true) == "hit_host_restore",
+              "classify_prefix_miss_reason reports hit_host_restore");
+        check(classify_prefix_miss_reason(2943, 132000, 131072, true, false, false, false, true) == "hit_host_swa_clamped",
+              "classify_prefix_miss_reason reports hit_host_swa_clamped");
+
+        // Host-RAM prefix snapshot cache policy helpers
+        {
+            std::vector<int64_t> a(2000), b(2500), c(2000);
+            for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<int64_t>(i + 1);
+            for (size_t i = 0; i < b.size(); ++i) b[i] = (i < 1800) ? static_cast<int64_t>(i + 1) : static_cast<int64_t>(90000 + i);
+            for (size_t i = 0; i < c.size(); ++i) c[i] = (i < 400) ? static_cast<int64_t>(i + 1) : static_cast<int64_t>(50000 + i);
+
+            check(compute_token_lcp(a, b) == 1800, "compute_token_lcp finds exact prefix length");
+            check(compute_token_lcp(a, c) == 400, "compute_token_lcp stops at first mismatch");
+
+            std::vector<const std::vector<int64_t>*> existing = {&c, &a};
+            check(find_superseded_host_prefix(existing, b, 512) == 1,
+                  "find_superseded_host_prefix deduplicates >=75% overlapping thread");
+            std::vector<int64_t> unrelated(2000, 777);
+            check(find_superseded_host_prefix(existing, unrelated, 512) == static_cast<size_t>(-1),
+                  "find_superseded_host_prefix returns npos for unrelated thread");
+
+            // Weighted LRU: a 132K main thread (seq=1) must beat a newer 3K side prompt (seq=5)
+            std::vector<HostPrefixMeta> metas_mixed = {
+                {1, /*last_use_seq=*/1, /*cur_pos=*/132000, 700ULL << 20},
+                {2, /*last_use_seq=*/5, /*cur_pos=*/2943,    40ULL << 20},
+                {3, /*last_use_seq=*/6, /*cur_pos=*/6184,    55ULL << 20},
+            };
+            check(select_host_prefix_eviction_victim(metas_mixed) == 1,
+                  "select_host_prefix_eviction_victim evicts short side prompt before 132K main thread");
+
+            // Between two long (>=16K) threads, pure LRU wins
+            std::vector<HostPrefixMeta> metas_long = {
+                {10, /*last_use_seq=*/2, /*cur_pos=*/132000, 700ULL << 20},
+                {11, /*last_use_seq=*/4, /*cur_pos=*/88532,  480ULL << 20},
+            };
+            check(select_host_prefix_eviction_victim(metas_long) == 0,
+                  "select_host_prefix_eviction_victim uses pure LRU between two long threads");
+        }
+
+        // Fixed-frame media-omission suffix-alignment reuse tests
+        {
+            constexpr int kVocab = 200000;
+            std::vector<int64_t> hist;
+            hist.reserve(12000);
+            for (int i = 0; i < 3000; ++i) hist.push_back((i * 31 + 7) % 50000);
+            const size_t img_stub_pos = hist.size();
+            for (int i = 0; i < 18; ++i) hist.push_back(60000 + i); // tool close + synthetic user hdr
+            for (int i = 0; i < 729; ++i) hist.push_back(-1000000LL - i); // synthetic visual patch IDs
+            for (int i = 0; i < 5; ++i) hist.push_back(70000 + i); // image_end + eot
+            const size_t after_img = hist.size();
+            for (int i = 0; i < 6000; ++i) hist.push_back((i * 17 + 12345) % 80000);
+            const size_t ck_raw = hist.size();
+            for (int i = 0; i < 140; ++i) hist.push_back(90000 + i); // stripped <|thought|> tail
+
+            // Case 1: OMP replaces image with 10-token `[1 image omitted: provider]`, strips thought, appends 800 new tok
+            std::vector<int64_t> prompt;
+            prompt.insert(prompt.end(), hist.begin(), hist.begin() + static_cast<ptrdiff_t>(img_stub_pos));
+            for (int i = 0; i < 10; ++i) prompt.push_back(85000 + i); // omitted stub
+            prompt.insert(prompt.end(), hist.begin() + static_cast<ptrdiff_t>(after_img),
+                          hist.begin() + static_cast<ptrdiff_t>(ck_raw));
+            const size_t expected_prompt_end = prompt.size();
+            for (int i = 0; i < 800; ++i) prompt.push_back(110000 + i); // new turn + new image
+            const size_t raw_lcp = compute_token_lcp(hist, prompt);
+            check(raw_lcp == img_stub_pos, "media-omit test LCP stops at omitted image");
+            const auto al = find_media_omission_suffix_alignment(hist, prompt, raw_lcp, kVocab, ck_raw);
+            check(al.matched && al.hist_end == ck_raw && al.prompt_end == expected_prompt_end &&
+                      al.delta == static_cast<int64_t>(expected_prompt_end) - static_cast<int64_t>(ck_raw),
+                  "find_media_omission_suffix_alignment matches omitted image with stripped thought tail");
+
+            // Case 2: Text edit inside recent 4096-token tail must be rejected
+            auto prompt_recent_edit = prompt;
+            prompt_recent_edit[expected_prompt_end - 1000] ^= 12345;
+            const auto al_re = find_media_omission_suffix_alignment(hist, prompt_recent_edit, raw_lcp, kVocab, ck_raw);
+            check(!al_re.matched, "find_media_omission_suffix_alignment rejects edits inside recent 4K tail");
+
+            // Case 3: Plain text edit (no visual token IDs in hist at raw_lcp) must be rejected
+            auto hist_text = hist;
+            for (size_t i = img_stub_pos; i < after_img; ++i) hist_text[i] = 42000 + static_cast<int64_t>(i - img_stub_pos);
+            const auto al_txt = find_media_omission_suffix_alignment(hist_text, prompt, raw_lcp, kVocab, ck_raw);
+            check(!al_txt.matched, "find_media_omission_suffix_alignment rejects non-visual text deletions");
+
+            // Case 4: Visual omission too close to the end (< 4096 tokens remaining) must be rejected
+            std::vector<int64_t> hist_near(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(img_stub_pos + 2000));
+            std::vector<int64_t> prompt_near(prompt.begin(), prompt.begin() + static_cast<ptrdiff_t>(img_stub_pos + 1300));
+            const auto al_near = find_media_omission_suffix_alignment(hist_near, prompt_near, raw_lcp, kVocab, 0);
+            check(!al_near.matched, "find_media_omission_suffix_alignment rejects omissions inside recent 4K SWA guard");
+        }
+
+        const char* av[] = {"nefon-serve", "--model", "m", "--think-budget-ratio", "0.65", "--log-prefix-diff"};
+        auto o = parse_serve_cli(6, const_cast<char**>(av));
+        check(o.log_prefix_diff && o.scfg.think_budget_ratio > 0.64f && o.scfg.think_budget_ratio < 0.66f,
+              "CLI --think-budget-ratio and --log-prefix-diff parsed cleanly");
+
+        const char* av_lf[] = {"nefon-serve", "--model", "m", "--log-format", "json"};
+        auto o_lf = parse_serve_cli(5, const_cast<char**>(av_lf));
+        check(o_lf.log_format == "json", "CLI --log-format json parsed cleanly");
+
+        http_common::LogRingBuffer ring(2);
+        ring.push("req", {{"id", 1}});
+        ring.push("req", {{"id", 2}});
+        ring.push("req", {{"id", 3}});
+        const auto snap = ring.snapshot();
+        check(snap.size() == 2 && snap[0]["id"] == 2 && snap[1]["id"] == 3,
+              "LogRingBuffer caps entries and preserves newest order");
+
+        const char* av_pc[] = {"nefon-serve", "--model", "m", "--idle-exit-s", "300", "--max-queue", "4"};
+        auto o_pc = parse_serve_cli(7, const_cast<char**>(av_pc));
+        check(o_pc.scfg.idle_exit_s == 300 && o_pc.scfg.max_queue == 4,
+              "CLI --idle-exit-s and --max-queue parsed cleanly");
+
+        // Generalized periodic token-loop detector (periods 1..16)
+        {
+            check(!has_token_repeat_loop({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+                  "has_token_repeat_loop ignores non-repeating tokens");
+            check(!has_token_repeat_loop(std::vector<int64_t>(11, 42)),
+                  "has_token_repeat_loop requires >=12 tokens for period-1");
+            check(has_token_repeat_loop(std::vector<int64_t>(12, 42)),
+                  "has_token_repeat_loop detects period-1 at 12 tokens");
+            check(has_token_repeat_loop({9, 10, 11, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
+                  "has_token_repeat_loop detects period-2 at 10 tokens (5 cycles)");
+            // Period-3: ['\n', '\n', '.'] x 7 = 21 tokens
+            std::vector<int64_t> p3 = {99, 98};
+            for (int i = 0; i < 7; ++i) { p3.push_back(10); p3.push_back(10); p3.push_back(46); }
+            check(has_token_repeat_loop(p3),
+                  "has_token_repeat_loop detects period-3 loop");
+            // Period-6 phrase repeated 3 times (18 tok) must NOT trigger; 4 times (24 tok) MUST trigger
+            std::vector<int64_t> p6 = {500, 501};
+            for (int i = 0; i < 3; ++i) {
+                for (int64_t t : {101, 102, 103, 104, 105, 106}) p6.push_back(t);
+            }
+            check(!has_token_repeat_loop(p6),
+                  "has_token_repeat_loop ignores 3 cycles of period-6");
+            for (int64_t t : {101, 102, 103, 104, 105, 106}) p6.push_back(t);
+            check(has_token_repeat_loop(p6),
+                  "has_token_repeat_loop detects 4 cycles of period-6");
+            // Period-16 repeated 4 times (64 tok) MUST trigger
+            std::vector<int64_t> p16 = {777};
+            for (int i = 0; i < 4; ++i) {
+                for (int64_t t = 1; t <= 16; ++t) p16.push_back(t);
+            }
+            check(has_token_repeat_loop(p16),
+                  "has_token_repeat_loop detects 4 cycles of period-16");
+            // int32_t overload (Inkling-2 / 32-bit token vectors)
+            std::vector<int32_t> p3_i32 = {99, 98};
+            for (int i = 0; i < 7; ++i) { p3_i32.push_back(10); p3_i32.push_back(10); p3_i32.push_back(46); }
+            check(has_token_repeat_loop(p3_i32),
+                  "has_token_repeat_loop(int32_t) detects period-3 loop");
+            check(!has_token_repeat_loop(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+                  "has_token_repeat_loop(int32_t) ignores non-repeating tokens");
+        }
+
+        // ContextScaleStats medians + per-bucket scalability metrics
+        {
+            LiveTelemetry lt;
+            // 3 requests in 0-4K bucket: decode_tps = 100, 150, 200 (p50 = 150); new_pre = 1000, 500, 100
+            lt.record_history({1, 1000, "openai", 1000, 0,    100, 1000.0, 1000.0, 10, 20, "stop", true});
+            lt.record_history({2, 2000, "openai", 2000, 1500, 150,  500.0, 1000.0, 10, 25, "stop", true});
+            lt.record_history({3, 3000, "openai", 3000, 2900, 200,  200.0, 1000.0, 10, 30, "stop", true});
+            // 2 requests in 64K-128K bucket: decode_tps = 120, 180 (p50 = 150); new_pre = 64000 (cold 1000/s), 320 (warm 800/s)
+            lt.record_history({4, 4000, "openai", 90000, 26000, 120, 64000.0, 1000.0, 10, 20, "stop", true});
+            lt.record_history({5, 5000, "openai", 95000, 94680, 180,   400.0, 1000.0, 10, 30, "stop", true});
+
+            const auto med = lt.medians_json();
+            check(med["reqs"] == 5, "LiveTelemetry medians counts all 5 requests");
+            check(std::fabs(med["decode_tps_p50"].get<double>() - 150.0) < 0.2,
+                  "LiveTelemetry global decode_tps_p50 == 150.0");
+            check(std::fabs(med["prefill_tps_256plus_p50"].get<double>() - 1000.0) < 0.2,
+                  "LiveTelemetry prefill_tps_256plus_p50 filters <256-tok warm suffixes");
+
+            const auto cbks = lt.context_buckets_json();
+            check(cbks.size() == 2, "LiveTelemetry emits 2 populated context buckets");
+            check(cbks[0]["bucket"] == "0-4K" && cbks[0]["reqs"] == 3,
+                  "bucket 0 is 0-4K with 3 reqs");
+            check(std::fabs(cbks[0]["decode_tps_p50"].get<double>() - 150.0) < 0.2,
+                  "0-4K bucket decode_tps_p50 == 150.0");
+            check(cbks[1]["bucket"] == "64K-128K" && cbks[1]["reqs"] == 2,
+                  "bucket 1 is 64K-128K with 2 reqs");
+            check(std::fabs(cbks[1]["decode_tps_p50"].get<double>() - 150.0) < 0.2,
+                  "64K-128K bucket decode_tps_p50 == 150.0");
+            check(std::fabs(cbks[1]["prefill_tps_p50"].get<double>() - 900.0) < 0.2,
+                  "64K-128K bucket prefill_tps_p50 == 900.0");
+            check(ContextScaleStats::bucket_index(1048576) == ContextScaleStats::kNumBuckets - 1,
+                  "1M+ context maps to final bucket");
+
+            // Issue #29: LiveTelemetry TPOT p50/p99 ring buffer & wraparound
+            LiveTelemetry tpot_lt;
+            check(tpot_lt.tpot_sample_count() == 0 && tpot_lt.tpot_p50_ms() == 0.0 && tpot_lt.tpot_p99_ms() == 0.0,
+                  "LiveTelemetry TPOT empty state returns 0.0");
+            for (int i = 1; i <= 100; ++i) {
+                tpot_lt.record_tpot_ms(static_cast<double>(i));
+            }
+            check(tpot_lt.tpot_sample_count() == 100, "LiveTelemetry TPOT records 100 samples");
+            check(std::fabs(tpot_lt.tpot_p50_ms() - 50.5) < 0.05, "LiveTelemetry TPOT p50 == 50.5 ms");
+            check(std::fabs(tpot_lt.tpot_p99_ms() - 99.01) < 0.05, "LiveTelemetry TPOT p99 == 99.01 ms");
+            // Burst recording splits total burst ms across count tokens
+            tpot_lt.record_tpot_ms(20.0, 4);
+            check(tpot_lt.tpot_sample_count() == 104, "LiveTelemetry TPOT burst records count samples");
+            // Ring buffer wraparound caps size at 4096 and retains latest values
+            for (int i = 0; i < 4200; ++i) {
+                tpot_lt.record_tpot_ms(6.25);
+            }
+            check(tpot_lt.tpot_sample_count() == 4096, "LiveTelemetry TPOT ring caps at 4096 samples");
+            check(std::fabs(tpot_lt.tpot_p50_ms() - 6.25) < 1e-6 &&
+                  std::fabs(tpot_lt.tpot_p99_ms() - 6.25) < 1e-6,
+                  "LiveTelemetry TPOT ring wraparound overwrites stale entries");
+
+            // Speculative burst coalescing: 15 ms step emitting 3 tokens (15.0, 0.007, 0.006 ms)
+            // amortizes to ~5.004 ms/tok instead of polluting p50 with 0.007 ms loop ticks!
+            LiveTelemetry burst_lt;
+            burst_lt.record_tpot_interval_ms(15.0, 1);
+            burst_lt.record_tpot_interval_ms(0.007, 1);
+            burst_lt.record_tpot_interval_ms(0.006, 1);
+            burst_lt.record_tpot_interval_ms(12.0, 1);
+            burst_lt.record_tpot_interval_ms(0.005, 1);
+            burst_lt.flush_pending_tpot_burst();
+            check(burst_lt.tpot_sample_count() == 5, "LiveTelemetry burst coalescing preserves total token count");
+            check(std::fabs(burst_lt.tpot_p50_ms() - 5.00433) < 0.01 &&
+                  std::fabs(burst_lt.tpot_p99_ms() - 6.0025) < 0.01,
+                  "LiveTelemetry burst coalescing amortizes speculative steps cleanly");
+        }
+
+        // Offline --eval-logits CLI parsing & validation (Issue #38)
+        {
+            const char* argv_ok[] = {
+                "nefon-serve", "--model", "/tmp/m",
+                "--eval-logits", "/tmp/p.jsonl", "--out", "/tmp/out.bin",
+                "--eval-logits-topk", "0", "--eval-ppl"
+            };
+            const auto o = parse_serve_cli(10, argv_ok);
+            check(o.eval_logits_path == "/tmp/p.jsonl" && o.eval_logits_out == "/tmp/out.bin" &&
+                  o.eval_logits_topk == 0 && o.eval_ppl,
+                  "CLI --eval-logits/--out/--eval-logits-topk/--eval-ppl parsed cleanly");
+
+            bool threw_no_out = false;
+            try {
+                const char* argv_bad[] = {"nefon-serve", "--model", "/tmp/m", "--eval-logits", "/tmp/p.jsonl"};
+                (void)parse_serve_cli(5, argv_bad);
+            } catch (const std::invalid_argument&) {
+                threw_no_out = true;
+            }
+            check(threw_no_out, "CLI --eval-logits without --out throws invalid_argument");
+
+            bool threw_neg_k = false;
+            try {
+                const char* argv_badk[] = {
+                    "nefon-serve", "--model", "/tmp/m",
+                    "--eval-logits", "/tmp/p.jsonl", "--out", "/tmp/o.bin",
+                    "--eval-logits-topk", "-1"
+                };
+                (void)parse_serve_cli(9, argv_badk);
+            } catch (const std::invalid_argument&) {
+                threw_neg_k = true;
+            }
+            check(threw_neg_k, "CLI --eval-logits-topk < 0 throws invalid_argument");
+        }
+    }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

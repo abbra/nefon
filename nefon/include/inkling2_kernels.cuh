@@ -633,6 +633,20 @@ void launch_kv_cache_write_bf16(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr);
 
+// Multi-slot batched BF16 global KV write (for Fixed-Frame / BF16 batched decode & verify).
+void launch_kv_cache_write_bf16_batch(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    const int32_t* d_batch_slot_ids,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int num_kv_heads,
+    int head_dim,
+    cudaStream_t stream);
+
 // Per-group-32 symmetric INT8 KV cache write (head_dim == 128 -> 4 groups per head):
 //   k_cache_i8, v_cache_i8: [cache_slots, num_kv_heads, 128] int8_t
 //   k_scale,    v_scale:    [cache_slots, num_kv_heads, 4]   BF16
@@ -665,6 +679,43 @@ void launch_kv_update_k_minmax_int8(
     int cache_slots,
     cudaStream_t stream,
     const int32_t* d_pos = nullptr);
+
+// Inkling-2 SpinorMind sparse block/tile selection options (zero extra VRAM, graph-safe)
+struct Ink2SparseSelectOptions {
+    bool  enable_wavefront  = true;
+    float wavefront_tau     = 0.65f;
+    bool  enable_adaptive_k = true;
+    int   min_k             = 0; // 0 => kernel default (24 for INT8 64-tok blocks, 16 for KVarN 128-tok tiles)
+};
+
+// Host launcher wrappers for Inkling-2 sparse block/tile selectors (also used by GPU parity tests)
+void launch_inkling2_sparse_select_blocks(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_blk_min,
+    const __nv_bfloat16* k_blk_max,
+    const float* kv_logit_bias,
+    int32_t* out_blocks,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    cudaStream_t stream,
+    const Ink2SparseSelectOptions* opts = nullptr);
+
+void launch_inkling2_kvarn_sparse_select_tiles(
+    const __nv_bfloat16* q,
+    const uint8_t* kvarn_tiles,
+    const float* kv_logit_bias,
+    int32_t* out_tiles,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int v_bits,
+    cudaStream_t stream,
+    const Ink2SparseSelectOptions* opts = nullptr);
 
 // Inkling-2 Causal Attention reading per-group-32 INT8 KV cache (head_dim == 128):
 void launch_inkling2_attention_int8kv(
@@ -714,10 +765,10 @@ void launch_rel_logits_bf16(
 void launch_kv_cache_write_kvarn(
     const __nv_bfloat16* k_new,
     const __nv_bfloat16* v_new,
-    __nv_bfloat16* k_sink,          // [128, num_kv_heads, 128] BF16
+    __nv_bfloat16* k_sink,          // [128, num_kv_heads, 128] BF16 (or [max_slots, 128, ...] when batched)
     __nv_bfloat16* v_sink,          // [128, num_kv_heads, 128] BF16
-    __nv_bfloat16* k_tail,          // [128, num_kv_heads, 128] BF16
-    __nv_bfloat16* v_tail,          // [128, num_kv_heads, 128] BF16
+    __nv_bfloat16* k_tail,          // [256, num_kv_heads, 128] BF16
+    __nv_bfloat16* v_tail,          // [256, num_kv_heads, 128] BF16
     uint8_t* kvarn_tiles,           // [max_tiles, num_kv_heads, tile_bytes]
     float* rot_scratch,             // [max_batch_tiles * num_kv_heads, 128, 128] FP32
     int max_batch_tiles,
@@ -728,7 +779,10 @@ void launch_kv_cache_write_kvarn(
     kvarn::KVarNMode mode,
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
-    int pp_scale_override = -1);
+    int pp_scale_override = -1,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_pos = nullptr,
+    int slot_kv_cap = 0);
 
 // Inkling-2 Global Causal Attention reading KVarN (K4V2 / K4V4, G=128) tiles + BF16 sink/tail.
 void launch_inkling2_attention_kvarn(
@@ -753,7 +807,11 @@ void launch_inkling2_attention_kvarn(
     float* split_scratch = nullptr,
     const float* kv_logit_bias = nullptr,
     int max_splits = 8,
-    int32_t* sparse_tile_scratch = nullptr);
+    int32_t* sparse_tile_scratch = nullptr,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_pos = nullptr,
+    int slot_kv_cap = 0,
+    int hoist_wht_override = -1);
 
 // Fused BlockAttnRes (BF16 block_states + FP32 partial) + RMSNorm -> BF16 (1 or 3 queries).
 void launch_block_attn_res_rmsnorm_bf16(
@@ -1169,6 +1227,28 @@ void launch_sconv_dynamic_kv_write_int8_batch_bf16(
     float rms_eps,
     cudaStream_t stream);
 
+void launch_sconv_dynamic_kv_batch_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    __nv_bfloat16* dyn_w_scratch,
+    __nv_bfloat16* k_out_bf16,       // [B, H_kv * 128]
+    __nv_bfloat16* v_out_bf16,       // [B, H_kv * 128]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    int hidden_size,
+    int num_kv_heads,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
 void launch_sconv_static_batch_bf16(
     const __nv_bfloat16* x,          // [B, C]
     const float* weight,             // [C, 4]
@@ -1188,6 +1268,136 @@ void launch_sconv_static_add_batch_f32(
     int B,
     const int32_t* d_batch_slot_ids, // [B]
     int channels,
+    cudaStream_t stream);
+
+// Multi-slot batched speculative verify ShortConv + KV write + rollback kernels
+// (num_groups active slots, group g owns contiguous rows [group_offs[g] .. +group_lens[g]-1]).
+void launch_sconv_kv_write_batch_verify_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* k_conv_pre_slots,         // [max_slots, H_kv * 128, 3]
+    float* v_conv_pre_slots,         // [max_slots, H_kv * 128, 3]
+    float* k_conv_hist,              // [total_M, H_kv * 128]
+    float* v_conv_hist,              // [total_M, H_kv * 128]
+    __nv_bfloat16* k_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    __nv_bfloat16* v_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    const int32_t* d_batch_pos,      // [total_M]
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_dynamic_kv_batch_verify_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    __nv_bfloat16* k_out_bf16,       // [total_M, H_kv * 128]
+    __nv_bfloat16* v_out_bf16,       // [total_M, H_kv * 128]
+    int total_M,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int hidden_size,
+    int num_kv_heads,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_dynamic_kv_write_int8_batch_verify_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,
+    float* v_conv_state_slots,
+    float* k_conv_pre_slots,
+    float* v_conv_pre_slots,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int total_M,
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    const int32_t* d_batch_pos,
+    int slot_kv_cap,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_static_batch_verify_bf16(
+    const __nv_bfloat16* x,          // [total_M, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    float* pre_slots,                // [max_slots, C, 3]
+    float* hist,                     // [total_M, C]
+    __nv_bfloat16* out,              // [total_M, C]
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int channels,
+    cudaStream_t stream);
+
+void launch_sconv_static_add_batch_verify_f32(
+    const __nv_bfloat16* x,          // [total_M, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    float* pre_slots,                // [max_slots, C, 3]
+    float* hist,                     // [total_M, C]
+    const float* residual_f32,       // [total_M, C]
+    float* out_f32,                  // [total_M, C]
+    int num_groups,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_lens,
+    int channels,
+    cudaStream_t stream);
+
+void launch_sconv_commit_state_multi_slot(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    const int32_t* d_group_slots,
+    const int32_t* d_group_offs,
+    const int32_t* d_group_accepted,
+    int num_groups,
     cudaStream_t stream);
 
 } // namespace inkling2

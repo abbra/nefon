@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cstdint>
+#include <cstdlib>
 
 #include "hyperfold_config.hpp"
 #include "kvarn_kv.cuh"
@@ -56,7 +57,21 @@ struct DualSlotRecurrentState {
 };
 
 // ============================================================================
-// Dedicated Paged INT8 QSA KV Cache + FP16 Block Indexer Arena (~5,225 MiB)
+// Compressed indexer key storage mode: NEFON_QSA_IDX_INT8=1 opts into symmetric
+// per-block INT8 keys (128 B + 2 B scale) scored with v_dot4 / __dp4a, halving
+// indexer bandwidth & VRAM at long context. Default 0 keeps the FP16 idx_pool
+// path bit-identical.
+// ============================================================================
+inline bool qsa_idx_int8_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_QSA_IDX_INT8");
+        return s != nullptr && *s != '\0' && std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// ============================================================================
+// Dedicated Paged INT8 QSA KV Cache + Block Indexer Arena (~5,225 MiB)
 // ============================================================================
 struct QsaPagedKvCache {
     static constexpr int PAGE_SIZE    = ModelConfig::KV_PAGE_SIZE;   // 256 tokens/page
@@ -75,6 +90,9 @@ struct QsaPagedKvCache {
     half*   idx_raw_saved  = nullptr; // [10][4][128] committed backup for exact speculative rollback
     half*   idx_raw_replay = nullptr; // [10][8][128] raw indexer keys captured during verify for replay
     half*   idx_pool = nullptr; // [10][num_pages][64][128] fp16 pooled+normed+roped block keys
+    // NEFON_QSA_IDX_INT8=1 alternative to `idx_pool` (allocated instead of it, ~49% smaller):
+    int8_t* idx_pool_i8       = nullptr; // [10][num_pages][64][128] symmetric INT8 block keys, 128 B aligned/block
+    half*   idx_pool_i8_scale = nullptr; // [10][num_pages][64] per-block scale = max_abs / 127 (clamped >= 1e-6)
 
     // LazyPHOTON On-Demand Decode-Time Exact KV Materialization telemetry (~0.35% of KV pool):
     uint8_t*  d_exact_blk_mask   = nullptr; // [max_blocks] 1 = exact 1x KV, 0 = coarse PHOTON Skip-KV
@@ -90,15 +108,21 @@ struct QsaPagedKvCache {
     kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF;
     int kvarn_num_tiles   = 0;  // num_pages * 2 (128 tokens/tile)
     int kvarn_tile_bytes  = 0;
+    int kvarn_max_slots   = 1;  // number of batch slots allocated for sink/tail buffers
     uint8_t* kvarn_tiles  = nullptr; // [10][kvarn_num_tiles][2][kvarn_tile_bytes]
-    half* k_kvarn_sink    = nullptr; // [10][128][2][256] rotated FP16 sink tile 0
-    half* v_kvarn_sink    = nullptr; // [10][128][2][256] rotated FP16 sink tile 0
-    half* k_kvarn_tail    = nullptr; // [10][256][2][256] rotated FP16 256-slot tail ring
-    half* v_kvarn_tail    = nullptr; // [10][256][2][256] rotated FP16 256-slot tail ring
+    half* k_kvarn_sink    = nullptr; // [kvarn_max_slots][10][128][2][256] rotated FP16 sink tile 0
+    half* v_kvarn_sink    = nullptr; // [kvarn_max_slots][10][128][2][256] rotated FP16 sink tile 0
+    half* k_kvarn_tail    = nullptr; // [kvarn_max_slots][10][256][2][256] rotated FP16 256-slot tail ring
+    half* v_kvarn_tail    = nullptr; // [kvarn_max_slots][10][256][2][256] rotated FP16 256-slot tail ring
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
-    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF);
-    void reset() { seq_len = 0; ring_wrapped_flag = 0; }
+    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF, int num_batch_slots = 1);
+    int idx_reuse_num_blks = 0;            // host telemetry (device cnt is authoritative)
+    int idx_reuse_base_pos = -1;           // logical past_len at snapshot (-1 = none)
+    int32_t* idx_reuse_top_blks = nullptr; // [QSA_IDX_TOPK_BLOCKS] selected block snapshot (MTP only)
+    int32_t* idx_reuse_cnt = nullptr;      // [1] snapshot selection count (MTP only)
+
+    void reset() { seq_len = 0; ring_wrapped_flag = 0; idx_reuse_base_pos = -1; idx_reuse_num_blks = 0; }
 
     // Optional windowed sliding sink+ring mode (MTP drafter KV cache only; default off).
     // Logical position -> physical slot mapping is identity while logical_pos < max_tokens,
@@ -240,6 +264,10 @@ struct Exl3MultiProj6 {
     const half* gdn_conv_in    = nullptr; // [8192, 3]
     half*       gdn_conv_out   = nullptr; // [8192, 3]
     float*      gdn_qkv_silu   = nullptr; // [8192] FP32 post-conv+SiLU output
+    // Optional fused SiLU(proj0) * proj1 -> FP16 output (when count == 2 && out_n[0] == out_n[1]):
+    half*       fuse_silu_mul_out = nullptr;
+    // Optional SwiGLU clamp limit (0.0 = disabled; >0 = clamp g<=lim, |u|<=lim matching DSV41 swiglu_limit):
+    float       fuse_silu_clamp   = 0.0f;
 };
 
 void launch_exl3_multi_linear_6bit(
@@ -308,10 +336,10 @@ void launch_exl3_group_linear_dev(
 // Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
 // Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
 struct Exl3FlatMoeOp {
-    static constexpr int kMaxExp = 64;   // T <= 8, top_k <= 8 (Qwen4 / DSV41)
-    static constexpr int kMaxRows = 64;  // sum(m_cnt) <= T * top_k <= 64
-    int32_t num_exp;                     // unique resident experts U <= 64
-    int32_t total_rows;                  // total resident (token, expert) pairs R <= 64
+    static constexpr int kMaxExp = 192;  // T <= 32, top_k <= 6 (with <=8-row chunking)
+    static constexpr int kMaxRows = 192; // sum(m_cnt) <= T * top_k <= 192
+    int32_t num_exp;                     // unique resident expert chunks U <= 192
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 192
     const uint16_t* w1_tr[kMaxExp];
     const half*     w1_suh[kMaxExp];
     const half*     w1_svh[kMaxExp];
@@ -451,6 +479,58 @@ void launch_gated_residual_mix(
     cudaStream_t stream
 );
 
+// Compact inter-layer residual stream storage modes (Issue #28):
+//   0 = OFF (FP32 baseline, 32,768 B/tok)
+//   1 = INT8_B128 (block-128 symmetric INT8 + FP16 scale, 8,320 B/tok, 3.94x reduction, 7-bit mantissa)
+//   2 = FP8_E4M3  (block-128 OCP E4M3FN + FP16 scale,     8,320 B/tok, 3.94x reduction, hardware sm_89+/gfx1200)
+//   3 = FP16      (direct FP16 streams,                  16,384 B/tok, 2.00x reduction, 10-bit mantissa)
+enum class HcStreamMode : int {
+    OFF       = 0,
+    INT8_B128 = 1,
+    FP8_E4M3  = 2,
+    FP16      = 3,
+};
+
+struct HcFp8Streams {
+    static constexpr int GROUP_SIZE = 128;
+    static constexpr int NUM_GROUPS = ModelConfig::HIDDEN_SIZE / GROUP_SIZE; // 16
+    uint8_t*     data   = nullptr; // [M, 4, 2048] bytes (INT8/FP8) or halfs (FP16)
+    half*        scales = nullptr; // [M, 4, 16]   FP16 per-128 scales (INT8/FP8)
+    HcStreamMode mode   = HcStreamMode::INT8_B128;
+};
+
+// Runtime toggle `NEFON_HC_FP8_STREAMS=0|int8|fp8|fp16` (default OFF=FP32 accumulator;
+// opt-in compact streams). M=1 hardware dp4a/sudot4 HC path is controlled by `NEFON_HC_DP4A=1/0` (default 1).
+HcStreamMode hc_fp8_streams_mode();
+inline bool hc_fp8_streams_enabled() { return hc_fp8_streams_mode() != HcStreamMode::OFF; }
+
+void launch_pack_streams_f32_to_fp8(
+    const float* streams_f32,        // [M, 4, 2048] FP32
+    const HcFp8Streams& streams_fp8, // [M, 4, 2048] E4M3 + [M, 4, 16] FP16 scales
+    int M,
+    cudaStream_t stream
+);
+
+void launch_unpack_streams_fp8_to_f32(
+    const HcFp8Streams& streams_fp8, // [M, 4, 2048] E4M3 + [M, 4, 16] FP16 scales
+    float* streams_f32,              // [M, 4, 2048] FP32
+    int M,
+    cudaStream_t stream
+);
+
+void launch_gated_residual_mix_fp8(
+    const HcFp8Streams& streams_fp8, // [M, 4, 2048] E4M3 updated in-place if y_prev != nullptr
+    const GatedResidualWeights& gr,
+    const float* y_prev_f32,         // optional deferred residual output from prior sublayer [M, 2048]
+    const float* post_prev_f32,      // optional deferred inject gate [M, 4]
+    half* out_mixed_f16,             // [M, 2048] fp16 collapsed output
+    float* out_post_f32,             // [M, 4] fp32 inject gate (ignored if !gr.has_inject)
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream
+);
+
 void launch_gated_residual_apply(
     float* streams_f32,              // [M, 4, 2048] in-place FP32
     const float* y_f32,              // [M, 2048]
@@ -563,7 +643,38 @@ void launch_qsa_kvarn_write_and_flush(
     int max_tokens,
     kvarn::KVarNMode mode,
     cudaStream_t stream,
-    int pp_scale_override = -1
+    int pp_scale_override = -1,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_past_len = nullptr,
+    const int32_t* d_batch_kv_base = nullptr,
+    int slot_kv_cap = 0,
+    size_t slot_sink_stride = 0,
+    size_t slot_tail_stride = 0
+);
+
+// Host-callable Split-KV QSA KVarN attention (used by parity tests; no cross-TU __global__ launch).
+void launch_qsa_kvarn_splitkv_attend_test(
+    const float* q_buf,
+    const half* k_sink,
+    const half* v_sink,
+    const half* k_tail,
+    const half* v_tail,
+    const uint8_t* kvarn_tiles,
+    const half* gate_f16,
+    const half* suh,
+    half* attn_f16,
+    void* scratch,
+    int M,
+    int past_len,
+    int S_SPLITS,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream,
+    bool hoist_wht = true,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_past_len = nullptr,
+    const int32_t* d_batch_kv_base = nullptr,
+    size_t slot_sink_stride = 0,
+    size_t slot_tail_stride = 0
 );
 
 void launch_qsa_lora_qkv_add(
@@ -596,6 +707,7 @@ struct QsaBatchDesc {
     const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (multiple of 256)
     half* const*   d_idx_raw_ptrs = nullptr; // [M] per-request base ptrs to [10][4][128] FP16
     int            slot_kv_cap = 0;          // per-slot token capacity (multiple of 256)
+    const int32_t* d_slot_ids = nullptr;     // [M] batch slot index 0..max_batch_slots-1 (for KVarN sink/tail)
 };
 
 void launch_qsa_forward(
@@ -618,7 +730,28 @@ void launch_qsa_forward(
     const QsaBatchDesc* batch_desc = nullptr,     // optional continuous-batching per-slot descriptor (M=1..8 independent reqs)
     int kv_base_offset = 0,                       // optional page-aligned KV offset for single-slot prefill into slot s > 0
     half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
-    int hoist_wht_override = -1                   // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
+    int hoist_wht_override = -1,                  // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
+    int kv_slot_id = 0,                           // optional slot index 0..max_batch_slots-1 for single-slot prefill KVarN sink/tail
+    int idx_reuse_mode = 0                        // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
+);
+
+// ---------------------------------------------------------------------------
+// NEFON_QSA_IDX_INT8 test hooks (defined in csrc/attention/qsa_paged_int8.cu).
+// They expose the INT8 indexer quantizer/scorer so tests link nefon_core
+// without including the kernel translation unit (zero duplicate symbols).
+// ---------------------------------------------------------------------------
+// Symmetric per-block quantization of FP16 pooled keys [num_blocks][128] ->
+// INT8 keys + per-block half scale = max_abs / 127 (clamped >= 1e-6).
+void test_qsa_idx_quantize_i8(
+    const half* d_keys_f16, int8_t* d_keys_i8, half* d_scales,
+    int num_blocks, cudaStream_t stream
+);
+// INT8 indexer scoring with the production dispatch (MF warp kernel for M <= 8,
+// generic kernel otherwise): scores[M][score_stride], exact causal -1e30 mask.
+void test_qsa_idx_score_i8(
+    const float* d_q, const int8_t* d_keys_i8, const half* d_k_scale,
+    float* d_scores, int M, int num_blocks, int score_stride, int past_len,
+    cudaStream_t stream
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
@@ -676,8 +809,39 @@ void launch_mtp_single_step(
     void* scratch,
     cublasHandle_t cublas,
     cudaStream_t stream,
-    int32_t* d_out_tok_i32 = nullptr
+    int32_t* d_out_tok_i32 = nullptr,
+    int idx_reuse_mode = 0
 );
+// Graph-capturable MTP draft packet (Issue #29): holds per-step device-resident logical
+// positions and chained draft token IDs so a single CUDA/HIP Graph runs all k=1..7 draft steps
+// with zero host launch gaps and zero per-step D2H syncs.
+struct alignas(256) MtpGraphPacket {
+    static constexpr int MAX_DRAFT_STEPS = 8;
+    int32_t step_pos[MAX_DRAFT_STEPS];
+    int64_t draft_toks[MAX_DRAFT_STEPS + 1]; // [0]=pending_token, [k+1]=argmax(step k)
+};
+
+// Runtime toggle `NEFON_MTP_GRAPH=1/0` (default 1; =0 restores eager per-step MTP draft loop).
+bool mtp_graph_enabled();
+
+// Graph-capturable single MTP draft step reading `*d_tok_id` from zero-copy mapped BF16
+// `d_embed_mapped` and `*d_mtp_pos` on GPU, writing greedy argmax to `*d_out_tok_i64`.
+void launch_mtp_single_step_graphable(
+    const float* d_in_streams,
+    const int64_t* d_tok_id,
+    const __nv_bfloat16* d_embed_mapped,
+    const int32_t* d_mtp_pos,
+    bool force_sparse_graph,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    int64_t* d_out_tok_i64,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
     const int64_t* tokens_next,  // [M] host token IDs for positions mtp_pos+1..mtp_pos+M
@@ -688,6 +852,23 @@ void launch_mtp_prefill_chunk(
     QsaPagedKvCache& mtp_kv,
     void* scratch,
     cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
+// SpinorMind-enhanced QSA top-512 selector wrapper (adaptive K_dyn + 1-hop coherent anchor expansion)
+void launch_qsa_select_top512_blocks_spinor(
+    const float* scores,
+    int32_t* sel_blocks,
+    int32_t* sel_counts,
+    int past_len,
+    int M,
+    int score_stride,
+    bool enable_adaptive_k,
+    int min_k,
+    bool enable_wavefront,
+    float wavefront_tau,
+    const half* idx_pool,
+    int vram_blocks,
     cudaStream_t stream
 );
 

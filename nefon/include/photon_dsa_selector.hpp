@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "photon_lexical_scorer.hpp"
+
 namespace hf {
 
 inline int photon_dsa_adaptive_budget(int n_tiles) {
@@ -574,17 +576,23 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
     const int QB = static_cast<int>(b_idx.size());
 
     // 2. Build both segment-level AND tile-level inverted indices in one linear pass over N_pre!
+    const bool use_bm25_mmr = photon_bm25_mmr_enabled();
     std::vector<int> seg_of_tile(static_cast<size_t>(n_tiles), 0);
+    double sum_seg_len = 0.0;
     for (int s = 0; s < S; ++s) {
+        sum_seg_len += std::max(1, segs[s].t_hi - segs[s].t_lo);
         for (int t = segs[s].t_lo; t < segs[s].t_hi && t < n_tiles; ++t) {
             seg_of_tile[t] = s;
         }
     }
+    const float avg_seg_len = static_cast<float>(std::max(1.0, sum_seg_len / static_cast<double>(S)));
     std::vector<int> df_su(static_cast<size_t>(QU), 0), seen_su(static_cast<size_t>(QU), -1);
     std::vector<int> df_sb(static_cast<size_t>(QB), 0), seen_sb(static_cast<size_t>(QB), -1);
+    std::vector<int> pos_su(static_cast<size_t>(QU), -1), pos_sb(static_cast<size_t>(QB), -1);
     std::vector<int> df_tu(static_cast<size_t>(QU), 0), seen_tu(static_cast<size_t>(QU), -1);
     std::vector<int> df_tb(static_cast<size_t>(QB), 0), seen_tb(static_cast<size_t>(QB), -1);
     std::vector<std::vector<int>> seg_u(static_cast<size_t>(S)), seg_b(static_cast<size_t>(S));
+    std::vector<std::vector<int>> seg_u_tf(static_cast<size_t>(S)), seg_b_tf(static_cast<size_t>(S));
     std::vector<std::vector<int>> tu(static_cast<size_t>(n_tiles)), tb(static_cast<size_t>(n_tiles));
     for (int t = 0; t < n_tiles; ++t) {
         const int s = seg_of_tile[t];
@@ -595,14 +603,30 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
             if (iu != u_idx.end()) {
                 const int qi = iu->second;
                 if (seen_tu[qi] != t) { seen_tu[qi] = t; df_tu[qi]++; tu[t].push_back(qi); }
-                if (seen_su[qi] != s) { seen_su[qi] = s; df_su[qi]++; seg_u[s].push_back(qi); }
+                if (seen_su[qi] != s) {
+                    seen_su[qi] = s;
+                    df_su[qi]++;
+                    pos_su[qi] = static_cast<int>(seg_u[s].size());
+                    seg_u[s].push_back(qi);
+                    seg_u_tf[s].push_back(1);
+                } else {
+                    seg_u_tf[s][pos_su[qi]]++;
+                }
             }
             if (p + 1 < p1) {
                 auto ib = b_idx.find(pack_bi(full_tokens[p], full_tokens[p + 1]));
                 if (ib != b_idx.end()) {
                     const int qi = ib->second;
                     if (seen_tb[qi] != t) { seen_tb[qi] = t; df_tb[qi]++; tb[t].push_back(qi); }
-                    if (seen_sb[qi] != s) { seen_sb[qi] = s; df_sb[qi]++; seg_b[s].push_back(qi); }
+                    if (seen_sb[qi] != s) {
+                        seen_sb[qi] = s;
+                        df_sb[qi]++;
+                        pos_sb[qi] = static_cast<int>(seg_b[s].size());
+                        seg_b[s].push_back(qi);
+                        seg_b_tf[s].push_back(1);
+                    } else {
+                        seg_b_tf[s][pos_sb[qi]]++;
+                    }
                 }
             }
         }
@@ -726,9 +750,12 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
 
     // 6. Phase A (Cold turns / Needle defense): up to max 6 sharp rare-needle / top-indexer 3-tile spikes!
     // Capped at <= min(24, budget_tiles/4) tiles so GDN continuity over structural segments is preserved.
+    // With BM25+MMR enabled, starved-entity lifting ensures each distinct rare query entity gets covered
+    // before spending extra needle slots on already-covered entities.
     int needle_tiles = 0, needle_peaks = 0;
     if (!is_warm_turn && n_tiles >= 64) {
         std::vector<float> rem_ru = w_rare_u, rem_rb = w_rare_b;
+        std::vector<uint8_t> rare_u_cov(static_cast<size_t>(QU), 0u);
         const int max_needle_tiles = std::min(24, budget_tiles / 4);
         const int max_needles = 6;
         std::vector<int> needle_centers;
@@ -743,12 +770,21 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
                 }
                 if (near_c) continue;
                 float rlex = 0.0f;
-                for (int qi : tu[t]) rlex += rem_ru[qi];
+                int uncov_rare_intent = 0;
+                for (int qi : tu[t]) {
+                    rlex += rem_ru[qi];
+                    if (use_bm25_mmr && u_in_intent[qi] && df_tu[qi] > 0 && df_tu[qi] <= 3 && !rare_u_cov[qi]) {
+                        ++uncov_rare_intent;
+                    }
+                }
                 for (int qi : tb[t]) rlex += rem_rb[qi];
                 const float gpu_pk = 1.15f * z_idx[t] + 0.35f * z_sem[t];
                 const float r_norm = (rlex > 40.0f) ? std::min(6.0f, rlex * 0.05f) : 0.0f;
-                if (r_norm <= 0.0f && z_idx[t] < 2.80f) continue;
-                const float sc = r_norm + gpu_pk;
+                const float lift = (use_bm25_mmr && uncov_rare_intent > 0)
+                    ? (1.75f * static_cast<float>(std::min(3, uncov_rare_intent)))
+                    : 0.0f;
+                if (r_norm <= 0.0f && z_idx[t] < 2.80f && lift <= 0.0f) continue;
+                const float sc = r_norm + gpu_pk + lift;
                 if (sc > best_spike) {
                     best_spike = sc;
                     best_t = t;
@@ -762,7 +798,11 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
                 picked[tid] = 1u;
                 out.push_back(tid);
                 ++needle_tiles;
-                for (int qi : tu[tid]) { rem_u[qi] *= 0.25f; rem_ru[qi] *= 0.05f; }
+                for (int qi : tu[tid]) {
+                    rem_u[qi] *= 0.25f;
+                    rem_ru[qi] *= 0.05f;
+                    rare_u_cov[qi] = 1u;
+                }
                 for (int qi : tb[tid]) { rem_b[qi] *= 0.25f; rem_rb[qi] *= 0.05f; }
             };
             add_nt(best_t);
@@ -794,12 +834,32 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
             0.20f * mx_nov);
     }
 
+    auto compute_seg_lex = [&](int s) -> double {
+        const float slen = static_cast<float>(std::max(1, segs[s].t_hi - segs[s].t_lo));
+        double g = 0.0;
+        if (use_bm25_mmr) {
+            constexpr float k1 = 1.2f;
+            constexpr float b_p = 0.65f;
+            const float lnorm = k1 * (1.0f - b_p + b_p * (slen / avg_seg_len));
+            for (size_t k = 0; k < seg_u[s].size(); ++k) {
+                const float tf = static_cast<float>(seg_u_tf[s][k]);
+                g += rem_u[seg_u[s][k]] * (tf * (k1 + 1.0f)) / (tf + lnorm);
+            }
+            for (size_t k = 0; k < seg_b[s].size(); ++k) {
+                const float tf = static_cast<float>(seg_b_tf[s][k]);
+                g += rem_b[seg_b[s][k]] * (tf * (k1 + 1.0f)) / (tf + lnorm);
+            }
+        } else {
+            for (int qi : seg_u[s]) g += rem_u[qi];
+            for (int qi : seg_b[s]) g += rem_b[qi];
+            g /= (1.0 + 0.08 * static_cast<double>(slen));
+        }
+        return g;
+    };
+
     float max_seg_lex = 0.0f;
     for (int s = 0; s < S; ++s) {
-        float g = 0.0f;
-        for (int qi : seg_u[s]) g += rem_u[qi];
-        for (int qi : seg_b[s]) g += rem_b[qi];
-        g /= (1.0f + 0.08f * static_cast<float>(std::max(1, segs[s].t_hi - segs[s].t_lo)));
+        const float g = static_cast<float>(compute_seg_lex(s));
         if (g > max_seg_lex) max_seg_lex = g;
     }
     const float lex_scale = (max_seg_lex > 1e-6f) ? (4.0f / max_seg_lex) : 0.0f;
@@ -814,10 +874,7 @@ inline std::vector<int> photon_dsa_select_tiles_v3(
             const int slen = segs[s].t_hi - segs[s].t_lo;
             if (slen <= 0) continue;
             if (slen > rem_budget && chosen_segs > 0 && rem_budget < 8) continue;
-            double lex_g = 0.0;
-            for (int qi : seg_u[s]) lex_g += rem_u[qi];
-            for (int qi : seg_b[s]) lex_g += rem_b[qi];
-            const double lex_norm = (lex_g / (1.0 + 0.08 * slen)) * lex_scale;
+            const double lex_norm = compute_seg_lex(s) * lex_scale;
             const double g_coh = (0.35 + 0.65 * ncoh[s]);
             const bool adj = (s > 0 && seg_done[s - 1]) || (s + 1 < S && seg_done[s + 1]);
             const double cont_bonus = adj ? 0.25 : 0.0;

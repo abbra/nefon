@@ -3,18 +3,22 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "hyperfold_config.hpp"
+#include "evict_planner.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "in_graph_moe_cache.cuh"
 #include "model_weights.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
+#include "cache_scout.hpp"
 #include "sampler_248k.cuh"
 #include "dfly2_drafter.cuh"
 #include "qwen4_dflash2.cuh"
@@ -32,10 +36,13 @@ struct RequestCancelled : std::runtime_error {
     RequestCancelled() : std::runtime_error("request cancelled: client disconnected") {}
 };
 
+// Cached environment toggle (default on; =0 restores exact baseline).
+bool mtp_idx_reuse_enabled();
+
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
 class HyperFoldEngine {
 public:
-    HyperFoldEngine() = default;
+    HyperFoldEngine();
     ~HyperFoldEngine();
 
     HyperFoldEngine(const HyperFoldEngine&) = delete;
@@ -114,6 +121,12 @@ public:
 
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
+    // Optional atomic exact token ranges [tok_begin, tok_end) (e.g., matched tool schemas) pinned
+    // as unbroken exact tiles during PHOTON-DSA prefill. Cleared automatically after prefill.
+    const EngineRuntimeConfig& config() const { return cfg_; }
+    void set_next_pinned_exact_ranges(std::vector<std::pair<int, int>> ranges) {
+        next_pinned_exact_ranges_ = std::move(ranges);
+    }
 
     // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
     // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
@@ -305,6 +318,18 @@ public:
     int  lora_rank() const { return weights_.lora_rank; }
     double vram_lora_mib() const { return double(weights_.total_lora_bytes) / (1024.0 * 1024.0); }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
+
+    // --- CacheScout: non-blocking NVMe->RAM prefix warm-up ---
+    // Computes block hashes for `prompt_tokens` and queues spilled 2,048-token KV chunks on a
+    // single background worker (deduplicated in-flight). Never touches GPU memory/streams and
+    // never holds inference locks during disk I/O. Returns tokens covered by queued blocks
+    // (0 when NEFON_CACHE_SCOUT=0, no L3 spill, or the prompt has no full block).
+    size_t prefetch_prefix_async(const std::vector<int64_t>& prompt_tokens,
+                                 int pinned_prefix = 0, Hash128 tenant_salt = {});
+    // Stop/join the background prefetch worker and drop pending block hashes.
+    void stop_prefetch_async();
+    // Server wires its inference lock here so RAM-ring installs run only while inference is idle.
+    void set_prefetch_install_gate(std::function<void(const std::function<void()>&)> gate);
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
@@ -317,6 +342,19 @@ public:
     // Copy last-token FP32 logits [248320] to host vector (for parity tests / custom sampling)
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
+    // Exact teacher-forced sequence logprobs over `tokens[0..M-1]` via chunked forward_tokens +
+    // MV-strip lm_head projection using pre-allocated arena buffers (zero runtime cudaMalloc).
+    // If `start_pos > 0`, assumes caller already prefilled `[0..start_pos)` into engine state and
+    // evaluates `tokens[start_pos..M-1]` (producing log P(tokens[t+1] | tokens[0..t]) for t in [start_pos, M-2]).
+    // If `out_last_logits != nullptr`, fills exact FP32 [248320] logits for position M-1.
+    void eval_sequence_logprobs(
+        const int64_t* tokens,
+        int M,
+        std::vector<float>& out_token_logprobs,
+        std::vector<float>* out_last_logits = nullptr,
+        int start_pos = 0
+    );
+
     // Telemetry / state accessors
     static constexpr int MAX_BATCH_SLOTS = 8;
     int max_batch_slots() const { return max_batch_slots_; }
@@ -324,6 +362,35 @@ public:
     int slot_seq_len(int slot) const;
     void reset_slot(int slot);
     const float* prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits = true);
+    int prefill_slot_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        bool compute_logits = true,
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
+    );
+    // Incremental chunked slot prefill with PrefixRingCache restore + boundary capture
+    // (enables SRPT + prefill/decode interleaving across batch slots).
+    int begin_slot_prefill_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& out_cur_hash
+    );
+    void advance_slot_prefill_chunk(
+        int slot,
+        const int64_t* tokens,
+        int pos,
+        int chunk,
+        int M,
+        bool compute_logits,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& io_cur_hash
+    );
     const float* forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B);
     void forward_batch_decode(
         const int32_t* slot_ids,
@@ -339,6 +406,19 @@ public:
     size_t vram_total_mib() const { return arena_.capacity() >> 20; }
     size_t vram_weights_mib() const { return weights_.total_gpu_weight_bytes >> 20; }
     cudaStream_t compute_stream() const { return stream_compute_; }
+
+    // CUDA/HIP Graph execution hit-rate telemetry (Issue #29)
+    uint64_t graph_hits() const { return graph_hits_.load(std::memory_order_relaxed); }
+    uint64_t graph_misses() const { return graph_misses_.load(std::memory_order_relaxed); }
+    double graph_hit_rate() const {
+        const uint64_t h = graph_hits_.load(std::memory_order_relaxed);
+        const uint64_t m = graph_misses_.load(std::memory_order_relaxed);
+        return (h + m > 0) ? (static_cast<double>(h) / static_cast<double>(h + m)) : 1.0;
+    }
+    void reset_graph_stats() {
+        graph_hits_.store(0, std::memory_order_relaxed);
+        graph_misses_.store(0, std::memory_order_relaxed);
+    }
 
     const Qwen4ModelWeights& weights() const { return weights_; }
     const DualSlotRecurrentState& state() const { return state_; }
@@ -403,6 +483,8 @@ private:
     int32_t*       d_ngram_inv_   = nullptr;   // [MAX_CHUNK * 16]
     int32_t*       d_ngram_heads_ = nullptr;   // [MAX_CHUNK * 16]
     float*         d_streams_     = nullptr;   // [MAX_CHUNK, 4, 2048] FP32
+    HcFp8Streams   d_streams_fp8_{};           // [MAX_CHUNK, 4, 2048] E4M3 + [MAX_CHUNK, 4, 16] FP16 scales
+    bool           use_hc_fp8_streams_ = false;
     half*          d_mixed_       = nullptr;   // [MAX_CHUNK, 2048] FP16 (L2-pinned!)
     float*         d_sublayer_y_  = nullptr;   // [MAX_CHUNK, 2048] FP32
     float*         d_post_a_      = nullptr;   // [MAX_CHUNK, 4] FP32 (ping-pong!)
@@ -421,8 +503,11 @@ private:
     float*         d_dfly_probs_sub_= nullptr; // [6, 32768] FlashHead-32K draft probs on GPU
     DFly2RuntimePacket* h_dfly_pkt_ = nullptr; // pinned host packet
     DFly2RuntimePacket* d_dfly_pkt_ = nullptr; // GPU packet
+    MtpGraphPacket*     h_mtp_pkt_  = nullptr; // pinned host packet for graph-captured MTP drafts
+    MtpGraphPacket*     d_mtp_pkt_  = nullptr; // GPU packet for graph-captured MTP drafts
     cudaGraphExec_t graph_dfly2_exec_[6] = {}; // cached static CUDA Graph per draft_k in [1..5]
     cudaGraphExec_t graph_df2_head_exec_[8] = {}; // cached static CUDA Graph for DFlash-2 lm_head + topk16 per draft_k in [1..7]
+    cudaGraphExec_t graph_mtp_exec_[MtpGraphPacket::MAX_DRAFT_STEPS + 1][2] = {}; // [draft_k][is_sparse]
     void*          d_work_scratch_  = nullptr; // remaining ~385 MiB scratch
     size_t         work_scratch_bytes_ = 0;
 
@@ -469,6 +554,7 @@ private:
         int16_t       ngram_rows[MAX_BATCH_SLOTS * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len[MAX_BATCH_SLOTS];
         int32_t       kv_base[MAX_BATCH_SLOTS];
+        int32_t       slot_ids[MAX_BATCH_SLOTS];
         float*        gdn_state_ptrs[MAX_BATCH_SLOTS];
         half*         gdn_conv_ptrs[MAX_BATCH_SLOTS];
         half*         ple_conv_ptrs[MAX_BATCH_SLOTS];
@@ -484,10 +570,13 @@ private:
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
+    mutable std::atomic<uint64_t> graph_hits_{0};
+    mutable std::atomic<uint64_t> graph_misses_{0};
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);
     void capture_batch_graph(int B, int is_sparse);
+    void capture_mtp_graph(int draft_k, int is_sparse);
     void destroy_m1_graphs();
     void run_moe_layer(int layer_id, const half* x, const MoEWeights& moe, float* out_f32,
                        void* scratch, int M, bool use_aux = false);
@@ -554,6 +643,7 @@ private:
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
+    std::vector<std::pair<int, int>> next_pinned_exact_ranges_; // atomic exact ranges (e.g. tool schemas)
     // LazyPHOTON memory of the live session: a turn resumed in place after a PHOTON prompt
     // reuses the compressed KV as it is, so the range, the exact tiles and the front anchor
     // survive the request (see remember_session_refinement / resume_session).
@@ -631,6 +721,21 @@ private:
     std::function<bool()> cancel_;
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
+
+    // CacheScout worker + install gate (gate serializes only brief host-RAM ring installs).
+    void prefetch_one_block_(const Hash128& hash, const std::atomic<bool>& stop);
+    void run_prefetch_gate_(const std::function<void()>& fn);
+    CacheScout cache_scout_;
+    mutable std::mutex prefetch_gate_mtx_;
+    std::function<void(const std::function<void()>&)> prefetch_install_gate_;
+
+    // EVICT-lite startup cost-model planner for adaptive MTP verification depth
+    // (arXiv:2605.00342). Opt-in via NEFON_MTP_EVICT=1; disabled by default so
+    // upstream draft-length selection is bit-identical.
+    bool         mtp_evict_enabled_ = false;
+    EvictPlanner evict_planner_;
+    void init_evict_planner();
+    void profile_evict_costs();
 
     bool initialized_ = false;
 };

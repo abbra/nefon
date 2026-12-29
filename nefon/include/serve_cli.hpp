@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "http_server.hpp"
 #include "hyperfold_config.hpp"
+#include "json.hpp"
 #if defined(_WIN32)
 #include "win_compat.hpp"
 #endif
@@ -21,6 +23,17 @@ struct ServeCliOptions {
     ServerConfig scfg;
     bool show_help = false;
     bool show_version = false;
+    bool run_doctor = false;
+    bool list_models = false;
+    bool dry_run = false;
+    bool init_config = false;
+    bool interactive = false;
+    bool install_service = false;
+    bool inspect_model = false;
+    std::string save_preset_path;
+    std::string config_path;
+    std::string preset;                 // "", "balanced", "long-context", "low-vram", "auto"
+    bool kv_cache_explicit = false;
     std::vector<std::string> unknown_flags;
 
     // User-selectable optimization & PHOTON path overrides (CLI flags take precedence over env vars)
@@ -44,8 +57,18 @@ struct ServeCliOptions {
     float moe_tail_skip = 0.0f;         // 0.0 = 100% lossless; e.g. 0.06 skips cold VRAM misses with weight < 0.06
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
+    std::string mtp1_model_path;        // Optional Muse-Glimmer MTP-1 GGUF head (--mtp1-model)
+    bool enable_dflash2 = true;         // Auto-enable DFlash-2 when available (--no-dflash2 to disable)
+    bool log_prefix_diff = false;       // --log-prefix-diff -> NEFON_PREFIX_DIFF_LOG=1
+    std::string log_format = "text";    // --log-format text|json -> NEFON_LOG_FORMAT
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
+
+    // Offline exact FP32 logit / perplexity evaluation mode (--eval-logits)
+    std::string eval_logits_path;       // Input prompts JSONL path (non-empty enables offline eval mode)
+    std::string eval_logits_out;        // Output NFLG v1 binary file path (--out)
+    int eval_logits_topk = 0;           // 0 = full dense FP32 vocab (default), >0 = exact top-K FP32 + FP64 LSE
+    bool eval_ppl = false;              // Also compute exact teacher-forced per-token logprobs (PPL)
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -105,6 +128,8 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     }
 
     // 2. Apply explicit individual CLI overrides
+    if (opt.log_prefix_diff)            setenv("NEFON_PREFIX_DIFF_LOG", "1", 1);
+    if (opt.log_format == "json")       setenv("NEFON_LOG_FORMAT", "json", 1);
     if (opt.prefill_chunk > 0)          set_i("HF_PREFILL_CHUNK", opt.prefill_chunk);
     if (opt.exl3_cublas_mode >= 0) {
         set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
@@ -123,11 +148,132 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     else if (opt.photon_dsa_debug == 0) unsetenv("HF_PHOTON_DSA_DEBUG");
     if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
         setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
+        if (opt.ecfg.kv_cache_mode == "fixed-frame" || opt.ecfg.kv_cache_mode == "fixed_frame") {
+            setenv("NEFON_FIXED_FRAME_KV", "1", 1);
+        }
+    }
+}
+
+inline void apply_serve_config_json(const nlohmann::json& j, ServeCliOptions& opt) {
+    if (!j.is_object()) throw std::invalid_argument("--config JSON root must be an object");
+    if (j.contains("model") && j["model"].is_string()) opt.model_dir = j["model"].get<std::string>();
+    if (j.contains("model_id") && j["model_id"].is_string()) opt.scfg.model_id = j["model_id"].get<std::string>();
+    else if (j.contains("alias") && j["alias"].is_string()) opt.scfg.model_id = j["alias"].get<std::string>();
+    if (j.contains("host") && j["host"].is_string()) opt.scfg.host = j["host"].get<std::string>();
+    if (j.contains("port") && j["port"].is_number_integer()) opt.scfg.port = j["port"].get<int>();
+    if (j.contains("device") && j["device"].is_number_integer()) {
+        opt.ecfg.device_id = j["device"].get<int>();
+        opt.scfg.device_id = opt.ecfg.device_id;
+    }
+    if (j.contains("preset") && j["preset"].is_string()) opt.preset = j["preset"].get<std::string>();
+    if (j.contains("prefill_profile") && j["prefill_profile"].is_string()) {
+        opt.prefill_profile = j["prefill_profile"].get<std::string>();
+    }
+    const std::string kv_key = j.contains("kv_cache") ? "kv_cache" : (j.contains("kv") ? "kv" : "");
+    if (!kv_key.empty() && j[kv_key].is_string()) {
+        opt.ecfg.kv_cache_mode = j[kv_key].get<std::string>();
+        opt.kv_cache_explicit = true;
+    }
+    if (j.contains("max_context") && j["max_context"].is_number_integer()) {
+        opt.scfg.max_context_override = j["max_context"].get<int>();
+    }
+    if (j.contains("max_batch") && j["max_batch"].is_number_integer()) {
+        opt.ecfg.max_batch_slots = std::clamp(j["max_batch"].get<int>(), 1, 32);
+    }
+    if (j.contains("vram_arena_mib") && j["vram_arena_mib"].is_number_integer()) {
+        opt.ecfg.vram_arena_mib = static_cast<size_t>(std::max(0, j["vram_arena_mib"].get<int>()));
+        opt.ecfg.vram_arena_explicit = true;
+        opt.vram_arena_explicit = true;
+    }
+    if (j.contains("moe_ram_gib") && j["moe_ram_gib"].is_number_integer()) {
+        opt.ecfg.moe_ram_gib = static_cast<size_t>(std::max(0, j["moe_ram_gib"].get<int>()));
+    }
+    if (j.contains("prefix_ring_gib") && j["prefix_ring_gib"].is_number_integer()) {
+        opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::max(0, j["prefix_ring_gib"].get<int>()));
+    }
+    if (j.contains("prefix_ring_file") && j["prefix_ring_file"].is_string()) {
+        opt.ecfg.prefix_ring_file = j["prefix_ring_file"].get<std::string>();
+        opt.ecfg.alloc_prefix_ring = true;
+    }
+    if (j.contains("prefix_spill_dir") && j["prefix_spill_dir"].is_string()) {
+        opt.ecfg.prefix_spill_dir = j["prefix_spill_dir"].get<std::string>();
+    }
+    if (j.contains("prefix_spill_gib") && j["prefix_spill_gib"].is_number_integer()) {
+        opt.ecfg.prefix_spill_gib = static_cast<size_t>(std::max(1, j["prefix_spill_gib"].get<int>()));
+    }
+    if (j.contains("tier2_kv") && j["tier2_kv"].is_boolean()) {
+        opt.ecfg.alloc_tier2_cold_kv = j["tier2_kv"].get<bool>();
+    }
+    if (j.contains("vram_kv_cap") && j["vram_kv_cap"].is_number_integer()) {
+        opt.ecfg.vram_kv_cap_override = std::max(0, j["vram_kv_cap"].get<int>());
+    }
+    if (j.contains("persist_cache") && j["persist_cache"].is_boolean()) {
+        opt.ecfg.session_resume = j["persist_cache"].get<bool>();
+    }
+    if (j.contains("lora") && j["lora"].is_string()) opt.ecfg.lora_dir = j["lora"].get<std::string>();
+    if (j.contains("lora_scale") && j["lora_scale"].is_number()) opt.ecfg.lora_scale = j["lora_scale"].get<float>();
+    if (j.contains("web_tools") && j["web_tools"].is_boolean()) {
+        const bool wt = j["web_tools"].get<bool>();
+        opt.scfg.web_fetch_enabled = wt;
+        opt.scfg.web_search_enabled = wt;
+    }
+    if (j.contains("think_budget") && j["think_budget"].is_number_integer()) {
+        opt.scfg.think_budget = j["think_budget"].get<int>();
+    }
+    if (j.contains("mmproj") && j["mmproj"].is_string()) {
+        opt.mmproj_path = j["mmproj"].get<std::string>();
+    }
+    if (j.contains("vision") && j["vision"].is_boolean()) {
+        opt.scfg.vision_enabled = j["vision"].get<bool>();
+    }
+    if (j.contains("vision_max_pixels") && j["vision_max_pixels"].is_number_integer()) {
+        opt.scfg.vision_max_pixels = std::clamp<int64_t>(j["vision_max_pixels"].get<int64_t>(), 1024, 16777216);
+    }
+    if (j.contains("vision_min_pixels") && j["vision_min_pixels"].is_number_integer()) {
+        opt.scfg.vision_min_pixels = std::clamp<int64_t>(j["vision_min_pixels"].get<int64_t>(), 1024, 16777216);
+    }
+    if (j.contains("vision_max_attachments") && j["vision_max_attachments"].is_number_integer()) {
+        opt.scfg.vision_max_attachments = std::max(1, j["vision_max_attachments"].get<int>());
+    }
+}
+
+inline void apply_serve_preset(ServeCliOptions& opt, double detected_vram_gib = 0.0) {
+    std::string p = opt.preset;
+    if (p.empty()) return;
+    if (p == "auto") {
+        if (detected_vram_gib > 0.0 && detected_vram_gib <= 17.5) p = "low-vram";
+        else p = "balanced";
+    }
+    if (p == "low-vram") {
+        if (opt.prefill_profile.empty()) opt.prefill_profile = "photon-dsa";
+        if (!opt.kv_cache_explicit) opt.ecfg.kv_cache_mode = "kvarn-k4v4";
+        if (opt.scfg.max_context_override <= 0) opt.scfg.max_context_override = 131072;
+    } else if (p == "balanced") {
+        if (opt.prefill_profile.empty()) opt.prefill_profile = "photon-dsa";
+        if (!opt.kv_cache_explicit) opt.ecfg.kv_cache_mode = "int8";
+    } else if (p == "long-context") {
+        if (opt.prefill_profile.empty()) opt.prefill_profile = "photon-dsa";
+        if (!opt.kv_cache_explicit) opt.ecfg.kv_cache_mode = "kvarn-k4v4";
+        if (opt.scfg.max_context_override <= 0) opt.scfg.max_context_override = 524288;
+    } else {
+        throw std::invalid_argument("--preset must be one of: balanced, long-context, low-vram, auto");
     }
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     ServeCliOptions opt;
+    // Pre-pass for --config so explicit CLI flags always override config file entries.
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--config") {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for --config");
+            opt.config_path = argv[++i];
+            std::ifstream cf(opt.config_path);
+            if (!cf) throw std::invalid_argument("cannot open --config file: " + opt.config_path);
+            nlohmann::json j = nlohmann::json::parse(cf);
+            apply_serve_config_json(j, opt);
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -137,6 +283,31 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (a == "--version") {
             opt.show_version = true;
             return opt;
+        }
+        else if (a == "--doctor") {
+            opt.run_doctor = true;
+        }
+        else if (a == "--list-models") opt.list_models = true;
+        else if (a == "--dry-run") opt.dry_run = true;
+        else if (a == "--init-config") opt.init_config = true;
+        else if (a == "--interactive") opt.interactive = true;
+        else if (a == "--install-service") opt.install_service = true;
+        else if (a == "--inspect-model") opt.inspect_model = true;
+        else if (a == "--eval-logits") opt.eval_logits_path = next();
+        else if (a == "--out") opt.eval_logits_out = next();
+        else if (a == "--eval-logits-topk") {
+            int k = std::stoi(next());
+            if (k < 0) throw std::invalid_argument("--eval-logits-topk must be >= 0 (0 = full dense vocab)");
+            opt.eval_logits_topk = k;
+        }
+        else if (a == "--eval-ppl") opt.eval_ppl = true;
+        else if (a == "--save-preset") opt.save_preset_path = next();
+        else if (a == "--config") { (void)next(); }
+        else if (a == "--preset") {
+            std::string p = next();
+            if (p != "balanced" && p != "long-context" && p != "low-vram" && p != "auto")
+                throw std::invalid_argument("--preset must be one of: balanced, long-context, low-vram, auto");
+            opt.preset = p;
         }
         else if (a == "--model" || a == "-m") opt.model_dir = next();
         else if (a == "--host") opt.scfg.host = next();
@@ -174,6 +345,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
+        else if (a == "--no-dflash2") { opt.enable_dflash2 = false; }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
@@ -289,6 +461,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.hc_quant = q;
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
+        else if (a == "--mtp1-model") opt.mtp1_model_path = next();
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
@@ -304,6 +477,27 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
         else if (a == "--think-budget-from-effort") opt.scfg.think_budget_from_effort = true;
+        else if (a == "--think-budget-ratio") {
+            float r = std::stof(next());
+            if (!(r >= 0.0f && r <= 0.95f)) throw std::invalid_argument("--think-budget-ratio must be in [0, 0.95]");
+            opt.scfg.think_budget_ratio = r;
+        }
+        else if (a == "--idle-exit-s") {
+            int s = std::stoi(next());
+            if (s < 0) throw std::invalid_argument("--idle-exit-s must be >= 0");
+            opt.scfg.idle_exit_s = s;
+        }
+        else if (a == "--max-queue") {
+            int q = std::stoi(next());
+            if (q < 0) throw std::invalid_argument("--max-queue must be >= 0");
+            opt.scfg.max_queue = q;
+        }
+        else if (a == "--log-prefix-diff") opt.log_prefix_diff = true;
+        else if (a == "--log-format") {
+            std::string f = next();
+            if (f != "text" && f != "json") throw std::invalid_argument("--log-format must be text or json");
+            opt.log_format = f;
+        }
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -336,22 +530,25 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-web-tools") { opt.scfg.web_fetch_enabled = false; opt.scfg.web_search_enabled = false; }
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
-        else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--ext-tools") opt.scfg.ext_tools_path = next();
+        else if (a == "--session-resume" || a == "--persist-cache") opt.ecfg.session_resume = true;
         else if (a == "--memory-dir") opt.scfg.memory_dir = next();
         else if (a == "--memory-acl") opt.scfg.memory_acl = next();
         else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
         else if (a == "--max-batch") {
             int mb = std::stoi(next());
-            if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
+            if (mb < 1 || mb > 32) throw std::invalid_argument("--max-batch must be in [1, 32]");
             opt.ecfg.max_batch_slots = mb;
         }
-        else if (a == "--kv-cache") {
+        else if (a == "--kv-cache" || a == "--kv-mode") {
             std::string v = next();
             if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
-                v != "kvarn-k4v4" && v != "kvarn_k4v4_g128" && v != "k4v4") {
-                throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, or kvarn-k4v4");
+                v != "kvarn-k4v4" && v != "kvarn_k4v4_g128" && v != "k4v4" &&
+                v != "fixed-frame" && v != "fixed_frame") {
+                throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, kvarn-k4v4, or fixed-frame");
             }
             opt.ecfg.kv_cache_mode = v;
+            opt.kv_cache_explicit = true;
         }
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
@@ -370,6 +567,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (opt.ecfg.vram_kv_cap_override <= 0) opt.ecfg.vram_kv_cap_override = 2048;
         if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
     }
+    if (!opt.preset.empty() && opt.preset != "auto") {
+        apply_serve_preset(opt);
+    }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -383,17 +583,21 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
                                   std::strcmp(env_fit, "OFF") != 0);
     }
 
+    if (!opt.eval_logits_path.empty() && opt.eval_logits_out.empty())
+        throw std::invalid_argument("--eval-logits requires --out <logits.bin>");
+    if (opt.eval_logits_path.empty() && !opt.eval_logits_out.empty())
+        throw std::invalid_argument("--out requires --eval-logits <prompts.jsonl>");
     return opt;
 }
 
 inline void print_serve_usage() {
-    std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
+    std::printf("Usage: nefon-serve [--config <file.json>] [--preset <balanced|long-context|low-vram|auto>] [--save-preset <file.json>] [--doctor] [--list-models] [--dry-run] [--inspect-model] [--init-config [--interactive]] [--install-service] --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--no-dflash2] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "
@@ -401,11 +605,12 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..32>] [--moe-ram-gib <GiB>] "
                 "[--moe-cache-fit] [--moe-cache-mib <MiB>] [--kv-min-tokens <N>] [--moe-fill-ctas <N>] "
-                "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
-                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
-                "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
+                "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
+                "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
+                "       Offline exact FP32 logit / PPL evaluation: [--eval-logits <prompts.jsonl> --out <logits.bin> [--eval-logits-topk <0=full|1024>] [--eval-ppl]]\n"
+                "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search] [--ext-tools <script>]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

@@ -33,7 +33,9 @@ public:
     StaticGpuArena& operator=(const StaticGpuArena&) = delete;
 
     // Allocates `total_bytes` (or auto-caps to free_vram - driver_headroom_bytes).
-    void init(int device_id, size_t target_bytes, size_t driver_headroom_bytes = 320ULL << 20);
+    // 448 MiB headroom accommodates CUDA runtime, cuBLAS workspaces, multi-bitrate EXL3 CUBINs,
+    // and pre-captured M=1 + bucketed M=2..8 verify + K=1..3 MTP CUDA graphs on 24 GB GPUs.
+    void init(int device_id, size_t target_bytes, size_t driver_headroom_bytes = 448ULL << 20);
     void release();
 
     // Bump-allocate a 256-byte aligned slice from the static arena.

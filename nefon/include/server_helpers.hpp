@@ -1001,4 +1001,221 @@ inline void append_moe_cache_health_json(nlohmann::json& j, const MoeCacheHealth
     j["moe_cache_h2d_mib_per_tok"] = std::round(info.h2d_mib_per_tok() * 1000.0) / 1000.0;
 }
 
+inline std::string classify_prefix_miss_reason(
+    size_t hist_size,
+    size_t raw_lcp,
+    size_t prefix_hit,
+    bool swa_clamped,
+    bool photon_cleared,
+    bool reuse_failed,
+    bool session_switched = false,
+    bool host_restored = false)
+{
+    if (prefix_hit > 0) {
+        if (host_restored) {
+            return swa_clamped ? "hit_host_swa_clamped" : "hit_host_restore";
+        }
+        return swa_clamped ? "hit_swa_clamped" : "hit";
+    }
+    if (hist_size == 0) return "cold_empty";
+    if (session_switched) return "session_switched";
+    if (photon_cleared) return "photon_min_tokens";
+    if (reuse_failed) return "swa_window_miss";
+    return "mismatch_at_" + std::to_string(raw_lcp);
+}
+
+struct MediaOmitAlignment {
+    bool matched = false;
+    size_t hist_end = 0;    // position in `hist` to rewind the GPU slot to
+    size_t prompt_end = 0;  // corresponding position in `prompt` (effective prefix_hit)
+    int64_t delta = 0;      // prompt_end - hist_end (< 0, net tokens removed by media omission)
+};
+
+// Detects client-side historical image/video pruning (e.g. OMP's `[1 image omitted: provider]`)
+// in fixed-frame mode: an older visual block well before the SWA window was replaced by a short
+// text stub while the entire recent verbatim tail (`verify_tail` >= 4,096 tokens, >= 2x SWA)
+// remains bit-for-bit identical (shifted left by `delta < 0`).
+inline MediaOmitAlignment find_media_omission_suffix_alignment(
+    const std::vector<int64_t>& hist,
+    const std::vector<int64_t>& prompt,
+    size_t raw_lcp,
+    int vocab_size,
+    size_t ck_raw = 0,
+    size_t min_prefix_tokens = 1024,
+    size_t verify_tail = 4096,
+    size_t max_shift = 16384)
+{
+    MediaOmitAlignment res;
+    constexpr size_t kProbeLen = 64;
+    if (vocab_size <= 0 || raw_lcp < min_prefix_tokens ||
+        hist.size() <= raw_lcp + verify_tail || prompt.size() <= min_prefix_tokens + verify_tail) {
+        return res;
+    }
+    // Verify the deleted span starting at raw_lcp actually contains synthetic visual token IDs
+    // (tid < 0 || tid >= vocab_size), so ordinary text edits never trigger suffix alignment.
+    const size_t scan_end = std::min(hist.size(), raw_lcp + 512);
+    size_t vis_cnt = 0;
+    for (size_t i = raw_lcp; i < scan_end; ++i) {
+        if (hist[i] < 0 || hist[i] >= static_cast<int64_t>(vocab_size)) {
+            if (++vis_cnt >= 16) break;
+        }
+    }
+    if (vis_cnt < 16) return res;
+
+    auto try_anchor = [&](size_t anchor_h) -> bool {
+        if (anchor_h < raw_lcp + verify_tail || anchor_h > hist.size() || anchor_h < kProbeLen) {
+            return false;
+        }
+        const size_t lo_p = (anchor_h > max_shift)
+            ? std::max(raw_lcp + verify_tail, anchor_h - max_shift)
+            : (raw_lcp + verify_tail);
+        if (anchor_h <= 16 || prompt.size() <= 1) return false;
+        const size_t hi_p = std::min(prompt.size() - 1, anchor_h - 16);
+        if (hi_p < lo_p || hi_p < kProbeLen) return false;
+
+        const int64_t* probe = hist.data() + (anchor_h - kProbeLen);
+        const int64_t p_first = probe[0];
+        const int64_t p_last = probe[kProbeLen - 1];
+        for (size_t p = hi_p; p >= lo_p; --p) {
+            if (prompt[p - 1] == p_last && prompt[p - kProbeLen] == p_first) {
+                bool probe_ok = true;
+                for (size_t k = 1; k + 1 < kProbeLen; ++k) {
+                    if (prompt[p - kProbeLen + k] != probe[k]) {
+                        probe_ok = false;
+                        break;
+                    }
+                }
+                if (!probe_ok) {
+                    if (p == lo_p) break;
+                    continue;
+                }
+                // Verify the full `verify_tail` tokens immediately preceding `anchor_h`.
+                bool tail_ok = true;
+                for (size_t k = kProbeLen; k < verify_tail; ++k) {
+                    if (prompt[p - 1 - k] != hist[anchor_h - 1 - k]) {
+                        tail_ok = false;
+                        break;
+                    }
+                }
+                if (!tail_ok) {
+                    if (p == lo_p) break;
+                    continue;
+                }
+                const int64_t delta = static_cast<int64_t>(p) - static_cast<int64_t>(anchor_h);
+                size_t h_end = anchor_h;
+                size_t p_end = p;
+                while (h_end < hist.size() && p_end + 1 < prompt.size() &&
+                       hist[h_end] == prompt[p_end]) {
+                    ++h_end;
+                    ++p_end;
+                }
+                res.matched = true;
+                res.hist_end = h_end;
+                res.prompt_end = p_end;
+                res.delta = delta;
+                return true;
+            }
+            if (p == lo_p) break;
+        }
+        return false;
+    };
+
+    if (ck_raw >= raw_lcp + verify_tail && ck_raw <= hist.size() && try_anchor(ck_raw)) {
+        return res;
+    }
+    (void)try_anchor(hist.size());
+    return res;
+}
+
+// Detect degenerate periodic token loops at the tail of `ids` (periods 1..16):
+// - Period 1: >= 12 identical tokens in a row (avoids false positives on normal indentation)
+// - Period 2: >= 10 alternating tokens (5 full cycles, e.g. `.\n\n` x 5)
+// - Period 3..16: >= 4 full identical cycles and >= 20 total tokens
+template <typename IntT>
+inline bool has_token_repeat_loop_impl(const IntT* ids, size_t n) {
+    if (n < 10) return false;
+    for (size_t p = 1; p <= 16; ++p) {
+        if (p == 2 && ids[n - 1] == ids[n - 2]) continue;
+        const size_t need = (p == 1) ? 12 : ((p == 2) ? 10 : std::max<size_t>(20, p * 4));
+        if (n < need) continue;
+        bool ok = true;
+        for (size_t k = p; k < need; ++k) {
+            if (ids[n - 1 - k] != ids[n - 1 - (k % p)]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+inline bool has_token_repeat_loop(const std::vector<int64_t>& ids) {
+    return has_token_repeat_loop_impl(ids.data(), ids.size());
+}
+
+inline bool has_token_repeat_loop(const std::vector<int32_t>& ids) {
+    return has_token_repeat_loop_impl(ids.data(), ids.size());
+}
+
+inline bool has_token_repeat_loop(std::initializer_list<int64_t> ids) {
+    return has_token_repeat_loop_impl(ids.begin(), ids.size());
+}
+
+// Pure-logic selection/dedup/eviction policy for Host-RAM LRU prefix snapshot caches.
+// Protects active large threads (>= 16K tokens) from being evicted by short side/utility prompts.
+struct HostPrefixMeta {
+    uint64_t id = 0;
+    uint64_t last_use_seq = 0;
+    int cur_pos = 0;
+    size_t bytes = 0;
+};
+
+inline size_t compute_token_lcp(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+// Returns index of an existing entry superseded by `new_hist` (direct continuation sharing
+// >= 75% of the existing entry's tokens and >= min_lcp), or size_t(-1) if none.
+inline size_t find_superseded_host_prefix(
+    const std::vector<const std::vector<int64_t>*>& existing_hists,
+    const std::vector<int64_t>& new_hist,
+    size_t min_lcp = 512)
+{
+    size_t best_idx = static_cast<size_t>(-1);
+    size_t best_lcp = 0;
+    for (size_t i = 0; i < existing_hists.size(); ++i) {
+        const auto* h = existing_hists[i];
+        if (!h || h->empty()) continue;
+        const size_t lcp = compute_token_lcp(*h, new_hist);
+        if (lcp >= min_lcp && lcp * 4 >= h->size() * 3 && lcp > best_lcp) {
+            best_lcp = lcp;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+// Weighted LRU victim selection: large contexts (>= 16K tokens) receive a +8-turn recency bonus
+// over small side prompts so utility/title/tool calls never evict a long main conversation.
+inline size_t select_host_prefix_eviction_victim(const std::vector<HostPrefixMeta>& entries) {
+    if (entries.empty()) return static_cast<size_t>(-1);
+    size_t victim = 0;
+    auto eff_rank = [](const HostPrefixMeta& m) -> uint64_t {
+        return m.last_use_seq + (m.cur_pos >= 16384 ? 8ULL : 0ULL);
+    };
+    uint64_t best_rank = eff_rank(entries[0]);
+    for (size_t i = 1; i < entries.size(); ++i) {
+        const uint64_t r = eff_rank(entries[i]);
+        if (r < best_rank || (r == best_rank && entries[i].cur_pos < entries[victim].cur_pos)) {
+            best_rank = r;
+            victim = i;
+        }
+    }
+    return victim;
+}
+
 } // namespace hf

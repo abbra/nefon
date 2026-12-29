@@ -1034,7 +1034,7 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
     engine_ = &engine;
     vocab_unpadded_ = engine.vocab_size();
     max_chunk_ = 256;
-    ctx_min_pos_ = -1;
+    for (int s = 0; s < MAX_SLOTS; ++s) ctx_min_pos_[s] = -1;
 
     StaticGpuArena& arena = engine.arena();
     cudaStream_t stream = engine.stream();
@@ -1233,10 +1233,6 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
             lw.w_gate = st_load_linear_i8(p + "mlp.gate_proj",        INTER, H);
             lw.w_up   = st_load_linear_i8(p + "mlp.up_proj",          INTER, H);
             lw.w_down = st_load_linear_i8(p + "mlp.down_proj",        H, INTER);
-
-            const size_t kv_elems = size_t(lw.cache_slots) * H_KV * D;
-            lw.k_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems, "dspark.k_cache");
-            lw.v_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems, "dspark.v_cache");
         }
     } else {
         GgufLoader gguf;
@@ -1324,10 +1320,6 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
             lw.w_gate = load_i8(p + "ffn_gate.weight", INTER, H);
             lw.w_up   = load_i8(p + "ffn_up.weight", INTER, H);
             lw.w_down = load_i8(p + "ffn_down.weight", H, INTER);
-
-            const size_t kv_elems = size_t(lw.cache_slots) * H_KV * D;
-            lw.k_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems);
-            lw.v_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems);
         }
     }
 
@@ -1370,8 +1362,29 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
         HF_CUDA_CHECK(cudaFree(tmp_u_bf16));
     }
 
+    // Size multi-slot DSpark KV + f_rnn buffers dynamically to fit arena headroom cleanly.
+    size_t per_slot_bytes = size_t(FRNN_CAP) * H * sizeof(float);
+    for (int il = 0; il < NUM_LAYERS; ++il) {
+        per_slot_bytes += 2ULL * size_t(layers_[il].cache_slots) * H_KV * D * sizeof(__nv_bfloat16);
+    }
+    const size_t scratch_reserve = 32ULL << 20; // scratch buffers + safety margin
+    const int req_slots = std::clamp(engine.max_batch_slots(), 1, MAX_SLOTS);
+    if (arena.capacity() > arena.used() + scratch_reserve + per_slot_bytes) {
+        const size_t avail = arena.capacity() - arena.used() - scratch_reserve;
+        max_slots_ = std::clamp(static_cast<int>(avail / per_slot_bytes), 1, req_slots);
+    } else {
+        max_slots_ = 1;
+    }
+    for (int il = 0; il < NUM_LAYERS; ++il) {
+        auto& lw = layers_[il];
+        const size_t kv_elems = size_t(lw.cache_slots) * H_KV * D * size_t(max_slots_);
+        lw.k_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems, "dspark.k_cache");
+        lw.v_cache = arena.alloc_typed<__nv_bfloat16>(kv_elems, "dspark.v_cache");
+    }
+    for (int s = 0; s < MAX_SLOTS; ++s) ctx_min_pos_[s] = -1;
+
     // Ring buffer & scratch allocations
-    d_f_rnn_       = arena.alloc_typed<float>(size_t(FRNN_CAP) * H);
+    d_f_rnn_       = arena.alloc_typed<float>(size_t(max_slots_) * FRNN_CAP * H, "dspark.f_rnn");
     d_ctx_bf16_    = arena.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * H);
     d_kc_tmp_      = arena.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * H_KV * D);
     d_vc_tmp_      = arena.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * H_KV * D);
@@ -1407,40 +1420,51 @@ void DSparkDrafter::init(const std::string& weights_path, Inkling2Engine& engine
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     ready_ = true;
 
-    std::printf("[DSpark] Loaded 3-layer Block-8 neural drafter from %s (arena used=%.2f GiB / %.2f GiB)\n",
-                weights_path.c_str(),
+    std::printf("[DSpark] Loaded 3-layer Block-8 neural drafter from %s (slots=%d, arena used=%.2f GiB / %.2f GiB)\n",
+                weights_path.c_str(), max_slots_,
                 double(arena.used()) / double(1ULL << 30),
                 double(arena.capacity()) / double(1ULL << 30));
 }
 
 DSparkDrafter::~DSparkDrafter() {
-    if (graph_draft_exec_) {
-        (void)cudaGraphExecDestroy(graph_draft_exec_);
-        graph_draft_exec_ = nullptr;
-    }
-    if (graph_draft_) {
-        (void)cudaGraphDestroy(graph_draft_);
-        graph_draft_ = nullptr;
+    for (int s = 0; s < MAX_SLOTS; ++s) {
+        if (graph_draft_exec_[s]) {
+            (void)cudaGraphExecDestroy(graph_draft_exec_[s]);
+            graph_draft_exec_[s] = nullptr;
+        }
+        if (graph_draft_[s]) {
+            (void)cudaGraphDestroy(graph_draft_[s]);
+            graph_draft_[s] = nullptr;
+        }
     }
 }
 
 void DSparkDrafter::reset() {
-    if (!ready_) return;
-    ctx_min_pos_ = -1;
-    // Context caches are overwritten sequentially from pos 0; zero f_rnn for cleanliness.
-    HF_CUDA_CHECK(cudaMemsetAsync(d_f_rnn_, 0, size_t(FRNN_CAP) * H * sizeof(float), engine_->stream()));
+    reset_slot(0);
+}
+
+void DSparkDrafter::reset_slot(int slot) {
+    if (!ready_ || slot < 0 || slot >= max_slots_) return;
+    ctx_min_pos_[slot] = -1;
+    float* slot_frnn = d_f_rnn_ + size_t(slot) * FRNN_CAP * H;
+    HF_CUDA_CHECK(cudaMemsetAsync(slot_frnn, 0, size_t(FRNN_CAP) * H * sizeof(float), engine_->stream()));
 }
 
 void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
-    if (!ready_ || M <= 0) return;
-    if (ctx_min_pos_ < 0 || p0 < ctx_min_pos_) ctx_min_pos_ = p0;
+    ingest_taps_slot(0, taps, p0, M, 0);
+}
+
+void DSparkDrafter::ingest_taps_slot(int slot, float* const taps[4], int p0, int M, int tap_row_offset) {
+    if (!ready_ || M <= 0 || slot < 0 || slot >= max_slots_) return;
+    if (ctx_min_pos_[slot] < 0 || p0 < ctx_min_pos_[slot]) ctx_min_pos_[slot] = p0;
     cudaStream_t stream = engine_->stream();
+    float* slot_frnn = d_f_rnn_ + size_t(slot) * FRNN_CAP * H;
 
     int offset = 0;
     while (offset < M) {
         const int chunk = std::min(max_chunk_, M - offset);
         const int cp0 = p0 + offset;
-        const size_t tap_off = size_t(offset) * H;
+        const size_t tap_off = size_t(tap_row_offset + offset) * H;
         const float* t0 = taps[0] + tap_off;
         const float* t1 = taps[1] + tap_off;
         const float* t2 = taps[2] + tap_off;
@@ -1448,6 +1472,10 @@ void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
 
         for (int il = 0; il < NUM_LAYERS; ++il) {
             auto& lw = layers_[il];
+            const size_t kv_slot_off = size_t(slot) * size_t(lw.cache_slots) * H_KV * D;
+            __nv_bfloat16* slot_kc = lw.k_cache + kv_slot_off;
+            __nv_bfloat16* slot_vc = lw.v_cache + kv_slot_off;
+
             k_dspark_mix_taps_bf16<<<chunk, 256, 0, stream>>>(
                 t0, t1, t2, t3, d_fuse_w_, il, lw.dflare_norm, d_ctx_bf16_, chunk);
 
@@ -1456,16 +1484,16 @@ void DSparkDrafter::ingest_taps(float* const taps[4], int p0, int M) {
 
             dim3 k_grid(H_KV, chunk);
             k_dspark_rmsnorm_rope_bf16<<<k_grid, 128, 0, stream>>>(
-                d_kc_tmp_, lw.k_cache, lw.k_ctx_norm, cp0, rope_theta_, chunk, H_KV, true, lw.cache_slots);
+                d_kc_tmp_, slot_kc, lw.k_ctx_norm, cp0, rope_theta_, chunk, H_KV, true, lw.cache_slots);
 
             dim3 v_grid((H_KV * D + 255) / 256, chunk);
             k_dspark_scatter_v_bf16<<<v_grid, 256, 0, stream>>>(
-                d_vc_tmp_, lw.v_cache, cp0, chunk, true, lw.cache_slots);
+                d_vc_tmp_, slot_vc, cp0, chunk, true, lw.cache_slots);
         }
 
-        // Row 3 of dspark_fuse -> f_rnn ring buffer
+        // Row 3 of dspark_fuse -> per-slot f_rnn ring buffer
         k_dspark_mix_taps_ring_f32<<<chunk, 256, 0, stream>>>(
-            t0, t1, t2, t3, d_fuse_w_, 3, d_dspark_norm_, d_f_rnn_, cp0, FRNN_CAP, chunk);
+            t0, t1, t2, t3, d_fuse_w_, 3, d_dspark_norm_, slot_frnn, cp0, FRNN_CAP, chunk);
 
         offset += chunk;
     }
@@ -1475,7 +1503,14 @@ int DSparkDrafter::draft_block8(
     int32_t anchor_tok, int anchor_pos, int32_t out_draft[7],
     float out_conf[7], float temperature, uint32_t rng_seed, StochasticOut* stoch_out)
 {
-    if (!ready_) return 0;
+    return draft_block8_slot(0, anchor_tok, anchor_pos, out_draft, out_conf, temperature, rng_seed, stoch_out);
+}
+
+int DSparkDrafter::draft_block8_slot(
+    int slot, int32_t anchor_tok, int anchor_pos, int32_t out_draft[7],
+    float out_conf[7], float temperature, uint32_t rng_seed, StochasticOut* stoch_out)
+{
+    if (!ready_ || slot < 0 || slot >= max_slots_) return 0;
     cudaStream_t stream = engine_->stream();
 
     static int prof_calls = 0;
@@ -1487,7 +1522,7 @@ int DSparkDrafter::draft_block8(
     const int32_t h_meta[6] = {
         anchor_tok,
         anchor_pos,
-        (ctx_min_pos_ >= 0 ? ctx_min_pos_ : 0),
+        (ctx_min_pos_[slot] >= 0 ? ctx_min_pos_[slot] : 0),
         (anchor_pos > 0 ? (anchor_pos - 1) : 0) % FRNN_CAP,
         inv_temp_bits,
         static_cast<int32_t>(rng_seed)
@@ -1496,6 +1531,7 @@ int DSparkDrafter::draft_block8(
 
     const auto& u_q4 = (engine_->unembed_q4().w != nullptr) ? engine_->unembed_q4() : d_u_q4_;
     const auto& u_i8 = (engine_->unembed_i8().w != nullptr) ? engine_->unembed_i8() : d_u_i8_;
+    float* slot_frnn = d_f_rnn_ + size_t(slot) * FRNN_CAP * H;
 
     auto launch_body = [&](bool with_prof_events, cudaEvent_t ev[5]) {
         auto mark = [&](int i) {
@@ -1515,6 +1551,9 @@ int DSparkDrafter::draft_block8(
         // 2. 3 non-causal Block-8 transformer layers (per-row INT8 weights -> WMMA on RDNA3!)
         for (int il = 0; il < NUM_LAYERS; ++il) {
             auto& lw = layers_[il];
+            const size_t kv_slot_off = size_t(slot) * size_t(lw.cache_slots) * H_KV * D;
+            const __nv_bfloat16* slot_kc = lw.k_cache + kv_slot_off;
+            const __nv_bfloat16* slot_vc = lw.v_cache + kv_slot_off;
 
             k_dspark_rmsnorm_f32_to_bf16<<<B, 256, 0, stream>>>(d_cur_, lw.attn_norm, d_h_, B);
             launch_gemv_int8_to_bf16(d_h_, lw.wq.w, lw.wq.scale, d_q_, B, H_Q * D, H, stream);
@@ -1527,7 +1566,7 @@ int DSparkDrafter::draft_block8(
                 d_k_, d_k_, lw.k_norm, 0, rope_theta_, B, H_KV, false, 0, d_draft_meta_);
 
             k_dspark_block_attn_bf16<<<dim3(H_Q, B), 128, 0, stream>>>(
-                d_q_, d_k_, d_v_, lw.k_cache, lw.v_cache,
+                d_q_, d_k_, d_v_, slot_kc, slot_vc,
                 0, 0, lw.is_swa, swa_window_, lw.cache_slots, B, d_attn_out_, d_draft_meta_);
 
             launch_gemv_int8_to_bf16(d_attn_out_, lw.wo.w, lw.wo.scale, d_proj_, B, H, H_Q * D, stream);
@@ -1564,7 +1603,7 @@ int DSparkDrafter::draft_block8(
         for (int s = 0; s < B - 1; ++s) {
             const float* hs = d_cur_ + size_t(s + 1) * H;
             k_dspark_markov_prep<<<1, 256, 0, stream>>>(
-                d_anchor_id_, d_rnn_state_, hs, d_f_rnn_, 0, d_markov_w1_, d_rnn_joint_, d_draft_meta_);
+                d_anchor_id_, d_rnn_state_, hs, slot_frnn, 0, d_markov_w1_, d_rnn_joint_, d_draft_meta_);
 
             k_dspark_gemv_bf16_bias<<<(3 * MARKOV_RANK + 7) / 8, 256, 0, stream>>>(
                 d_rnn_joint_, d_joint_w_, d_joint_b_, d_rnn_proj_, 3 * MARKOV_RANK, 2 * MARKOV_RANK + 2 * H);
@@ -1597,13 +1636,13 @@ int DSparkDrafter::draft_block8(
 
     cudaEvent_t ev[5]{};
     if (use_graph) {
-        if (!graph_draft_exec_) {
+        if (!graph_draft_exec_[slot]) {
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             launch_body(false, ev);
-            HF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_draft_));
-            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_draft_exec_, graph_draft_, nullptr, nullptr, 0));
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_draft_[slot]));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_draft_exec_[slot], graph_draft_[slot], nullptr, nullptr, 0));
         }
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_draft_exec_, stream));
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_draft_exec_[slot], stream));
     } else {
         launch_body(prof, ev);
     }

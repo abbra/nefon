@@ -31,9 +31,11 @@ public:
 
     void init(const std::string& weights_path, Inkling2Engine& engine, int max_seq_len);
     void reset();
+    void reset_slot(int slot);
 
     // Ingest target taps [4, M, 2304] FP32 at absolute positions [p0 .. p0 + M - 1].
     void ingest_taps(float* const taps[4], int p0, int M);
+    void ingest_taps_slot(int slot, float* const taps[4], int p0, int M, int tap_row_offset = 0);
 
     // Draft 7 continuation tokens starting after `anchor_tok` at position `anchor_pos`.
     // Writes 7 token IDs to `out_draft[0..6]`, optional Top-256 softmax confidence to `out_conf[0..6]`,
@@ -42,8 +44,12 @@ public:
     int draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7],
                      float out_conf[7] = nullptr, float temperature = 0.0f,
                      uint32_t rng_seed = 0, StochasticOut* stoch_out = nullptr);
+    int draft_block8_slot(int slot, int32_t anchor_tok, int anchor_pos, int32_t out_draft[7],
+                          float out_conf[7] = nullptr, float temperature = 0.0f,
+                          uint32_t rng_seed = 0, StochasticOut* stoch_out = nullptr);
 
     bool is_ready() const { return ready_; }
+    int max_slots() const { return max_slots_; }
     int32_t last_alt_tok(int s) const { return (s >= 0 && s < B - 1) ? h_alt_out_[s] : -1; }
     float   last_alt_conf(int s) const { return (s >= 0 && s < B - 1) ? h_alt_conf_[s] : 0.0f; }
 
@@ -83,13 +89,15 @@ private:
     static constexpr int MARKOV_RANK = 256;
     static constexpr int K_CAND = 256;
     static constexpr int FRNN_CAP = 256;
+    static constexpr int MAX_SLOTS = Inkling2Engine::MAX_BATCH_SLOTS;
 
     bool ready_ = false;
     Inkling2Engine* engine_ = nullptr;
+    int max_slots_ = 1;
     float rope_theta_ = 1000000.0f;
     int swa_window_ = 1024;
     int full_window_ = 4096;
-    int ctx_min_pos_ = -1;
+    int ctx_min_pos_[MAX_SLOTS] = {-1, -1, -1, -1, -1, -1, -1, -1};
     int vocab_unpadded_ = 200058;
     int max_chunk_ = 256;
 
@@ -147,8 +155,8 @@ private:
     float   h_alt_conf_[7]     = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     int32_t* d_draft_meta_     = nullptr; // [6]: {anchor_tok, anchor_pos, ctx_min_pos, fidx, inv_temp_bits, rng_seed}
 
-    cudaGraph_t graph_draft_          = nullptr;
-    cudaGraphExec_t graph_draft_exec_ = nullptr;
+    cudaGraph_t graph_draft_[MAX_SLOTS]          = {};
+    cudaGraphExec_t graph_draft_exec_[MAX_SLOTS] = {};
 };
 
 } // namespace inkling2

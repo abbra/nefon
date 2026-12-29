@@ -28,10 +28,21 @@ SafetensorsLoader::~SafetensorsLoader() {
 }
 
 void SafetensorsLoader::close() {
-    if (h_stage_ != nullptr) {
-        cudaFreeHost(h_stage_);
-        h_stage_ = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        if (stage_ev_[i] != nullptr) {
+            if (stage_ev_armed_[i]) {
+                (void)cudaEventSynchronize(stage_ev_[i]);
+                stage_ev_armed_[i] = false;
+            }
+            (void)cudaEventDestroy(stage_ev_[i]);
+            stage_ev_[i] = nullptr;
+        }
+        if (h_stage_[i] != nullptr) {
+            (void)cudaFreeHost(h_stage_[i]);
+            h_stage_[i] = nullptr;
+        }
     }
+    stage_idx_ = 0;
     for (auto& f : files_) {
 #if defined(_WIN32)
         hf::win::FileMap fm;
@@ -123,6 +134,15 @@ void SafetensorsLoader::add_file(const std::string& path) {
     }
 }
 
+void SafetensorsLoader::init_stage() {
+    for (int i = 0; i < 2; ++i) {
+        HF_CUDA_CHECK(cudaHostAlloc(&h_stage_[i], STAGE_BYTES, cudaHostAllocDefault));
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&stage_ev_[i], cudaEventDisableTiming));
+        stage_ev_armed_[i] = false;
+    }
+    stage_idx_ = 0;
+}
+
 void SafetensorsLoader::open_files(const std::vector<std::string>& shard_paths) {
     close();
     if (shard_paths.empty()) {
@@ -131,7 +151,7 @@ void SafetensorsLoader::open_files(const std::vector<std::string>& shard_paths) 
     for (const auto& p : shard_paths) {
         add_file(p);
     }
-    HF_CUDA_CHECK(cudaHostAlloc(&h_stage_, STAGE_BYTES, cudaHostAllocDefault));
+    init_stage();
     std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors)\n",
                  files_.size(), tensors_.size());
 }
@@ -153,7 +173,7 @@ void SafetensorsLoader::open_directory(const std::string& model_dir) {
     for (const auto& p : shard_paths) {
         add_file(p);
     }
-    HF_CUDA_CHECK(cudaHostAlloc(&h_stage_, STAGE_BYTES, cudaHostAllocDefault));
+    init_stage();
     std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors) from %s\n",
                  files_.size(), tensors_.size(), model_dir.c_str());
 }
@@ -197,13 +217,21 @@ void SafetensorsLoader::copy_to_gpu(const std::string& name, void* d_dst, size_t
     size_t remaining = info.nbytes;
     size_t off = 0;
     while (remaining > 0) {
+        const int idx = stage_idx_;
+        stage_idx_ ^= 1;
+        if (stage_ev_armed_[idx]) {
+            HF_CUDA_CHECK(cudaEventSynchronize(stage_ev_[idx]));
+            stage_ev_armed_[idx] = false;
+        }
         size_t chunk = std::min(remaining, STAGE_BYTES);
-        std::memcpy(h_stage_, src + off, chunk);
-        HF_CUDA_CHECK(cudaMemcpyAsync(dst + off, h_stage_, chunk, cudaMemcpyHostToDevice, stream));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::memcpy(h_stage_[idx], src + off, chunk);
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst + off, h_stage_[idx], chunk, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaEventRecord(stage_ev_[idx], stream));
+        stage_ev_armed_[idx] = true;
         off += chunk;
         remaining -= chunk;
     }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes) const {

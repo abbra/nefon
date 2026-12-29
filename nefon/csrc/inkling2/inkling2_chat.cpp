@@ -488,6 +488,24 @@ void Inkling2Tokenizer::bpe_encode_bytes(std::string_view bytes, std::vector<int
 
 std::vector<int32_t> Inkling2Tokenizer::encode(std::string_view text, bool allow_special) const {
     std::vector<int32_t> out;
+    out.reserve(text.size() / 3 + 16);
+    std::unordered_map<std::string_view, std::vector<int32_t>> chunk_cache;
+    chunk_cache.reserve(1024);
+    std::vector<int32_t> tmp_ids;
+    auto encode_chunk = [&](std::string_view sv) {
+        if (sv.empty()) return;
+        if (auto it = chunk_cache.find(sv); it != chunk_cache.end()) {
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            return;
+        }
+        tmp_ids.clear();
+        bpe_encode_bytes(sv, tmp_ids);
+        out.insert(out.end(), tmp_ids.begin(), tmp_ids.end());
+        if (chunk_cache.size() < 16384 && sv.size() <= 128) {
+            chunk_cache.emplace(sv, tmp_ids);
+        }
+    };
+
     size_t pos = 0;
     size_t seg_start = 0;
 
@@ -497,27 +515,29 @@ std::vector<int32_t> Inkling2Tokenizer::encode(std::string_view text, bool allow
         if (regex_) {
             pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);
             PCRE2_SIZE offset = 0;
+            uint32_t match_opts = 0;
             while (offset < seg.size()) {
                 int rc = pcre2_match(
                     regex_,
                     reinterpret_cast<PCRE2_SPTR>(seg.data()),
                     seg.size(),
                     offset,
-                    0,
+                    match_opts,
                     md,
                     nullptr);
+                if (rc > 0) match_opts = PCRE2_NO_UTF_CHECK;
                 if (rc <= 0) {
-                    bpe_encode_bytes(seg.substr(offset, 1), out);
+                    encode_chunk(seg.substr(offset, 1));
                     offset += 1;
                     continue;
                 }
                 PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
                 PCRE2_SIZE s = ov[0], e = ov[1];
                 if (s > offset) {
-                    bpe_encode_bytes(seg.substr(offset, s - offset), out);
+                    encode_chunk(seg.substr(offset, s - offset));
                 }
                 if (e > s) {
-                    bpe_encode_bytes(seg.substr(s, e - s), out);
+                    encode_chunk(seg.substr(s, e - s));
                     offset = e;
                 } else {
                     offset = s + 1;
@@ -531,7 +551,7 @@ std::vector<int32_t> Inkling2Tokenizer::encode(std::string_view text, bool allow
         while (i < seg.size()) {
             size_t j = i + 1;
             while (j < seg.size() && seg[j] != ' ' && seg[j] != '\n' && seg[j] != '\t') ++j;
-            bpe_encode_bytes(seg.substr(i, j - i), out);
+            encode_chunk(seg.substr(i, j - i));
             i = j;
         }
     };

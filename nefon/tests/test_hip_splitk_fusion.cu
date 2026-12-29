@@ -302,6 +302,129 @@ int main() {
             std::snprintf(label, sizeof(label), "launch_moe_forward cosine > 0.99999 (%.8f)", cosine);
             check(cosine > 0.99999f, label);
         }
+
+        // 3. EXL3 3-bit & 4-bit parity (fused k_grid=1 vs split-K single vs multi_linear_kbit, M=1 and M=16)
+        {
+            const int Ke = 2048, Ne = 1024;
+            DeviceBuffer<half> d_suh0(Ke), d_svh0(Ne), d_suh1(Ke), d_svh1(Ne), d_xe(16 * Ke), d_xrot(16 * Ke), d_silu_m(16 * Ne);
+            DeviceBuffer<float> d_y0_k1(16 * Ne), d_y0_ref(16 * Ne), d_y1_ref(16 * Ne), d_y0_m(16 * Ne), d_y1_m(16 * Ne);
+            DeviceBuffer<uint8_t> d_scr(64ULL << 20);
+            d_suh0.upload(make_f16(Ke, 303, 0.5f));
+            d_svh0.upload(make_f16(Ne, 304, 0.5f));
+            d_suh1.upload(make_f16(Ke, 305, 0.5f));
+            d_svh1.upload(make_f16(Ne, 306, 0.5f));
+            d_xe.upload(make_f16(16 * Ke, 307, 0.25f));
+            for (int test_bits : {3, 4}) {
+                const size_t twords = size_t(Ke / 16) * size_t(Ne / 16) * 16ULL * size_t(test_bits);
+                DeviceBuffer<uint16_t> d_t0(twords), d_t1(twords);
+                d_t0.upload(make_trellis(twords, 301 + test_bits));
+                d_t1.upload(make_trellis(twords, 311 + test_bits));
+                Exl3Linear w0{d_t0.ptr, d_suh0.ptr, d_svh0.ptr, Ke, Ne, test_bits};
+                Exl3Linear w1{d_t1.ptr, d_suh1.ptr, d_svh1.ptr, Ke, Ne, test_bits};
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+                const int test_ms[] = {1, 8, 16};
+#else
+                const int test_ms[] = {1, 8};
+#endif
+                for (int Me : test_ms) {
+                    launch_exl3_linear_full_decode(d_xe.ptr, d_xrot.ptr, w0, d_y0_k1.ptr, nullptr, Me, stream);
+                    launch_exl3_linear(d_xe.ptr, d_scr.ptr, w0, d_y0_ref.ptr, nullptr, Me, stream);
+                    launch_exl3_linear(d_xe.ptr, d_scr.ptr, w1, d_y1_ref.ptr, nullptr, Me, stream);
+                    Exl3MultiProj6 sp{};
+                    sp.count = 2;
+                    sp.w[0] = &w0; sp.y_f32[0] = d_y0_m.ptr;
+                    sp.w[1] = &w1; sp.y_f32[1] = d_y1_m.ptr;
+                    launch_exl3_multi_linear_kbit(d_xe.ptr, d_scr.ptr, sp, Me, test_bits, stream);
+                    Exl3MultiProj6 sp_s{};
+                    sp_s.count = 2;
+                    sp_s.w[0] = &w0; sp_s.w[1] = &w1;
+                    sp_s.fuse_silu_mul_out = d_silu_m.ptr;
+                    launch_exl3_multi_linear_kbit(d_xe.ptr, d_scr.ptr, sp_s, Me, test_bits, stream);
+                    HF_CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<float> k1(Me * Ne), r0(Me * Ne), r1(Me * Ne), m0(Me * Ne), m1(Me * Ne);
+                    std::vector<half> sm(Me * Ne);
+                    d_y0_k1.download(k1);
+                    d_y0_ref.download(r0); d_y1_ref.download(r1);
+                    d_y0_m.download(m0);   d_y1_m.download(m1);
+                    d_silu_m.download(sm);
+                    float md_k1 = 0.0f, md = 0.0f, mds = 0.0f, mref = 0.0f;
+                    for (int i = 0; i < Me * Ne; ++i) {
+                        md_k1 = std::max(md_k1, std::fabs(k1[i] - r0[i]));
+                        md = std::max(md, std::fabs(r0[i] - m0[i]));
+                        md = std::max(md, std::fabs(r1[i] - m1[i]));
+                        const float ref_s = (r0[i] / (1.0f + std::exp(-r0[i]))) * r1[i];
+                        mds = std::max(mds, std::fabs(ref_s - __half2float(sm[i])));
+                        mref = std::max(mref, std::fabs(ref_s));
+                    }
+                    char lbl[192];
+                    std::snprintf(lbl, sizeof(lbl), "EXL3 %d-bit M=%d parity (k1_diff=%.5g, multi_diff=%.5g, silu_rel=%.5g)",
+                                  test_bits, Me, md_k1, md, mds / std::max(mref, 1e-4f));
+                    check(md_k1 < 1e-2f && md < 1e-2f && (mds / std::max(mref, 1e-4f)) < 2e-2f, lbl);
+                }
+            }
+            if (std::getenv("NEFON_BENCH_EXL3") != nullptr) {
+                const int Kb = 6656, Nb = 19968, Mb = 16, n_cold = 8;
+                DeviceBuffer<half> d_xb(Mb * Kb), d_suhb(Kb), d_svhb(Nb), d_silub(Mb * Nb);
+                DeviceBuffer<float> d_yb(Mb * Nb);
+                d_xb.upload(make_f16(Mb * Kb, 401, 0.25f));
+                d_suhb.upload(make_f16(Kb, 402, 0.5f));
+                d_svhb.upload(make_f16(Nb, 403, 0.5f));
+                cudaEvent_t e0, e1;
+                HF_CUDA_CHECK(cudaEventCreate(&e0)); HF_CUDA_CHECK(cudaEventCreate(&e1));
+                for (int bits : {3, 4}) {
+                    const size_t tw = size_t(Kb / 16) * size_t(Nb / 16) * 16ULL * size_t(bits);
+                    const size_t wb = tw * sizeof(uint16_t);
+                    std::vector<uint16_t*> cw(n_cold, nullptr);
+                    for (int i = 0; i < n_cold; ++i) {
+                        HF_CUDA_CHECK(cudaMalloc(&cw[i], wb));
+                        HF_CUDA_CHECK(cudaMemset(cw[i], 0x33 + i, wb));
+                    }
+                    std::vector<Exl3Linear> lw(n_cold);
+                    for (int i = 0; i < n_cold; ++i) lw[i] = Exl3Linear{cw[i], d_suhb.ptr, d_svhb.ptr, Kb, Nb, bits};
+                    for (int i = 0; i < n_cold; ++i) launch_exl3_linear(d_xb.ptr, d_scr.ptr, lw[i], d_yb.ptr, nullptr, Mb, stream);
+                    HF_CUDA_CHECK(cudaDeviceSynchronize());
+                    HF_CUDA_CHECK(cudaEventRecord(e0, stream));
+                    for (int it = 0; it < 52; ++it) launch_exl3_linear(d_xb.ptr, d_scr.ptr, lw[it % n_cold], d_yb.ptr, nullptr, Mb, stream);
+                    HF_CUDA_CHECK(cudaEventRecord(e1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+                    const double gb = 52.0 * double(wb) / 1e9;
+                    std::printf("  COLD EXL3 %dbit single    (52x M=16 N=%d K=%d): %.2f ms (%.1f GB/s)\n", bits, Nb, Kb, ms, gb / (ms * 1e-3));
+
+                    // Raw decode-only (k_grid=1, fused WHT epilogue, no input WHT)
+                    HF_CUDA_CHECK(cudaEventRecord(e0, stream));
+                    for (int it = 0; it < 52; ++it) launch_exl3_linear_decode(d_xb.ptr, lw[it % n_cold], d_yb.ptr, nullptr, Mb, stream);
+                    HF_CUDA_CHECK(cudaEventRecord(e1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms_raw = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms_raw, e0, e1));
+                    std::printf("  COLD EXL3 %dbit raw_k1    (52x M=16 N=%d K=%d): %.2f ms (%.1f GB/s)\n", bits, Nb, Kb, ms_raw, gb / (ms_raw * 1e-3));
+
+                    // M=1 single
+                    HF_CUDA_CHECK(cudaEventRecord(e0, stream));
+                    for (int it = 0; it < 52; ++it) launch_exl3_linear(d_xb.ptr, d_scr.ptr, lw[it % n_cold], d_yb.ptr, nullptr, 1, stream);
+                    HF_CUDA_CHECK(cudaEventRecord(e1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms_m1 = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms_m1, e0, e1));
+                    std::printf("  COLD EXL3 %dbit M=1       (52x M=1  N=%d K=%d): %.2f ms (%.1f GB/s)\n", bits, Nb, Kb, ms_m1, gb / (ms_m1 * 1e-3));
+
+                    // Fused gate+up+silu multi_linear (2x weights per iter)
+                    Exl3MultiProj6 mp{};
+                    mp.count = 2; mp.fuse_silu_mul_out = d_silub.ptr;
+                    for (int i = 0; i < n_cold; ++i) {
+                        mp.w[0] = &lw[i]; mp.w[1] = &lw[(i + 1) % n_cold];
+                        launch_exl3_multi_linear_kbit(d_xb.ptr, d_scr.ptr, mp, Mb, bits, stream);
+                    }
+                    HF_CUDA_CHECK(cudaDeviceSynchronize());
+                    HF_CUDA_CHECK(cudaEventRecord(e0, stream));
+                    for (int it = 0; it < 52; ++it) {
+                        mp.w[0] = &lw[(2 * it) % n_cold]; mp.w[1] = &lw[(2 * it + 1) % n_cold];
+                        launch_exl3_multi_linear_kbit(d_xb.ptr, d_scr.ptr, mp, Mb, bits, stream);
+                    }
+                    HF_CUDA_CHECK(cudaEventRecord(e1, stream)); HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms2 = 0.0f; HF_CUDA_CHECK(cudaEventElapsedTime(&ms2, e0, e1));
+                    std::printf("  COLD EXL3 %dbit multi_gu  (52x M=16 N=%d K=%d): %.2f ms (%.1f GB/s)\n", bits, Nb, Kb, ms2, 2.0 * gb / (ms2 * 1e-3));
+                    for (int i = 0; i < n_cold; ++i) (void)cudaFree(cw[i]);
+                }
+                HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
+            }
+        }
     } catch (const std::exception& e) {
         std::printf("[FAIL] uncaught exception: %s\n", e.what());
         return 1;

@@ -1,0 +1,20 @@
+FROM rocm/dev-ubuntu-24.04:6.3
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake ninja-build python3 ffmpeg git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/nefon
+COPY . /src/nefon
+
+ARG HIP_ARCH=gfx1100
+RUN cmake -S nefon -B /tmp/build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=${HIP_ARCH} && \
+    cmake --build /tmp/build-hip -j$(nproc) --target nefon-serve && \
+    cmake --install /tmp/build-hip --prefix /usr/local && \
+    rm -rf /tmp/build-hip
+
+EXPOSE 8902
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD nefon-serve --doctor || exit 1
+ENTRYPOINT ["nefon-serve"]
+CMD ["--config", "/config/nefon.json"]

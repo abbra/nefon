@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -167,6 +169,7 @@ struct Dsv41DenseLayerWeights {
     // MoE Router + Shared Experts
     const half*  gate_weight = nullptr;   // [n_routed, 5120] F16
     const float* gate_bias = nullptr;     // [n_routed] F32
+    const float* gate_bias_vl = nullptr;  // [n_routed] F32 (optional vision router bias)
     Exl3Linear shared_w1;                 // 5120 -> 2304
     Exl3Linear shared_w3;                 // 5120 -> 2304
     Exl3Linear shared_w2;                 // 2304 -> 5120
@@ -320,10 +323,73 @@ public:
     int layer_to_device(int layer_id) const { return gpus_[layer_gpu_idx_[layer_id]]; }
 
     static constexpr int kTpRanks = 4;
-    // Alternating [5,5,4,4] (even layers) / [4,4,5,5] (odd layers) x 128 = 2304 -> exact 25.00% VRAM per GPU!
+    // Parse NEFON_DSV41_TP4_SHARDS: "a,b,c,d" (all layers) or "a,b,c,d;e,f,g,h" (even;odd layers).
+    // Each row must have 4 positive integers summing to 18 (18 * 128 = 2304).
+    static inline bool parse_tp_inter_shards(const char* spec, int out8[8]) {
+        if (!spec || !spec[0]) return false;
+        int vals[8] = {};
+        int n = 0;
+        const char* p = spec;
+        bool saw_semi = false;
+        while (*p && n < 8) {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!*p) break;
+            if (*p < '0' || *p > '9') return false;
+            int v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+            vals[n++] = v;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == ',') { ++p; }
+            else if (*p == ';') {
+                if (n != 4 || saw_semi) return false;
+                saw_semi = true;
+                ++p;
+            } else if (*p != '\0') {
+                return false;
+            }
+        }
+        if (n == 4 && !saw_semi) {
+            for (int r = 0; r < 4; ++r) vals[4 + r] = vals[r];
+            n = 8;
+        }
+        if (n != 8) return false;
+        for (int row = 0; row < 2; ++row) {
+            int s = 0;
+            for (int r = 0; r < 4; ++r) {
+                if (vals[row * 4 + r] < 1) return false;
+                s += vals[row * 4 + r];
+            }
+            if (s != 18) return false;
+        }
+        for (int i = 0; i < 8; ++i) out8[i] = vals[i];
+        return true;
+    }
+    static inline const int* tp_inter_tiles_table() {
+        static const struct Table {
+            int t[8];
+            Table() {
+                // Default: alternating [5,5,4,4] (even) / [4,4,5,5] (odd) -> exact 25.00% VRAM/GPU
+                int def[8] = {5, 5, 4, 4, 4, 4, 5, 5};
+                for (int i = 0; i < 8; ++i) t[i] = def[i];
+                if (const char* env = std::getenv("NEFON_DSV41_TP4_SHARDS"); env && env[0] != '\0') {
+                    int parsed[8] = {};
+                    if (parse_tp_inter_shards(env, parsed)) {
+                        for (int i = 0; i < 8; ++i) t[i] = parsed[i];
+                        std::fprintf(stderr,
+                            "[Dsv41Weights TP=4] Custom NEFON_DSV41_TP4_SHARDS: even=[%d,%d,%d,%d] odd=[%d,%d,%d,%d]\n",
+                            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+                    } else {
+                        std::fprintf(stderr,
+                            "[Dsv41Weights TP=4] WARNING: ignoring invalid NEFON_DSV41_TP4_SHARDS='%s' (expected 4 or 4;4 positive ints summing to 18)\n",
+                            env);
+                    }
+                }
+            }
+        } tbl;
+        return tbl.t;
+    }
     static inline int tp_inter_tiles(int layer_id, int rank) {
-        const bool odd = (layer_id & 1) != 0;
-        return odd ? ((rank < 2) ? 4 : 5) : ((rank < 2) ? 5 : 4);
+        return tp_inter_tiles_table()[((layer_id & 1) << 2) + rank];
     }
     static inline int tp_inter_size(int layer_id, int rank) { return tp_inter_tiles(layer_id, rank) * 128; }
     static inline int tp_inter_offset(int layer_id, int rank) {

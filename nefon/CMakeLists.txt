@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.5.0 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.7.13 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.5.0 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.7.13 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -60,6 +60,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
+    csrc/runtime/fixed_frame_kv.cu
     csrc/runtime/qwen4_dflash2.cu
     csrc/exl3_sm86/moe_trellis_verify.cu
     csrc/exl3_sm86/gemm_trellis_prefill.cu
@@ -85,6 +86,11 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
+    csrc/muse_glimmer/muse_glimmer_kernels.cu
+    csrc/muse_glimmer/muse_glimmer_engine.cu
+    csrc/muse_glimmer/muse_glimmer_dflash2.cu
+    csrc/muse_glimmer/muse_glimmer_mtp1.cu
+    csrc/muse_glimmer/muse_glimmer_vision_gpu.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -96,10 +102,14 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/spec_decode/constrained_grammar.cpp
     csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
+    csrc/muse_glimmer/muse_glimmer_chat.cpp
+    csrc/muse_glimmer/muse_glimmer_vision.cpp
+    csrc/muse_glimmer/muse_glimmer_http_server.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -125,9 +135,11 @@ if(NOT NEFON_USE_HIP)
         csrc/dsv41/dsv41_weights.cu
         csrc/dsv41/dsv41_kernels.cu
         csrc/dsv41/dsv41_tp4_comm.cu
+        csrc/dsv41/dsv41_paged_kv.cu
         csrc/dsv41/dsv41_engine.cu
         csrc/dsv41/dsv41_engine_tp4.cu
         csrc/dsv41/dsv41_vision.cu
+        csrc/dsv41/dsv41_sidecar.cu
         csrc/dsv41/dsv41_tokenizer.cpp
         csrc/dsv41/dsv41_http_server.cpp
         csrc/dsv41/dsv41_cpu_exl3.cpp
@@ -143,6 +155,9 @@ if(NEFON_USE_HIP)
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX12=1)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
+        if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx115")
+            target_compile_definitions(nefon_core PUBLIC NEFON_HIP_ARCH_RDNA35=1)
+        endif()
     endif()
     target_compile_options(nefon_core PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
@@ -173,6 +188,9 @@ target_link_libraries(nefon-serve PRIVATE nefon_core)
 add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
 target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
 
+add_executable(nefon-mtp1-calib csrc/muse_glimmer/mtp1_calib_dump.cpp)
+target_link_libraries(nefon-mtp1-calib PRIVATE nefon_core)
+
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
 #   NEFON_TEST_MODEL_DIR: when set, the model-backed tests are registered as well
@@ -190,7 +208,10 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu tests/test_spinormind_sparse.cu
+            tests/test_fixed_frame_kv.cu tests/test_mtp_idx_reuse.cu
+            tests/test_mtp_graph_telemetry.cu
+            tests/test_exl3_multi_bpw.cu tests/test_exl3_mixed_bitrate.cu
             tests/test_mapped_host_store.cu tests/test_moe_cache_fill_ldcs.cu tests/test_moe_cache_gpu_lru.cu
             tests/test_moe_cache_exl3_graph.cu tests/test_moe_cache_prefill_borrow.cu
             tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
@@ -287,6 +308,23 @@ if(BUILD_TESTING)
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
+
+    # Exact FP64 OpenAI logprobs + binary NFLG v1 eval-logits / KL / PPL unit tests (CPU).
+    add_executable(test_eval_logits tests/test_eval_logits.cpp)
+    target_include_directories(test_eval_logits PRIVATE ${NEFON_INCLUDE_DIRS})
+    add_test(NAME eval_logits COMMAND test_eval_logits)
+
+    # Layer-0 lookahead async io_uring NVMe prefetch for Engram/PLE tables (CPU, Issue #30).
+    add_executable(test_ple_async_io tests/test_ple_async_io.cpp)
+    target_include_directories(test_ple_async_io PRIVATE ${NEFON_INCLUDE_DIRS})
+    target_link_libraries(test_ple_async_io PRIVATE Threads::Threads)
+    add_test(NAME ple_async_io COMMAND test_ple_async_io)
+
+    # Native C++20 constrained decoding: JSON object / JSON Schema / Qwen4 XML
+    # tool-call grammar, token bitmask cache, forced-token fast path (CPU).
+    add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
+    target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
+    add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
@@ -294,6 +332,8 @@ if(BUILD_TESTING)
         add_test(NAME no_fork_or_shell
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_fork_or_shell.py
                          ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        add_test(NAME quality_matrix_cli
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quality_matrix_cli.py)
     endif()
 
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
@@ -335,6 +375,18 @@ if(BUILD_TESTING)
     add_test(NAME hip_splitk_fusion COMMAND test_hip_splitk_fusion)
     set_tests_properties(hip_splitk_fusion PROPERTIES LABELS "gpu")
 
+    # MTP Step-0 QSA indexer reuse + forced-tool LM-head skip parity (synthetic weights, GPU).
+    add_executable(test_mtp_idx_reuse tests/test_mtp_idx_reuse.cu)
+    target_link_libraries(test_mtp_idx_reuse PRIVATE nefon_core)
+    add_test(NAME mtp_idx_reuse COMMAND test_mtp_idx_reuse)
+    set_tests_properties(mtp_idx_reuse PROPERTIES LABELS "gpu")
+
+    # Graph-captured K-step MTP draft loop parity across dense/sparse regimes (Issue #29, GPU).
+    add_executable(test_mtp_graph_telemetry tests/test_mtp_graph_telemetry.cu)
+    target_link_libraries(test_mtp_graph_telemetry PRIVATE nefon_core)
+    add_test(NAME mtp_graph_telemetry COMMAND test_mtp_graph_telemetry)
+    set_tests_properties(mtp_graph_telemetry PROPERTIES LABELS "gpu")
+
     # PLE fused key/value projection decode parity for M = 1, 2, 4, 6, 7, 8 (CPU FP32 reference).
     add_executable(test_ple_decode_parity tests/test_ple_decode_parity.cu)
     target_link_libraries(test_ple_decode_parity PRIVATE nefon_core)
@@ -351,6 +403,33 @@ if(BUILD_TESTING)
     add_executable(test_photon_dsa_v3 tests/test_photon_dsa_v3.cpp)
     target_include_directories(test_photon_dsa_v3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME photon_dsa_v3 COMMAND test_photon_dsa_v3)
+
+    # CPU-only: Shared Okapi BM25 + identifier sub-token + starved-entity + MMR selector tests.
+    add_executable(test_photon_bm25_mmr tests/test_photon_bm25_mmr.cpp)
+    target_include_directories(test_photon_bm25_mmr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME photon_bm25_mmr COMMAND test_photon_bm25_mmr)
+
+    # CPU-only: Atomic tool-schema parser, [Tool Directory], and BM25+MMR schema selection tests.
+    add_executable(test_tool_schema_index tests/test_tool_schema_index.cpp)
+    target_include_directories(test_tool_schema_index PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME tool_schema_index COMMAND test_tool_schema_index)
+
+    # CPU-only: Bounded log-mass attention logit bias helper tests.
+    add_executable(test_bounded_log_mass_bias tests/test_bounded_log_mass_bias.cpp)
+    target_include_directories(test_bounded_log_mass_bias PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME bounded_log_mass_bias COMMAND test_bounded_log_mass_bias)
+
+    # EXL3 multi-BPW dequant + linear parity (K = 1,2,3,4,5,6,8).
+    add_executable(test_exl3_multi_bpw tests/test_exl3_multi_bpw.cu)
+    target_link_libraries(test_exl3_multi_bpw PRIVATE nefon_core)
+    add_test(NAME exl3_multi_bpw COMMAND test_exl3_multi_bpw)
+    set_tests_properties(exl3_multi_bpw PROPERTIES LABELS "gpu")
+
+    # EXL3 half-bit (2.5/3.5/4.5/5.5) + integer + mul1/mcg + mixed-bitrate MoE GPU parity (Issue #26).
+    add_executable(test_exl3_mixed_bitrate tests/test_exl3_mixed_bitrate.cu)
+    target_link_libraries(test_exl3_mixed_bitrate PRIVATE nefon_core)
+    add_test(NAME exl3_mixed_bitrate COMMAND test_exl3_mixed_bitrate)
+    set_tests_properties(exl3_mixed_bitrate PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
@@ -372,6 +451,17 @@ if(BUILD_TESTING)
     target_link_libraries(test_lsa_memory_bank PRIVATE nefon_core)
     add_test(NAME lsa_memory_bank COMMAND test_lsa_memory_bank)
 
+    # Prefix-hit telemetry classifier + CacheScout async prefetch worker (CPU).
+    add_executable(test_prefix_scout tests/test_prefix_scout.cpp)
+    target_include_directories(test_prefix_scout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_prefix_scout PRIVATE Threads::Threads)
+    add_test(NAME prefix_scout COMMAND test_prefix_scout)
+
+    # CPU-only: EVICT-lite MTP cost-utility planner (header-only, no GPU needed).
+    add_executable(test_evict_mtp tests/test_evict_mtp.cpp)
+    target_include_directories(test_evict_mtp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME evict_mtp COMMAND test_evict_mtp)
+
     # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
     if(NEFON_USE_HIP)
         set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
@@ -382,6 +472,8 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_mtp_idx_reuse.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_qsa_int8_indexer.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)
@@ -403,6 +495,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_hip_qsa_parity PRIVATE nefon_core)
     add_test(NAME hip_qsa_parity COMMAND test_hip_qsa_parity)
     set_tests_properties(hip_qsa_parity PROPERTIES LABELS "gpu")
+    add_executable(test_qsa_int8_indexer tests/test_qsa_int8_indexer.cu)
+    target_link_libraries(test_qsa_int8_indexer PRIVATE nefon_core)
+    add_test(NAME qsa_int8_indexer COMMAND test_qsa_int8_indexer)
+    set_tests_properties(qsa_int8_indexer PROPERTIES LABELS "gpu")
     add_executable(test_nvfp4_mxfp8 tests/test_nvfp4_mxfp8.cu)
     target_link_libraries(test_nvfp4_mxfp8 PRIVATE nefon_core)
     add_test(NAME nvfp4_mxfp8 COMMAND test_nvfp4_mxfp8)
@@ -472,6 +568,16 @@ if(BUILD_TESTING)
         add_test(NAME dsv41_tp4_allreduce COMMAND test_dsv41_tp4_allreduce)
         set_tests_properties(dsv41_tp4_allreduce PROPERTIES LABELS "gpu")
 
+        add_executable(test_dsv41_paged_kv tests/test_dsv41_paged_kv.cu)
+        target_link_libraries(test_dsv41_paged_kv PRIVATE nefon_core)
+        add_test(NAME dsv41_paged_kv COMMAND test_dsv41_paged_kv)
+        set_tests_properties(dsv41_paged_kv PROPERTIES LABELS "gpu")
+
+        add_executable(test_dsv41_ragged_kernels tests/test_dsv41_ragged_kernels.cu)
+        target_link_libraries(test_dsv41_ragged_kernels PRIVATE nefon_core)
+        add_test(NAME dsv41_ragged_kernels COMMAND test_dsv41_ragged_kernels)
+        set_tests_properties(dsv41_ragged_kernels PROPERTIES LABELS "gpu")
+
         add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
         target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)
         add_test(NAME dsv41_kernels COMMAND test_dsv41_kernels)
@@ -481,6 +587,27 @@ if(BUILD_TESTING)
         target_link_libraries(test_dsv41_engine PRIVATE nefon_core)
         add_test(NAME dsv41_engine COMMAND test_dsv41_engine)
         set_tests_properties(dsv41_engine PROPERTIES LABELS "gpu;model")
+
+        add_executable(test_dsv41_loop_guard tests/test_dsv41_loop_guard.cpp)
+        target_link_libraries(test_dsv41_loop_guard PRIVATE nefon_core)
+        add_test(NAME dsv41_loop_guard COMMAND test_dsv41_loop_guard)
+
+        add_executable(test_dsv41_bias_vl tests/test_dsv41_bias_vl.cu)
+        target_link_libraries(test_dsv41_bias_vl PRIVATE nefon_core)
+        add_test(NAME dsv41_bias_vl COMMAND test_dsv41_bias_vl)
+        set_tests_properties(dsv41_bias_vl PROPERTIES LABELS "gpu")
+
+        add_executable(test_dsv41_sampler tests/test_dsv41_sampler.cpp)
+        target_link_libraries(test_dsv41_sampler PRIVATE nefon_core)
+        add_test(NAME dsv41_sampler COMMAND test_dsv41_sampler)
+
+        add_executable(test_dsv41_sidecar tests/test_dsv41_sidecar.cu)
+        target_link_libraries(test_dsv41_sidecar PRIVATE nefon_core)
+        add_test(NAME dsv41_sidecar COMMAND test_dsv41_sidecar)
+        set_tests_properties(dsv41_sidecar PROPERTIES LABELS "gpu")
+
+        add_executable(dsv41_dump_h20 tools/dsv41_dump_h20.cu)
+        target_link_libraries(dsv41_dump_h20 PRIVATE nefon_core)
     endif()
 
     # MappedHostExpertStore: zero-copy HugePage host RAM for oversized MoE experts (Task 1).
@@ -493,6 +620,32 @@ if(BUILD_TESTING)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
     add_test(NAME inkling2_chat COMMAND test_inkling2_chat)
 
+    add_executable(test_muse_glimmer_chat tests/test_muse_glimmer_chat.cpp)
+    target_link_libraries(test_muse_glimmer_chat PRIVATE nefon_core)
+    add_test(NAME muse_glimmer_chat COMMAND test_muse_glimmer_chat)
+
+    add_executable(test_whole_symbol_bloom tests/test_whole_symbol_bloom.cpp)
+    target_link_libraries(test_whole_symbol_bloom PRIVATE nefon_core)
+    add_test(NAME whole_symbol_bloom COMMAND test_whole_symbol_bloom)
+
+    add_executable(test_fixed_frame_controller tests/test_fixed_frame_controller.cpp)
+    target_link_libraries(test_fixed_frame_controller PRIVATE nefon_core)
+    add_test(NAME fixed_frame_controller COMMAND test_fixed_frame_controller)
+
+    add_executable(test_muse_glimmer_vision tests/test_muse_glimmer_vision.cpp)
+    target_link_libraries(test_muse_glimmer_vision PRIVATE nefon_core)
+    add_test(NAME muse_glimmer_vision COMMAND test_muse_glimmer_vision)
+
+    add_executable(test_muse_glimmer tests/test_muse_glimmer.cu)
+    target_link_libraries(test_muse_glimmer PRIVATE nefon_core)
+    add_test(NAME muse_glimmer COMMAND test_muse_glimmer)
+    set_tests_properties(muse_glimmer PROPERTIES LABELS "gpu")
+
+    add_executable(test_spinormind_sparse tests/test_spinormind_sparse.cu)
+    target_link_libraries(test_spinormind_sparse PRIVATE nefon_core)
+    add_test(NAME spinormind_sparse COMMAND test_spinormind_sparse)
+    set_tests_properties(spinormind_sparse PROPERTIES LABELS "gpu")
+
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added
     # the API; checks for a missing feature report SKIP instead of failing.
@@ -503,6 +656,11 @@ if(BUILD_TESTING)
     if(_nefon_prefix_ring_cuh MATCHES "LeafInfo")
         target_compile_definitions(test_prefix_ring_cache PRIVATE NEFON_HAS_LEAF_INFO=1)
     endif()
+
+    add_executable(test_fixed_frame_kv tests/test_fixed_frame_kv.cu)
+    target_link_libraries(test_fixed_frame_kv PRIVATE nefon_core)
+    add_test(NAME fixed_frame_kv COMMAND test_fixed_frame_kv)
+    set_tests_properties(fixed_frame_kv PROPERTIES LABELS "gpu")
 
     add_executable(test_photon_prefix_capture tests/test_photon_prefix_capture.cu)
     target_link_libraries(test_photon_prefix_capture PRIVATE nefon_core)
@@ -529,3 +687,18 @@ if(NEFON_BUILD_TESTS)
     add_test(NAME hip_primitives COMMAND nefon-test-primitives)
     set_tests_properties(hip_primitives PROPERTIES LABELS "gpu")
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS nefon-serve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES
+    docs/RECIPES.md
+    docs/TROUBLESHOOTING.md
+    docs/CLIENTS.md
+    docs/nefon-serve.service
+    DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(PROGRAMS
+    scripts/nefon_bench.py
+    scripts/nefon_pull.py
+    scripts/smoke_clients.py
+    scripts/run_ctest_safe.py
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/nefon/scripts)

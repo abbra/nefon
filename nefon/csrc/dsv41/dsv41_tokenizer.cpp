@@ -178,11 +178,13 @@ void split_isolated_pcre2(pcre2_code* re, const std::string& in, std::vector<std
     pcre2_match_data* mdata = pcre2_match_data_create_from_pattern(re, nullptr);
     PCRE2_SIZE pos = 0;
     const PCRE2_SIZE len = in.size();
+    uint32_t match_opts = 0;
     while (pos < len) {
-        int rc = pcre2_jit_match(re, reinterpret_cast<PCRE2_SPTR>(in.data()), len, pos, 0, mdata, nullptr);
+        int rc = pcre2_jit_match(re, reinterpret_cast<PCRE2_SPTR>(in.data()), len, pos, match_opts, mdata, nullptr);
         if (rc == PCRE2_ERROR_JIT_BADOPTION || rc == PCRE2_ERROR_BADMAGIC) {
-            rc = pcre2_match(re, reinterpret_cast<PCRE2_SPTR>(in.data()), len, pos, 0, mdata, nullptr);
+            rc = pcre2_match(re, reinterpret_cast<PCRE2_SPTR>(in.data()), len, pos, match_opts, mdata, nullptr);
         }
+        if (rc >= 0) match_opts = PCRE2_NO_UTF_CHECK;
         if (rc < 0) {
             out.push_back(in.substr(pos));
             break;

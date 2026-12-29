@@ -19,6 +19,7 @@ enum class ModelArch : uint8_t {
     Inkling2_Loop = 1,
     Qwen4Exp      = 2,
     DeepSeekV41   = 3,
+    MuseGlimmer   = 4,
 };
 
 // If `model_path` is a directory containing a GGUF checkpoint (ignoring dspark/mmproj auxiliary GGUFs),
@@ -53,7 +54,9 @@ inline std::string resolve_inkling2_model_path(const std::string& model_path) {
         if (!entry.is_regular_file(ec)) continue;
         const std::string fname = entry.path().filename().string();
         if (fname.size() < 5 || fname.compare(fname.size() - 5, 5, ".gguf") != 0) continue;
-        if (fname.rfind("dspark", 0) == 0 || fname.rfind("DSpark", 0) == 0 || fname.rfind("mmproj", 0) == 0) continue;
+        if (fname.rfind("dspark", 0) == 0 || fname.rfind("DSpark", 0) == 0 ||
+            fname.rfind("dflash", 0) == 0 || fname.rfind("DFlash", 0) == 0 ||
+            fname.rfind("mmproj", 0) == 0) continue;
         if (fname.find("-00001-of-") != std::string::npos) {
             return entry.path().string();
         }
@@ -74,6 +77,9 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
         if (arch == "qwen4exp") {
             return ModelArch::Qwen4Exp;
         }
+        if (arch == "muse-glimmer") {
+            return ModelArch::MuseGlimmer;
+        }
         return ModelArch::Inkling2_Loop;
     }
     std::ifstream f(resolved + "/config.json");
@@ -88,6 +94,9 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
         if (mt == "deepseek_v41" || mt == "deepseek_v41_text") {
             return ModelArch::DeepSeekV41;
         }
+        if (mt == "muse_glimmer" || mt == "muse_glimmer_text") {
+            return ModelArch::MuseGlimmer;
+        }
         if (j.contains("architectures") && j["architectures"].is_array()) {
             for (const auto& a : j["architectures"]) {
                 if (!a.is_string()) continue;
@@ -97,6 +106,9 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
                 }
                 if (as.find("DeepseekV41") != std::string::npos) {
                     return ModelArch::DeepSeekV41;
+                }
+                if (as.find("MuseGlimmer") != std::string::npos) {
+                    return ModelArch::MuseGlimmer;
                 }
             }
         }

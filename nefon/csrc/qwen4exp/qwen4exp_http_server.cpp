@@ -1,4 +1,5 @@
 #include "qwen4exp_http_server.hpp"
+#include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
 #ifndef NEFON_VERSION
@@ -695,14 +696,6 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     (void)cudaSetDevice(cfg_.device_id);
     if (engine_.max_batch_slots() > 1) engine_.set_active_slot(0);
 
-    struct CancelGuard {
-        Qwen4ExpEngine& e;
-        CancelGuard(Qwen4ExpEngine& eng, std::function<bool()> fn) : e(eng) { e.set_cancel_check(std::move(fn)); }
-        ~CancelGuard() { e.set_cancel_check(nullptr); }
-    } cancel_guard(engine_, [this, &cancel_check]() -> bool {
-        return stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check());
-    });
-
     struct VisualGuard {
         Qwen4ExpEngine& e;
         bool active = false;
@@ -741,10 +734,18 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         }
     }
     res.prefix_hit = prefix_hit;
+    telemetry_.set_prefix_hit(prefix_hit);
 
     const auto tp0 = std::chrono::steady_clock::now();
     int32_t first_argmax = 0;
     try {
+        struct CancelGuard {
+            Qwen4ExpEngine& e;
+            CancelGuard(Qwen4ExpEngine& eng, std::function<bool()> fn) : e(eng) { e.set_cancel_check(std::move(fn)); }
+            ~CancelGuard() { e.set_cancel_check(nullptr); }
+        } cancel_guard(engine_, [this, &cancel_check]() -> bool {
+            return stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check());
+        });
         size_t prefill_start = prefix_hit;
         if (!has_visual && engine_.prefix_cache_stats().enabled && prompt_ids.size() >= 192) {
             size_t split_pos = 0;
@@ -799,7 +800,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     const auto td0 = std::chrono::steady_clock::now();
     int emitted = 0;
     auto emit_one = [&](int64_t tok_id) -> bool {
-        if (stop_requested_.load(std::memory_order_relaxed)) {
+        if (stop_requested_.load(std::memory_order_relaxed) || (cancel_check && cancel_check())) {
             res.aborted = true;
             res.finish_reason = "stop";
             return false;
@@ -844,6 +845,7 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
     uint64_t req_spec_steps = 0;
     uint64_t req_spec_accepted = 0;
     uint64_t req_m1_steps = 0;
+    try {
     while (emitted < max_new) {
         if (!emit_one(next_tok)) break;
 
@@ -944,6 +946,10 @@ Qwen4ExpGenResult Qwen4ExpHttpServer::run_generation(
         next_tok = greedy ? int64_t(am)
                           : int64_t(sample_logits(h_logits.data(), V, params, res.gen_ids, rng_state));
     }
+    } catch (const Qwen4ExpCancelled&) {
+        res.aborted = true;
+        res.finish_reason = "stop";
+    }
     const auto td1 = std::chrono::steady_clock::now();
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.spec_steps = req_spec_steps;
@@ -1006,7 +1012,7 @@ void Qwen4ExpHttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
 
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -1099,6 +1105,12 @@ void Qwen4ExpHttpServer::run() {
                                              static_cast<int64_t>(std::time(nullptr))).dump(),
                         "application/json");
     });
+    http_common::register_model_detail_endpoint(svr, cfg_.model_id, effective_max_ctx(), "nefon-qwen4exp");
+    http_common::register_tokenize_endpoints(svr, tok_);
+    static std::atomic<uint64_t> qwen4exp_qdepth{0};
+    static http_common::LogRingBuffer qwen4exp_log_ring{128};
+    http_common::register_queue_and_logs_endpoints(
+        svr, qwen4exp_qdepth, qwen4exp_log_ring, [this]() { return busy_.load(); });
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -1176,7 +1188,10 @@ void Qwen4ExpHttpServer::run() {
                 {"spec_accepted", total_spec_accepted_.load()}
             }},
             {"active", telemetry_.active_json()},
-            {"recent", telemetry_.recent_json()}
+            {"recent", telemetry_.recent_json()},
+            {"history_buckets", telemetry_.history_buckets_json()},
+            {"medians", telemetry_.medians_json()},
+            {"context_buckets", telemetry_.context_buckets_json()}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -1196,11 +1211,13 @@ void Qwen4ExpHttpServer::run() {
             return;
         }
 
-        const bool stream = body.value("stream", false);
-        const bool include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
-                                   body["stream_options"].value("include_usage", false);
-        const nlohmann::json messages = body.value("messages", nlohmann::json::array());
-        const nlohmann::json tools = body.value("tools", nlohmann::json::array());
+        const bool stream = http_common::json_bool_or(body, "stream", false);
+        const bool include_usage = body.contains("stream_options") &&
+                                   http_common::json_bool_or(body["stream_options"], "include_usage", false);
+        const nlohmann::json messages = (body.contains("messages") && body["messages"].is_array())
+            ? body["messages"] : nlohmann::json::array();
+        const nlohmann::json tools = (body.contains("tools") && body["tools"].is_array())
+            ? body["tools"] : nlohmann::json::array();
 
         ToolChoiceSpec tc_spec;
         try {
@@ -1298,7 +1315,7 @@ void Qwen4ExpHttpServer::run() {
 
         uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
         const std::string req_id = make_req_id(rid);
-        const std::string model_out = body.value("model", cfg_.model_id);
+        const std::string model_out = http_common::json_string_or(body, "model", cfg_.model_id);
         const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
         const std::string forced_prefix = tc_spec.forced_prefix();
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
@@ -1367,6 +1384,9 @@ void Qwen4ExpHttpServer::run() {
                     {"avg_accepted", avg_acc}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gres.prefix_hit, gres.prefix_hit > 0 ? "hit" : "miss",
+                gres.spec_accepted, gres.spec_steps);
             res.set_content(resp.dump(), "application/json");
             return;
         }
@@ -1560,7 +1580,7 @@ void Qwen4ExpHttpServer::run() {
             return;
         }
 
-        const bool stream = body.value("stream", false);
+        const bool stream = http_common::json_bool_or(body, "stream", false);
         Qwen4ExpGenParams params;
         params.max_tokens = std::clamp(json_int_or(body, "max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
         params.temperature = json_float_or(body, "temperature", 0.0f);
@@ -1578,7 +1598,7 @@ void Qwen4ExpHttpServer::run() {
 
         uint64_t rng = parse_request_seed(body, rid * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr)));
         const std::string msg_id = make_anthropic_msg_id(rid);
-        const std::string model_out = body.value("model", cfg_.model_id);
+        const std::string model_out = http_common::json_string_or(body, "model", cfg_.model_id);
         const std::string forced_prefix = tc_spec.forced_prefix();
         const bool tools_enabled = eff_tools.is_array() && !eff_tools.empty();
 
@@ -1634,6 +1654,9 @@ void Qwen4ExpHttpServer::run() {
                     {"cache_read_input_tokens", gres.prefix_hit}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gres.prefix_hit, gres.prefix_hit > 0 ? "hit" : "miss",
+                gres.spec_accepted, gres.spec_steps);
             res.set_content(resp.dump(), "application/json");
             return;
         }

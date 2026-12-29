@@ -1,0 +1,21 @@
+services:
+  nefon-rocm:
+    build:
+      context: ../..
+      dockerfile: nefon/docker/Containerfile.rocm
+    ports:
+      - "8902:8902"
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+    ulimits:
+      memlock: -1
+    volumes:
+      - ../../models:/models:ro
+      - nefon-cache:/root/.cache/nefon
+    command: ["--model", "/models/Muse-Glimmer-1.5-30B-GGUF", "--host", "0.0.0.0", "--preset", "auto"]
+
+volumes:
+  nefon-cache:

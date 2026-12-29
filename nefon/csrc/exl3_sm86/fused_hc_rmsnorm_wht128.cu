@@ -3,8 +3,15 @@
 #include "arena_allocator.cuh"
 
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <cstdlib>
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__has_include)
+#if __has_include(<cuda_fp8.h>)
+#include <cuda_fp8.h>
+#define NEFON_HAS_CUDA_FP8_HEADER 1
+#endif
+#endif
 namespace hf {
 
 // ============================================================================
@@ -283,16 +290,14 @@ void gr_apply_rmsnorm_inject_4h_kernel(
 }
 
 static inline bool gr_hc_rms4_singlepass_enabled() {
-#if defined(__HIP_PLATFORM_AMD__)
     static const bool enabled = []() {
         const char* s = std::getenv("NEFON_HIP_HC_RMS4_SINGLEPASS");
         if (s && *s) return std::atoi(s) != 0;
+        const char* s2 = std::getenv("NEFON_HC_RMS4_SINGLEPASS");
+        if (s2 && *s2) return std::atoi(s2) != 0;
         return true;
     }();
     return enabled;
-#else
-    return false;
-#endif
 }
 
 // Single-pass variant of gr_apply_rmsnorm_inject_4h_kernel: all 4 streams share
@@ -1430,6 +1435,287 @@ void gr_sigmoid_mean_vec4_f16_kernel(
     *reinterpret_cast<uint4*>(mixed_f16 + static_cast<size_t>(m) * D + d8) = ov;
 }
 
+static inline bool hc_dp4a_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_HC_DP4A");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    return enabled;
+}
+
+__device__ __forceinline__ uint32_t hc_pack_i8x4(float a, float b, float c, float d, float inv_sc) {
+    auto q = [&](float v) -> uint32_t {
+        int qi = __float2int_rn(v * inv_sc);
+        qi = max(-127, min(127, qi));
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+    return q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24);
+}
+
+// Lossless FP32-stream M=1 prologue producing L1-resident normed_f16 (16 KiB, zero normed_f32!)
+// + per-stream symmetric INT8 normed_i8 (8 KiB) for hardware __dp4a/sudot4 gr_down!
+__global__ __launch_bounds__(256)
+void gr_apply_and_rmsnorm_f32_dp4a_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    const half* __restrict__ norm_w_p1,
+    half* __restrict__ normed_f16,
+    int8_t* __restrict__ normed_i8,
+    float* __restrict__ normed_i8_scale,
+    int M)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    const int m = blockIdx.x;
+    const int h = blockIdx.y;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8;
+    const size_t row = static_cast<size_t>(m) * 4 + h;
+    float* s_ptr = streams + row * D + d0;
+
+    float4 v0 = *reinterpret_cast<const float4*>(s_ptr);
+    float4 v1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+
+    if (y_prev != nullptr) {
+        const float p = post_prev[m * 4 + h];
+        const float4 y0 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0);
+        const float4 y1 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0 + 4);
+        v0.x = fmaf(p, y0.x, v0.x); v0.y = fmaf(p, y0.y, v0.y);
+        v0.z = fmaf(p, y0.z, v0.z); v0.w = fmaf(p, y0.w, v0.w);
+        v1.x = fmaf(p, y1.x, v1.x); v1.y = fmaf(p, y1.y, v1.y);
+        v1.z = fmaf(p, y1.z, v1.z); v1.w = fmaf(p, y1.w, v1.w);
+        *reinterpret_cast<float4*>(s_ptr)     = v0;
+        *reinterpret_cast<float4*>(s_ptr + 4) = v1;
+    }
+
+    float sq = v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
+             + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    __shared__ float s_red[8];
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 8) {
+        float val = s_red[tid];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) val += __shfl_down_sync(0xFFu, val, off);
+        if (tid == 0) s_red[0] = rsqrtf(val / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    const float inv = s_red[0];
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w_p1 + h * D + d0));
+    const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
+    const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
+    const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
+    const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+
+    const float n0 = v0.x * inv * __low2float(w0);
+    const float n1 = v0.y * inv * __high2float(w0);
+    const float n2 = v0.z * inv * __low2float(w1);
+    const float n3 = v0.w * inv * __high2float(w1);
+    const float n4 = v1.x * inv * __low2float(w2);
+    const float n5 = v1.y * inv * __high2float(w2);
+    const float n6 = v1.z * inv * __low2float(w3);
+    const float n7 = v1.w * inv * __high2float(w3);
+
+    const half2 h0 = __floats2half2_rn(n0, n1);
+    const half2 h1 = __floats2half2_rn(n2, n3);
+    const half2 h2 = __floats2half2_rn(n4, n5);
+    const half2 h3 = __floats2half2_rn(n6, n7);
+    uint4 hv;
+    hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+    hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+    hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+    hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+    *reinterpret_cast<uint4*>(normed_f16 + row * D + d0) = hv;
+
+    if (normed_i8 != nullptr) {
+        // Per-128-channel half-warp symmetric INT8 quantization: 0 shared mem, 0 extra barriers,
+        // and 16x tighter dynamic range than per-stream scaling (isolates outlier channels!).
+        const int grp = tid >> 4;
+        const int lane_g = tid & 15;
+        float amax = fmaxf(
+            fmaxf(fmaxf(fabsf(n0), fabsf(n1)), fmaxf(fabsf(n2), fabsf(n3))),
+            fmaxf(fmaxf(fabsf(n4), fabsf(n5)), fmaxf(fabsf(n6), fabsf(n7))));
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float sc   = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+        const float qinv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        if (lane_g == 0) normed_i8_scale[row * HcFp8Streams::NUM_GROUPS + grp] = sc;
+        const uint2 qv = make_uint2(hc_pack_i8x4(n0, n1, n2, n3, qinv), hc_pack_i8x4(n4, n5, n6, n7, qinv));
+        *reinterpret_cast<uint2*>(normed_i8 + row * D + d0) = qv;
+    }
+}
+
+// 128-bit coalesced LDG.128 + hardware __dp4a/sudot4 M=1 gr_down + inject (1 pass/stream!).
+__global__ __launch_bounds__(128)
+void gr_down_inject_m1_i8_dp4a_v128_kernel(
+    const int8_t* __restrict__ normed_i8,
+    const float* __restrict__ normed_i8_scale,
+    const half* __restrict__ normed_f16,
+    const int8_t* __restrict__ down_i8,
+    const float* __restrict__ down_scale,
+    const half* __restrict__ inject_w,
+    half* __restrict__ t_out_f16,
+    float* __restrict__ post_out_f32)
+{
+    constexpr int K = ModelConfig::HC_FLAT_DIM;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float acc = 0.0f;
+    if (row < 256) {
+        const int8_t* w_row = down_i8 + static_cast<size_t>(row) * K;
+        const float* sc4 = down_scale + row * 4;
+        // 128 threads x 16 bytes (uint4) = 2048 bytes = 1 full stream per LDG.128!
+        // Group index grp = tid >> 3 (0..15) matches per-128 normed_i8_scale exactly.
+        const int grp = tid >> 3;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int col = s * ModelConfig::HIDDEN_SIZE + tid * 16;
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(normed_i8 + col));
+            int isum = __dp4a(static_cast<int>(wv.x), static_cast<int>(xv.x), 0);
+            isum     = __dp4a(static_cast<int>(wv.y), static_cast<int>(xv.y), isum);
+            isum     = __dp4a(static_cast<int>(wv.z), static_cast<int>(xv.z), isum);
+            isum     = __dp4a(static_cast<int>(wv.w), static_cast<int>(xv.w), isum);
+            acc = fmaf(static_cast<float>(isum),
+                       __ldg(sc4 + s) * __ldg(normed_i8_scale + s * HcFp8Streams::NUM_GROUPS + grp), acc);
+        }
+    } else {
+        const half* w_row = inject_w + static_cast<size_t>(row - 256) * K;
+        #pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int col = pass * 1024 + tid * 8;
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(normed_f16 + col));
+            half2 p = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&wv.x));
+            p = __hfma2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&wv.y), p);
+            p = __hfma2(*reinterpret_cast<const half2*>(&xv.z), *reinterpret_cast<const half2*>(&wv.z), p);
+            p = __hfma2(*reinterpret_cast<const half2*>(&xv.w), *reinterpret_cast<const half2*>(&wv.w), p);
+            acc += __low2float(p) + __high2float(p);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float s_red[4];
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+
+    if (tid == 0) {
+        const float scaled = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) * 0.25f;
+        if (row < 256) {
+            t_out_f16[row] = __float2half(scaled / (1.0f + __expf(-scaled)));
+        } else {
+            post_out_f32[row - 256] = 2.0f / (1.0f + __expf(-scaled));
+        }
+    }
+}
+
+// 128-CTA (16 channels/CTA, 16 half-warps) M=1 LDG.128 + __dp4a/sudot4 up-proj:
+// Each half-warp (16 lanes x 16 bytes = 256 B = full R=256 row in ONE uint4 load!)
+// quantizes t_f16[256] in registers via 4 butterfly shuffles and evaluates 4 rows!
+__global__ __launch_bounds__(256)
+void gr_up_m1_i8_dp4a_128cta_v128_kernel(
+    const half* __restrict__ t_f16,
+    const int8_t* __restrict__ up_i8,
+    const float* __restrict__ up_scale,
+    const half* __restrict__ normed_f16,
+    half* __restrict__ mixed_f16)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    constexpr int R = ModelConfig::HC_RANK;
+
+    const int d_base = blockIdx.x * 16;
+    const int tid    = threadIdx.x;
+    const int hw     = tid >> 4;  // 0..15 half-warps
+    const int hlane  = tid & 15;  // 0..15 lane within half-warp
+    const int d_pair = (hw >> 1) * 2; // 0, 2, ..., 14
+    const int h_pair = hw & 1;        // 0 -> streams 0,1; 1 -> streams 2,3
+    const int d0     = d_base + d_pair;
+    const int d1     = d0 + 1;
+    const int r0     = hlane * 16;
+
+    // Load 16 halfs = 2 x uint4 from L1-resident t_f16[256]
+    const uint4 tv0 = __ldg(reinterpret_cast<const uint4*>(t_f16 + r0));
+    const uint4 tv1 = __ldg(reinterpret_cast<const uint4*>(t_f16 + r0 + 8));
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&tv0.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&tv0.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&tv0.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&tv0.w));
+    const float2 f4 = __half22float2(*reinterpret_cast<const half2*>(&tv1.x));
+    const float2 f5 = __half22float2(*reinterpret_cast<const half2*>(&tv1.y));
+    const float2 f6 = __half22float2(*reinterpret_cast<const half2*>(&tv1.z));
+    const float2 f7 = __half22float2(*reinterpret_cast<const half2*>(&tv1.w));
+
+    // Per-16-element local register INT8 quantization: 0 warp shuffles, 16x tighter dynamic range!
+    const float tmax = fmaxf(
+        fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+              fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))),
+        fmaxf(fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f5.x), fabsf(f5.y))),
+              fmaxf(fmaxf(fabsf(f6.x), fabsf(f6.y)), fmaxf(fabsf(f7.x), fabsf(f7.y)))));
+    const float t_sc  = (tmax > 1e-12f) ? (tmax / 127.0f) : 0.0f;
+    const float t_inv = (tmax > 1e-12f) ? (127.0f / tmax) : 0.0f;
+    const int tq0 = static_cast<int>(hc_pack_i8x4(f0.x, f0.y, f1.x, f1.y, t_inv));
+    const int tq1 = static_cast<int>(hc_pack_i8x4(f2.x, f2.y, f3.x, f3.y, t_inv));
+    const int tq2 = static_cast<int>(hc_pack_i8x4(f4.x, f4.y, f5.x, f5.y, t_inv));
+    const int tq3 = static_cast<int>(hc_pack_i8x4(f6.x, f6.y, f7.x, f7.y, t_inv));
+
+    const size_t row00 = static_cast<size_t>(h_pair * 2 + 0) * D + d0;
+    const size_t row01 = static_cast<size_t>(h_pair * 2 + 1) * D + d0;
+    const size_t row10 = static_cast<size_t>(h_pair * 2 + 0) * D + d1;
+    const size_t row11 = static_cast<size_t>(h_pair * 2 + 1) * D + d1;
+
+    auto dp16 = [&](const int8_t* wp) -> float {
+        const uint4 w = __ldg(reinterpret_cast<const uint4*>(wp));
+        int acc = __dp4a(static_cast<int>(w.x), tq0, 0);
+        acc     = __dp4a(static_cast<int>(w.y), tq1, acc);
+        acc     = __dp4a(static_cast<int>(w.z), tq2, acc);
+        acc     = __dp4a(static_cast<int>(w.w), tq3, acc);
+        return static_cast<float>(acc) * t_sc;
+    };
+    float g00 = dp16(up_i8 + row00 * R + r0);
+    float g01 = dp16(up_i8 + row01 * R + r0);
+    float g10 = dp16(up_i8 + row10 * R + r0);
+    float g11 = dp16(up_i8 + row11 * R + r0);
+
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        g00 += __shfl_xor_sync(0xFFFFFFFFu, g00, off);
+        g01 += __shfl_xor_sync(0xFFFFFFFFu, g01, off);
+        g10 += __shfl_xor_sync(0xFFFFFFFFu, g10, off);
+        g11 += __shfl_xor_sync(0xFFFFFFFFu, g11, off);
+    }
+
+    __shared__ float s_gate[16][4];
+    if (hlane == 0) {
+        g00 *= up_scale[row00];
+        g01 *= up_scale[row01];
+        g10 *= up_scale[row10];
+        g11 *= up_scale[row11];
+        s_gate[d_pair + 0][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g00));
+        s_gate[d_pair + 0][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g01));
+        s_gate[d_pair + 1][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g10));
+        s_gate[d_pair + 1][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g11));
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const int dc = d_base + tid;
+        const float mix = s_gate[tid][0] * __half2float(__ldg(normed_f16 + 0 * D + dc))
+                        + s_gate[tid][1] * __half2float(__ldg(normed_f16 + 1 * D + dc))
+                        + s_gate[tid][2] * __half2float(__ldg(normed_f16 + 2 * D + dc))
+                        + s_gate[tid][3] * __half2float(__ldg(normed_f16 + 3 * D + dc));
+        mixed_f16[dc] = __float2half(mix * 0.25f);
+    }
+}
+
 void launch_gated_residual_mix(
     float* streams_f32,
     const GatedResidualWeights& gr,
@@ -1443,11 +1729,14 @@ void launch_gated_residual_mix(
     cudaStream_t stream
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
-    float* normed_f32 = (M == 1) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
-    auto*  normed_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
-    auto*  t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
+    const bool use_i8   = (gr.down_i8 != nullptr && gr.up_i8 != nullptr);
+    const bool use_dp4a = (M == 1 && use_i8 && hc_dp4a_enabled());
+    float* normed_f32   = (M == 1 && !use_dp4a) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
+    auto*  normed_f16   = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
+    auto*  t_f16        = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
+    int8_t* normed_i8   = use_dp4a ? sb.alloc_typed<int8_t>(ModelConfig::HC_FLAT_DIM) : nullptr;
+    float*  normed_sc   = use_dp4a ? sb.alloc_typed<float>(ModelConfig::HC_MULT * HcFp8Streams::NUM_GROUPS) : nullptr;
 
-    const bool use_i8 = (gr.down_i8 != nullptr && gr.up_i8 != nullptr);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     const int max_mma_m = use_i8 ? 16 : 8;
 #else
@@ -1467,6 +1756,11 @@ void launch_gated_residual_mix(
                 gr.has_inject ? gr.inject : nullptr, normed_f16,
                 gr.has_inject ? out_post_f32 : nullptr, M);
         }
+    } else if (use_dp4a) {
+        dim3 grid_norm(M, ModelConfig::HC_MULT);
+        gr_apply_and_rmsnorm_f32_dp4a_kernel<<<grid_norm, 256, 0, stream>>>(
+            streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+            normed_f16, normed_i8, normed_sc, M);
     } else {
         dim3 grid_norm(M, ModelConfig::HC_MULT);
         gr_apply_and_rmsnorm_kernel<<<grid_norm, 256, 0, stream>>>(
@@ -1475,7 +1769,12 @@ void launch_gated_residual_mix(
 
     if (M == 1) {
         const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
-        if (use_i8) {
+        if (use_dp4a) {
+            gr_down_inject_m1_i8_dp4a_v128_kernel<<<down_rows, 128, 0, stream>>>(
+                normed_i8, normed_sc, normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+            gr_up_m1_i8_dp4a_128cta_v128_kernel<<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+                t_f16, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16);
+        } else if (use_i8) {
             gr_down_inject_m1_i8_128t_kernel<<<down_rows, 128, 0, stream>>>(
                 normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1595,6 +1894,881 @@ void launch_gated_residual_mix(
         gr_sigmoid_mean_vec4_f16_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(up_f16, normed_f16, out_mixed_f16, M);
     }
 
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// ============================================================================
+// 6. Compact Block-Scaled Inter-Layer Residual Streams + Fused dp4a HC (Issue #28)
+//    Modes (`NEFON_HC_FP8_STREAMS=0|1|int8|fp8|fp16`):
+//      - INT8_B128 (1, default): [M, 4, 2048] int8 + [M, 4, 16] half scale (8,320 B/tok, 3.94x vs FP32, 7-bit mantissa)
+//      - FP8_E4M3  (fp8):        [M, 4, 2048] E4M3 + [M, 4, 16] half scale (8,320 B/tok, hardware sm_89+/gfx1200)
+//      - FP16      (fp16):       [M, 4, 2048] half                         (16,384 B/tok, 2.00x vs FP32, 10-bit mantissa)
+//    M=1 Fused dp4a (`NEFON_HC_DP4A=1` default):
+//      - Computes per-stream symmetric INT8 normed_i8 inside the RMSNorm prologue
+//      - Uses hardware `__dp4a` (CUDA) / `sudot4` (HIP) in gr_down & warp-quantized gr_up!
+// ============================================================================
+HcStreamMode hc_fp8_streams_mode() {
+    static const HcStreamMode mode = []() {
+        const char* s = std::getenv("NEFON_HC_FP8_STREAMS");
+        // Default OFF (FP32 inter-layer accumulator): empirically verified on Qwen4-35B-A3B
+        // that 79-layer sequential E4M3/INT8/FP16 stream re-quantization drifts past KL<0.001
+        // on long contexts due to residual outlier channels, whereas FP32 streams + LDG.128
+        // dp4a/sudot4 HC delivers the full decode gain at mean_KL ~ 0.0000.
+        if (!s || !*s) return HcStreamMode::OFF;
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "fp32") == 0)
+            return HcStreamMode::OFF;
+        if (std::strcmp(s, "fp8") == 0 || std::strcmp(s, "e4m3") == 0 || std::strcmp(s, "2") == 0)
+            return HcStreamMode::FP8_E4M3;
+        if (std::strcmp(s, "fp16") == 0 || std::strcmp(s, "3") == 0)
+            return HcStreamMode::FP16;
+        return HcStreamMode::INT8_B128;
+    }();
+    return mode;
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_f32_sw(uint8_t b) {
+    const uint32_t s = (static_cast<uint32_t>(b) & 0x80u) << 24;
+    const uint32_t e = (static_cast<uint32_t>(b) >> 3) & 0x0Fu;
+    const uint32_t m = static_cast<uint32_t>(b) & 0x07u;
+    if (e != 0u) {
+        const uint32_t bits = s | ((e + 120u) << 23) | (m << 20);
+        return __uint_as_float(bits);
+    }
+    const float sub = static_cast<float>(m) * (1.0f / 512.0f);
+    return (b & 0x80u) ? -sub : sub;
+}
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_sw(float x) {
+    const uint32_t u = __float_as_uint(x);
+    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
+    const uint32_t ax = u & 0x7FFFFFFFu;
+    if (ax >= 0x43E00000u) return sign | 0x7Eu;
+    if (ax < 0x3C800000u) {
+        const int q = __float2int_rn(__uint_as_float(ax) * 512.0f);
+        if (q <= 0) return sign;
+        if (q >= 8) return sign | 0x08u;
+        return sign | static_cast<uint8_t>(q);
+    }
+    uint32_t exp_mant = ax - (120u << 23);
+    const uint32_t lsb = (exp_mant >> 20) & 1u;
+    exp_mant += 0x7FFFFu + lsb;
+    uint32_t out = exp_mant >> 20;
+    if (out > 0x7Eu) out = 0x7Eu;
+    return sign | static_cast<uint8_t>(out);
+}
+
+__device__ __forceinline__ float2 fp8_e4m3x2_to_f32x2(uint16_t packed) {
+#if defined(NEFON_HAS_CUDA_FP8_HEADER) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed), __NV_E4M3);
+    const half2 h2 = *reinterpret_cast<const half2*>(&hr);
+    return __half22float2(h2);
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    using fp8_f32x2_t = float __attribute__((ext_vector_type(2)));
+    const fp8_f32x2_t v = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<uint32_t>(packed), false);
+    return make_float2(v[0], v[1]);
+#else
+    return make_float2(
+        fp8_e4m3_to_f32_sw(static_cast<uint8_t>(packed & 0xFFu)),
+        fp8_e4m3_to_f32_sw(static_cast<uint8_t>(packed >> 8)));
+#endif
+}
+
+__device__ __forceinline__ uint16_t f32x2_to_fp8_e4m3x2(float a, float b) {
+#if defined(NEFON_HAS_CUDA_FP8_HEADER) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    return static_cast<uint16_t>(
+        __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    const uint32_t p = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false);
+    return static_cast<uint16_t>(p & 0xFFFFu);
+#else
+    return static_cast<uint16_t>(f32_to_fp8_e4m3_sw(a))
+         | (static_cast<uint16_t>(f32_to_fp8_e4m3_sw(b)) << 8);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_i8x4(float a, float b, float c, float d, float inv_sc) {
+    auto q = [&](float v) -> uint32_t {
+        int qi = __float2int_rn(v * inv_sc);
+        qi = max(-127, min(127, qi));
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+    return q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24);
+}
+
+__device__ __forceinline__ float compute_block128_inv_scale(
+    float4 v0, float4 v1, float kMaxQ, half* scale_dst, int lane_in_grp)
+{
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+        fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    if (amax == 0.0f) {
+        if (lane_in_grp == 0) *scale_dst = __float2half(0.0f);
+        return 0.0f;
+    }
+    half sc_h = __float2half_rn(fmaxf(amax / kMaxQ, 1e-7f));
+    float sc = __half2float(sc_h);
+    if (amax > sc * kMaxQ) {
+        const uint16_t raw = __half_as_ushort(sc_h);
+        if (raw < 0x7BFFu) {
+            sc_h = __ushort_as_half(raw + 1u);
+            sc = __half2float(sc_h);
+        }
+    }
+    if (lane_in_grp == 0) *scale_dst = sc_h;
+    return (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+}
+
+template <HcStreamMode MODE>
+__device__ __forceinline__ void load_stream_x8(
+    const uint8_t* data, const half* scales, size_t row, int d0, int grp,
+    float4& v0, float4& v1)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    constexpr int G = HcFp8Streams::NUM_GROUPS;
+    if constexpr (MODE == HcStreamMode::FP16) {
+        const half* hp = reinterpret_cast<const half*>(data) + row * D + d0;
+        const uint4 hv = *reinterpret_cast<const uint4*>(hp);
+        const float2 p0 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&hv.y));
+        const float2 p2 = __half22float2(*reinterpret_cast<const half2*>(&hv.z));
+        const float2 p3 = __half22float2(*reinterpret_cast<const half2*>(&hv.w));
+        v0 = make_float4(p0.x, p0.y, p1.x, p1.y);
+        v1 = make_float4(p2.x, p2.y, p3.x, p3.y);
+    } else if constexpr (MODE == HcStreamMode::INT8_B128) {
+        const float sc = __half2float(__ldg(scales + row * G + grp));
+        const uint2 qv = *reinterpret_cast<const uint2*>(data + row * D + d0);
+        const int8_t* qb = reinterpret_cast<const int8_t*>(&qv);
+        v0 = make_float4(float(qb[0]) * sc, float(qb[1]) * sc, float(qb[2]) * sc, float(qb[3]) * sc);
+        v1 = make_float4(float(qb[4]) * sc, float(qb[5]) * sc, float(qb[6]) * sc, float(qb[7]) * sc);
+    } else {
+        const float sc = __half2float(__ldg(scales + row * G + grp));
+        const uint2 qv = *reinterpret_cast<const uint2*>(data + row * D + d0);
+        const float2 p0 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.x & 0xFFFFu));
+        const float2 p1 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.x >> 16));
+        const float2 p2 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.y & 0xFFFFu));
+        const float2 p3 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.y >> 16));
+        v0 = make_float4(p0.x * sc, p0.y * sc, p1.x * sc, p1.y * sc);
+        v1 = make_float4(p2.x * sc, p2.y * sc, p3.x * sc, p3.y * sc);
+    }
+}
+
+template <HcStreamMode MODE>
+__device__ __forceinline__ void store_stream_x8(
+    uint8_t* data, half* scales, size_t row, int d0, int grp, int lane_g,
+    float4 v0, float4 v1)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    constexpr int G = HcFp8Streams::NUM_GROUPS;
+    if constexpr (MODE == HcStreamMode::FP16) {
+        half* hp = reinterpret_cast<half*>(data) + row * D + d0;
+        const half2 h0 = __floats2half2_rn(v0.x, v0.y);
+        const half2 h1 = __floats2half2_rn(v0.z, v0.w);
+        const half2 h2 = __floats2half2_rn(v1.x, v1.y);
+        const half2 h3 = __floats2half2_rn(v1.z, v1.w);
+        uint4 hv;
+        hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+        hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+        hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+        hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+        *reinterpret_cast<uint4*>(hp) = hv;
+    } else if constexpr (MODE == HcStreamMode::INT8_B128) {
+        const float inv_sc = compute_block128_inv_scale(v0, v1, 127.0f, scales + row * G + grp, lane_g);
+        const uint2 qv = make_uint2(
+            pack_i8x4(v0.x, v0.y, v0.z, v0.w, inv_sc),
+            pack_i8x4(v1.x, v1.y, v1.z, v1.w, inv_sc));
+        *reinterpret_cast<uint2*>(data + row * D + d0) = qv;
+    } else {
+        const float inv_sc = compute_block128_inv_scale(v0, v1, 448.0f, scales + row * G + grp, lane_g);
+        const uint32_t w0 = static_cast<uint32_t>(f32x2_to_fp8_e4m3x2(v0.x * inv_sc, v0.y * inv_sc))
+                          | (static_cast<uint32_t>(f32x2_to_fp8_e4m3x2(v0.z * inv_sc, v0.w * inv_sc)) << 16);
+        const uint32_t w1 = static_cast<uint32_t>(f32x2_to_fp8_e4m3x2(v1.x * inv_sc, v1.y * inv_sc))
+                          | (static_cast<uint32_t>(f32x2_to_fp8_e4m3x2(v1.z * inv_sc, v1.w * inv_sc)) << 16);
+        *reinterpret_cast<uint2*>(data + row * D + d0) = make_uint2(w0, w1);
+    }
+}
+
+template <HcStreamMode MODE>
+__global__ __launch_bounds__(256)
+void pack_streams_f32_to_compact_kernel(
+    const float* __restrict__ streams_f32,
+    uint8_t* __restrict__ data,
+    half* __restrict__ scales,
+    int M)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    const int m = blockIdx.x;
+    const int h = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8;
+    const size_t row = static_cast<size_t>(m) * 4 + h;
+    const float* sp = streams_f32 + row * D + d0;
+    const float4 v0 = *reinterpret_cast<const float4*>(sp);
+    const float4 v1 = *reinterpret_cast<const float4*>(sp + 4);
+    store_stream_x8<MODE>(data, scales, row, d0, tid >> 4, tid & 15, v0, v1);
+}
+
+template <HcStreamMode MODE>
+__global__ __launch_bounds__(256)
+void unpack_streams_compact_to_f32_kernel(
+    const uint8_t* __restrict__ data,
+    const half* __restrict__ scales,
+    float* __restrict__ streams_f32,
+    int M)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    const int m = blockIdx.x;
+    const int h = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8;
+    const size_t row = static_cast<size_t>(m) * 4 + h;
+    float4 v0, v1;
+    load_stream_x8<MODE>(data, scales, row, d0, tid >> 4, v0, v1);
+    float* dp = streams_f32 + row * D + d0;
+    *reinterpret_cast<float4*>(dp)     = v0;
+    *reinterpret_cast<float4*>(dp + 4) = v1;
+}
+
+// Fused compact stream unpack + optional deferred residual add + repack + RMSNorm -> normed_f16
+// (+ optional per-stream symmetric INT8 normed_i8 for dp4a M=1 gr_down).
+template <HcStreamMode MODE>
+__global__ __launch_bounds__(256)
+void gr_apply_and_rmsnorm_compact_kernel(
+    uint8_t* __restrict__ data,
+    half* __restrict__ scales,
+    const float* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    const half* __restrict__ norm_w_p1,
+    half* __restrict__ normed_f16,
+    int8_t* __restrict__ normed_i8,      // optional [M, 8192] for M=1 dp4a
+    float* __restrict__ normed_i8_scale, // optional [M, 4]
+    int M)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    const int m = blockIdx.x;
+    const int h = blockIdx.y;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8;
+    const size_t row = static_cast<size_t>(m) * 4 + h;
+
+    float4 v0, v1;
+    load_stream_x8<MODE>(data, scales, row, d0, tid >> 4, v0, v1);
+
+    if (y_prev != nullptr) {
+        const float p = post_prev[m * 4 + h];
+        const float4 y0 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0);
+        const float4 y1 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0 + 4);
+        v0.x = fmaf(p, y0.x, v0.x); v0.y = fmaf(p, y0.y, v0.y);
+        v0.z = fmaf(p, y0.z, v0.z); v0.w = fmaf(p, y0.w, v0.w);
+        v1.x = fmaf(p, y1.x, v1.x); v1.y = fmaf(p, y1.y, v1.y);
+        v1.z = fmaf(p, y1.z, v1.z); v1.w = fmaf(p, y1.w, v1.w);
+        store_stream_x8<MODE>(data, scales, row, d0, tid >> 4, tid & 15, v0, v1);
+    }
+
+    float sq = v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
+             + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    __shared__ float s_red[8];
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 8) {
+        float val = s_red[tid];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) val += __shfl_down_sync(0xFFu, val, off);
+        if (tid == 0) s_red[0] = rsqrtf(val / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    const float inv = s_red[0];
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w_p1 + h * D + d0));
+    const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
+    const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
+    const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
+    const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+
+    const float n0 = v0.x * inv * __low2float(w0);
+    const float n1 = v0.y * inv * __high2float(w0);
+    const float n2 = v0.z * inv * __low2float(w1);
+    const float n3 = v0.w * inv * __high2float(w1);
+    const float n4 = v1.x * inv * __low2float(w2);
+    const float n5 = v1.y * inv * __high2float(w2);
+    const float n6 = v1.z * inv * __low2float(w3);
+    const float n7 = v1.w * inv * __high2float(w3);
+
+    const half2 h0 = __floats2half2_rn(n0, n1);
+    const half2 h1 = __floats2half2_rn(n2, n3);
+    const half2 h2 = __floats2half2_rn(n4, n5);
+    const half2 h3 = __floats2half2_rn(n6, n7);
+    uint4 hv;
+    hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+    hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+    hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+    hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+    *reinterpret_cast<uint4*>(normed_f16 + row * D + d0) = hv;
+
+    if (normed_i8 != nullptr) {
+        const int grp = tid >> 4;
+        const int lane_g = tid & 15;
+        float amax = fmaxf(
+            fmaxf(fmaxf(fabsf(n0), fabsf(n1)), fmaxf(fabsf(n2), fabsf(n3))),
+            fmaxf(fmaxf(fabsf(n4), fabsf(n5)), fmaxf(fabsf(n6), fabsf(n7))));
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float sc   = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+        const float qinv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        if (lane_g == 0) normed_i8_scale[row * HcFp8Streams::NUM_GROUPS + grp] = sc;
+        const uint2 qv = make_uint2(pack_i8x4(n0, n1, n2, n3, qinv), pack_i8x4(n4, n5, n6, n7, qinv));
+        *reinterpret_cast<uint2*>(normed_i8 + row * D + d0) = qv;
+    }
+}
+
+// Prefill Fused Single-Pass 4-Stream Compact Apply + Repack + RMSNorm + gr.inject
+template <HcStreamMode MODE>
+__global__ __launch_bounds__(256)
+void gr_apply_rmsnorm_inject_4h_compact_singlepass_kernel(
+    uint8_t* __restrict__ data,
+    half* __restrict__ scales,
+    const float* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    const half* __restrict__ norm_w_p1,
+    const half* __restrict__ inject_w,
+    half* __restrict__ normed_f16,
+    float* __restrict__ out_post_f32,
+    int M)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8;
+    const int grp = tid >> 4;
+    const int lane_g = tid & 15;
+
+    float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (y_prev != nullptr) {
+        y0 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0);
+        y1 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0 + 4);
+    }
+
+    __shared__ float s_red[4][8];
+    __shared__ float s_inv[4];
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool do_inj = (inject_w != nullptr && out_post_f32 != nullptr);
+    float4 v0h[4], v1h[4];
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const size_t row = static_cast<size_t>(m) * 4 + h;
+        float4 v0, v1;
+        load_stream_x8<MODE>(data, scales, row, d0, grp, v0, v1);
+
+        if (y_prev != nullptr) {
+            const float p = post_prev[m * 4 + h];
+            v0.x = fmaf(p, y0.x, v0.x); v0.y = fmaf(p, y0.y, v0.y);
+            v0.z = fmaf(p, y0.z, v0.z); v0.w = fmaf(p, y0.w, v0.w);
+            v1.x = fmaf(p, y1.x, v1.x); v1.y = fmaf(p, y1.y, v1.y);
+            v1.z = fmaf(p, y1.z, v1.z); v1.w = fmaf(p, y1.w, v1.w);
+            store_stream_x8<MODE>(data, scales, row, d0, grp, lane_g, v0, v1);
+        }
+        v0h[h] = v0;
+        v1h[h] = v1;
+
+        float sq = v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
+                 + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if ((tid & 31) == 0) s_red[h][tid >> 5] = sq;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int h = tid >> 3;
+        const int w = tid & 7;
+        float val = s_red[h][w];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off, 8);
+        if (w == 0) s_inv[h] = rsqrtf(val / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float inv = s_inv[h];
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w_p1 + h * D + d0));
+        const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
+        const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
+        const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
+        const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+        const float4 v0 = v0h[h];
+        const float4 v1 = v1h[h];
+
+        const half2 h0 = __floats2half2_rn(v0.x * inv * __low2float(w0), v0.y * inv * __high2float(w0));
+        const half2 h1 = __floats2half2_rn(v0.z * inv * __low2float(w1), v0.w * inv * __high2float(w1));
+        const half2 h2 = __floats2half2_rn(v1.x * inv * __low2float(w2), v1.y * inv * __high2float(w2));
+        const half2 h3 = __floats2half2_rn(v1.z * inv * __low2float(w3), v1.w * inv * __high2float(w3));
+
+        uint4 hv;
+        hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+        hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+        hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+        hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+        *reinterpret_cast<uint4*>(normed_f16 + (static_cast<size_t>(m) * 4 + h) * D + d0) = hv;
+
+        if (do_inj) {
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
+            const int flat_off = h * D + d0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iv = __ldg(reinterpret_cast<const uint4*>(inject_w + j * ModelConfig::HC_FLAT_DIM + flat_off));
+                const float2 i0 = __half22float2(*reinterpret_cast<const half2*>(&iv.x));
+                const float2 i1 = __half22float2(*reinterpret_cast<const half2*>(&iv.y));
+                const float2 i2 = __half22float2(*reinterpret_cast<const half2*>(&iv.z));
+                const float2 i3 = __half22float2(*reinterpret_cast<const half2*>(&iv.w));
+                inj_acc[j] = fmaf(f0.x, i0.x, fmaf(f0.y, i0.y, fmaf(f1.x, i1.x, fmaf(f1.y, i1.y,
+                             fmaf(f2.x, i2.x, fmaf(f2.y, i2.y, fmaf(f3.x, i3.x, fmaf(f3.y, i3.y, inj_acc[j]))))))));
+            }
+        }
+    }
+
+    if (do_inj) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if ((tid & 31) == 0) s_red[j][tid >> 5] = v;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += s_red[tid][w];
+            const float x = sum * 0.25f;
+            out_post_f32[m * 4 + tid] = 2.0f / (1.0f + __expf(-x));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void gr_up_m1_i8_256cta_f16norm_kernel(
+    const half* __restrict__ t_f16,
+    const int8_t* __restrict__ up_i8,
+    const float* __restrict__ up_scale,
+    const half* __restrict__ normed_f16,
+    half* __restrict__ mixed_f16)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    constexpr int R = ModelConfig::HC_RANK;
+
+    const int d_base = blockIdx.x * 8;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int d_pair = (warp >> 1) * 2;
+    const int h_pair = warp & 1;
+    const int d0     = d_base + d_pair;
+    const int d1     = d0 + 1;
+    const int r0     = lane * 8;
+
+    const uint4 tv = __ldg(reinterpret_cast<const uint4*>(t_f16 + r0));
+    const size_t row00 = static_cast<size_t>(h_pair * 2 + 0) * D + d0;
+    const size_t row01 = static_cast<size_t>(h_pair * 2 + 1) * D + d0;
+    const size_t row10 = static_cast<size_t>(h_pair * 2 + 0) * D + d1;
+    const size_t row11 = static_cast<size_t>(h_pair * 2 + 1) * D + d1;
+
+    float g00 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row00 * R + r0)), tv);
+    float g01 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row01 * R + r0)), tv);
+    float g10 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row10 * R + r0)), tv);
+    float g11 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row11 * R + r0)), tv);
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        g00 += __shfl_down_sync(0xFFFFFFFFu, g00, off);
+        g01 += __shfl_down_sync(0xFFFFFFFFu, g01, off);
+        g10 += __shfl_down_sync(0xFFFFFFFFu, g10, off);
+        g11 += __shfl_down_sync(0xFFFFFFFFu, g11, off);
+    }
+
+    __shared__ float s_gate[8][4];
+    if (lane == 0) {
+        g00 *= up_scale[row00];
+        g01 *= up_scale[row01];
+        g10 *= up_scale[row10];
+        g11 *= up_scale[row11];
+        s_gate[d_pair + 0][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g00));
+        s_gate[d_pair + 0][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g01));
+        s_gate[d_pair + 1][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g10));
+        s_gate[d_pair + 1][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g11));
+    }
+    __syncthreads();
+
+    if (tid < 8) {
+        const int dc = d_base + tid;
+        const float mix = s_gate[tid][0] * __half2float(__ldg(normed_f16 + 0 * D + dc))
+                        + s_gate[tid][1] * __half2float(__ldg(normed_f16 + 1 * D + dc))
+                        + s_gate[tid][2] * __half2float(__ldg(normed_f16 + 2 * D + dc))
+                        + s_gate[tid][3] * __half2float(__ldg(normed_f16 + 3 * D + dc));
+        mixed_f16[dc] = __float2half(mix * 0.25f);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void gr_up_m1_f16_256cta_f16norm_kernel(
+    const half* __restrict__ t_f16,
+    const half* __restrict__ up_w,
+    const half* __restrict__ normed_f16,
+    half* __restrict__ mixed_f16)
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    constexpr int R = ModelConfig::HC_RANK;
+
+    const int d_base = blockIdx.x * 8;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int d_pair = (warp >> 1) * 2;
+    const int h_pair = warp & 1;
+    const int d0     = d_base + d_pair;
+    const int d1     = d0 + 1;
+    const int r0     = lane * 8;
+
+    const uint4 tv = __ldg(reinterpret_cast<const uint4*>(t_f16 + r0));
+    const half2 t0 = *reinterpret_cast<const half2*>(&tv.x);
+    const half2 t1 = *reinterpret_cast<const half2*>(&tv.y);
+    const half2 t2 = *reinterpret_cast<const half2*>(&tv.z);
+    const half2 t3 = *reinterpret_cast<const half2*>(&tv.w);
+
+    auto dot8 = [&](const half* wp) -> float {
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wp));
+        half2 p = __hmul2(t0, *reinterpret_cast<const half2*>(&wv.x));
+        p = __hfma2(t1, *reinterpret_cast<const half2*>(&wv.y), p);
+        p = __hfma2(t2, *reinterpret_cast<const half2*>(&wv.z), p);
+        p = __hfma2(t3, *reinterpret_cast<const half2*>(&wv.w), p);
+        return __low2float(p) + __high2float(p);
+    };
+
+    float g00 = dot8(up_w + (static_cast<size_t>(h_pair * 2 + 0) * D + d0) * R + r0);
+    float g01 = dot8(up_w + (static_cast<size_t>(h_pair * 2 + 1) * D + d0) * R + r0);
+    float g10 = dot8(up_w + (static_cast<size_t>(h_pair * 2 + 0) * D + d1) * R + r0);
+    float g11 = dot8(up_w + (static_cast<size_t>(h_pair * 2 + 1) * D + d1) * R + r0);
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        g00 += __shfl_down_sync(0xFFFFFFFFu, g00, off);
+        g01 += __shfl_down_sync(0xFFFFFFFFu, g01, off);
+        g10 += __shfl_down_sync(0xFFFFFFFFu, g10, off);
+        g11 += __shfl_down_sync(0xFFFFFFFFu, g11, off);
+    }
+
+    __shared__ float s_gate[8][4];
+    if (lane == 0) {
+        s_gate[d_pair + 0][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g00));
+        s_gate[d_pair + 0][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g01));
+        s_gate[d_pair + 1][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g10));
+        s_gate[d_pair + 1][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g11));
+    }
+    __syncthreads();
+
+    if (tid < 8) {
+        const int dc = d_base + tid;
+        const float mix = s_gate[tid][0] * __half2float(__ldg(normed_f16 + 0 * D + dc))
+                        + s_gate[tid][1] * __half2float(__ldg(normed_f16 + 1 * D + dc))
+                        + s_gate[tid][2] * __half2float(__ldg(normed_f16 + 2 * D + dc))
+                        + s_gate[tid][3] * __half2float(__ldg(normed_f16 + 3 * D + dc));
+        mixed_f16[dc] = __float2half(mix * 0.25f);
+    }
+}
+
+void launch_pack_streams_f32_to_fp8(
+    const float* streams_f32,
+    const HcFp8Streams& streams_fp8,
+    int M,
+    cudaStream_t stream)
+{
+    if (M <= 0) return;
+    dim3 grid(M, ModelConfig::HC_MULT);
+    switch (streams_fp8.mode) {
+        case HcStreamMode::FP16:
+            pack_streams_f32_to_compact_kernel<HcStreamMode::FP16><<<grid, 256, 0, stream>>>(
+                streams_f32, streams_fp8.data, streams_fp8.scales, M);
+            break;
+        case HcStreamMode::FP8_E4M3:
+            pack_streams_f32_to_compact_kernel<HcStreamMode::FP8_E4M3><<<grid, 256, 0, stream>>>(
+                streams_f32, streams_fp8.data, streams_fp8.scales, M);
+            break;
+        default:
+            pack_streams_f32_to_compact_kernel<HcStreamMode::INT8_B128><<<grid, 256, 0, stream>>>(
+                streams_f32, streams_fp8.data, streams_fp8.scales, M);
+            break;
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_unpack_streams_fp8_to_f32(
+    const HcFp8Streams& streams_fp8,
+    float* streams_f32,
+    int M,
+    cudaStream_t stream)
+{
+    if (M <= 0) return;
+    dim3 grid(M, ModelConfig::HC_MULT);
+    switch (streams_fp8.mode) {
+        case HcStreamMode::FP16:
+            unpack_streams_compact_to_f32_kernel<HcStreamMode::FP16><<<grid, 256, 0, stream>>>(
+                streams_fp8.data, streams_fp8.scales, streams_f32, M);
+            break;
+        case HcStreamMode::FP8_E4M3:
+            unpack_streams_compact_to_f32_kernel<HcStreamMode::FP8_E4M3><<<grid, 256, 0, stream>>>(
+                streams_fp8.data, streams_fp8.scales, streams_f32, M);
+            break;
+        default:
+            unpack_streams_compact_to_f32_kernel<HcStreamMode::INT8_B128><<<grid, 256, 0, stream>>>(
+                streams_fp8.data, streams_fp8.scales, streams_f32, M);
+            break;
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_gated_residual_mix_fp8(
+    const HcFp8Streams& streams_fp8,
+    const GatedResidualWeights& gr,
+    const float* y_prev_f32,
+    const float* post_prev_f32,
+    half* out_mixed_f16,
+    float* out_post_f32,
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream)
+{
+    ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
+    auto* normed_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
+    auto* t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
+
+    const bool use_i8   = (gr.down_i8 != nullptr && gr.up_i8 != nullptr);
+    const bool use_dp4a = (M == 1 && use_i8 && hc_dp4a_enabled());
+    int8_t* normed_i8   = use_dp4a ? sb.alloc_typed<int8_t>(ModelConfig::HC_FLAT_DIM) : nullptr;
+    float*  normed_sc   = use_dp4a ? sb.alloc_typed<float>(ModelConfig::HC_MULT * HcFp8Streams::NUM_GROUPS) : nullptr;
+
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    const int max_mma_m = use_i8 ? 16 : 8;
+#else
+    const int max_mma_m = 8;
+#endif
+
+    auto run_prologue = [&]<HcStreamMode MODE>() {
+        if (M > max_mma_m) {
+            gr_apply_rmsnorm_inject_4h_compact_singlepass_kernel<MODE><<<M, 256, 0, stream>>>(
+                streams_fp8.data, streams_fp8.scales, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+                gr.has_inject ? gr.inject : nullptr, normed_f16,
+                gr.has_inject ? out_post_f32 : nullptr, M);
+        } else {
+            dim3 grid_norm(M, ModelConfig::HC_MULT);
+            gr_apply_and_rmsnorm_compact_kernel<MODE><<<grid_norm, 256, 0, stream>>>(
+                streams_fp8.data, streams_fp8.scales, y_prev_f32, post_prev_f32,
+                gr.hc_norm_plus1, normed_f16, normed_i8, normed_sc, M);
+        }
+    };
+    switch (streams_fp8.mode) {
+        case HcStreamMode::FP16:     run_prologue.template operator()<HcStreamMode::FP16>(); break;
+        case HcStreamMode::FP8_E4M3: run_prologue.template operator()<HcStreamMode::FP8_E4M3>(); break;
+        default:                     run_prologue.template operator()<HcStreamMode::INT8_B128>(); break;
+    }
+
+    if (M == 1) {
+        const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
+        if (use_dp4a) {
+            gr_down_inject_m1_i8_dp4a_v128_kernel<<<down_rows, 128, 0, stream>>>(
+                normed_i8, normed_sc, normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+            gr_up_m1_i8_dp4a_128cta_v128_kernel<<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+                t_f16, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16);
+        } else if (use_i8) {
+            gr_down_inject_m1_i8_128t_kernel<<<down_rows, 128, 0, stream>>>(
+                normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+            gr_up_m1_i8_256cta_f16norm_kernel<<<ModelConfig::HIDDEN_SIZE / 8, 256, 0, stream>>>(
+                t_f16, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16);
+        } else {
+            gr_down_inject_m1_128t_kernel<<<down_rows, 128, 0, stream>>>(
+                normed_f16, gr.down, gr.inject, t_f16, out_post_f32);
+            gr_up_m1_f16_256cta_f16norm_kernel<<<ModelConfig::HIDDEN_SIZE / 8, 256, 0, stream>>>(
+                t_f16, gr.up, normed_f16, out_mixed_f16);
+        }
+    } else if (M <= max_mma_m) {
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int K_SPLITS = 16;
+#else
+        constexpr int K_SPLITS = 32;
+#endif
+        const int down_tiles = gr.has_inject ? 17 : 16;
+        const int down_rows  = gr.has_inject ? 260 : 256;
+        auto* partials = sb.alloc_typed<float>(static_cast<size_t>(K_SPLITS) * M * 260);
+        auto dispatch_m_i8 = [&]<int MCAP>() {
+            gr_down_inject_mma_i8_kernel<MCAP, K_SPLITS><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
+                normed_f16, gr.down_i8, gr.down_scale, gr.inject, partials, M);
+            gr_up_mma_i8_128cta_fused_kernel<MCAP, K_SPLITS><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+                nullptr, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16,
+                partials, gr.has_inject ? out_post_f32 : nullptr, M);
+        };
+        auto dispatch_m_f16 = [&]<int MF>() {
+            gr_down_inject_mma_kernel<MF, K_SPLITS><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
+                normed_f16, gr.down, gr.inject, partials);
+            gr_down_mma_epilogue_kernel<MF, K_SPLITS><<<MF, 260, 0, stream>>>(
+                partials, t_f16, out_post_f32, down_rows);
+            gr_up_mma_128cta_fused_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+                t_f16, gr.up, normed_f16, out_mixed_f16);
+        };
+        if (use_i8) {
+            switch (M) {
+                case 2: dispatch_m_i8.template operator()<2>(); break;
+                case 3: dispatch_m_i8.template operator()<3>(); break;
+                case 4: dispatch_m_i8.template operator()<4>(); break;
+                case 5: dispatch_m_i8.template operator()<5>(); break;
+                case 6: dispatch_m_i8.template operator()<6>(); break;
+                case 7: dispatch_m_i8.template operator()<7>(); break;
+                case 8: dispatch_m_i8.template operator()<8>(); break;
+                default:
+                    if (M <= 12) dispatch_m_i8.template operator()<12>();
+                    else         dispatch_m_i8.template operator()<16>();
+                    break;
+            }
+        } else {
+            switch (M) {
+                case 2: dispatch_m_f16.template operator()<2>(); break;
+                case 3: dispatch_m_f16.template operator()<3>(); break;
+                case 4: dispatch_m_f16.template operator()<4>(); break;
+                case 5: dispatch_m_f16.template operator()<5>(); break;
+                case 6: dispatch_m_f16.template operator()<6>(); break;
+                case 7: dispatch_m_f16.template operator()<7>(); break;
+                case 8: dispatch_m_f16.template operator()<8>(); break;
+                default: break;
+            }
+        }
+    } else {
+        cublasSetStream(cublas, stream);
+        float alpha = 1.0f, alpha_div4 = 0.25f, beta = 0.0f;
+        auto* up_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
+        constexpr int W_ELEMS = ModelConfig::HC_RANK * ModelConfig::HC_FLAT_DIM;
+        half* tmp_w_f16 = use_i8 ? sb.alloc_typed<half>(W_ELEMS) : nullptr;
+
+        const half* down_ptr = gr.down;
+        if (use_i8) {
+            constexpr int VEC8 = W_ELEMS / 8;
+            dequant_i8_grouped_to_f16_kernel<<<(VEC8 + 255) / 256, 256, 0, stream>>>(
+                gr.down_i8, gr.down_scale, tmp_w_f16, VEC8, ModelConfig::HIDDEN_SIZE / 8);
+            down_ptr = tmp_w_f16;
+        }
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HC_RANK, M, ModelConfig::HC_FLAT_DIM,
+                     &alpha_div4,
+                     down_ptr, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
+                     normed_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
+                     &beta,
+                     t_f16, CUDA_R_16F, ModelConfig::HC_RANK,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+        int n_t = M * ModelConfig::HC_RANK;
+        gr_silu_f16_inplace_kernel<<<(n_t + 255) / 256, 256, 0, stream>>>(t_f16, n_t);
+
+        const half* up_ptr = gr.up;
+        if (use_i8) {
+            constexpr int VEC8 = W_ELEMS / 8;
+            dequant_i8_grouped_to_f16_kernel<<<(VEC8 + 255) / 256, 256, 0, stream>>>(
+                gr.up_i8, gr.up_scale, tmp_w_f16, VEC8, ModelConfig::HC_RANK / 8);
+            up_ptr = tmp_w_f16;
+        }
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HC_FLAT_DIM, M, ModelConfig::HC_RANK,
+                     &alpha,
+                     up_ptr, CUDA_R_16F, ModelConfig::HC_RANK,
+                     t_f16, CUDA_R_16F, ModelConfig::HC_RANK,
+                     &beta,
+                     up_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+        int n_vec8 = M * (ModelConfig::HIDDEN_SIZE / 8);
+        gr_sigmoid_mean_vec4_f16_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(up_f16, normed_f16, out_mixed_f16, M);
+    }
+
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void test_fp8_e4m3_codec_kernel(
+    const float* __restrict__ in_f32,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_rt_f32,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i * 2 + 1 < n) {
+        const uint16_t p = f32x2_to_fp8_e4m3x2(in_f32[i * 2], in_f32[i * 2 + 1]);
+        out_fp8[i * 2]     = static_cast<uint8_t>(p & 0xFFu);
+        out_fp8[i * 2 + 1] = static_cast<uint8_t>(p >> 8);
+        const float2 rt = fp8_e4m3x2_to_f32x2(p);
+        out_rt_f32[i * 2]     = rt.x;
+        out_rt_f32[i * 2 + 1] = rt.y;
+    }
+}
+
+void test_launch_fp8_e4m3_codec_roundtrip(
+    const float* in_f32,
+    uint8_t* out_fp8,
+    float* out_rt_f32,
+    int n,
+    cudaStream_t stream)
+{
+    const int pairs = (n + 1) / 2;
+    test_fp8_e4m3_codec_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(in_f32, out_fp8, out_rt_f32, n);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void test_launch_gated_residual_mix_m1_mode(
+    bool use_dp4a,
+    float* streams_f32,
+    const GatedResidualWeights& gr,
+    const float* y_prev_f32,
+    const float* post_prev_f32,
+    half* out_mixed_f16,
+    float* out_post_f32,
+    void* scratch,
+    cudaStream_t stream)
+{
+    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    auto* normed_f16 = sb.alloc_typed<half>(ModelConfig::HC_FLAT_DIM);
+    auto* t_f16      = sb.alloc_typed<half>(ModelConfig::HC_RANK);
+    const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
+    dim3 grid_norm(1, ModelConfig::HC_MULT);
+    if (use_dp4a) {
+        auto* normed_i8 = sb.alloc_typed<int8_t>(ModelConfig::HC_FLAT_DIM);
+        auto* normed_sc = sb.alloc_typed<float>(ModelConfig::HC_MULT * HcFp8Streams::NUM_GROUPS);
+        gr_apply_and_rmsnorm_f32_dp4a_kernel<<<grid_norm, 256, 0, stream>>>(
+            streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+            normed_f16, normed_i8, normed_sc, 1);
+        gr_down_inject_m1_i8_dp4a_v128_kernel<<<down_rows, 128, 0, stream>>>(
+            normed_i8, normed_sc, normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+        gr_up_m1_i8_dp4a_128cta_v128_kernel<<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+            t_f16, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16);
+    } else {
+        auto* normed_f32 = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
+        gr_apply_and_rmsnorm_kernel<<<grid_norm, 256, 0, stream>>>(
+            streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1, normed_f32, normed_f16, 1);
+        gr_down_inject_m1_i8_128t_kernel<<<down_rows, 128, 0, stream>>>(
+            normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+        gr_up_m1_i8_512cta_1sync_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
+            t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

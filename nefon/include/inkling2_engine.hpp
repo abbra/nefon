@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena_allocator.cuh"
+#include "fixed_frame_kv.cuh"
 #include "inkling2_config.hpp"
 #include "inkling2_weights.cuh"
 #include "kvarn_kv.cuh"
@@ -25,6 +26,8 @@ struct Inkling2EngineOptions {
     size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
     bool int8_global_kv = true;             // Per-group-32 INT8 KV cache for the 18 global layers
     kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF; // Optional KVarN (K4V2/K4V4, G=128) global KV cache
+    bool fixed_frame_kv = false;            // Optional O(1) Fixed-Frame BF16 global KV compaction
+    hf::fixed_frame::FixedFrameConfig fixed_frame_cfg = hf::fixed_frame::FixedFrameConfig::inkling2_default();
     int max_batch_slots = 0;                // 0 = auto (4 on discrete GPU w/ INT8 global KV & >=8K ctx, else 1); 1..8 explicit
 };
 
@@ -82,17 +85,84 @@ public:
         int B,
         float* h_logits_out,
         int32_t* h_argmax_out = nullptr);
+    // Multi-slot batched speculative verification (num_groups <= MAX_BATCH_SLOTS,
+    // sum(group_lens) = total_M <= MAX_VERIFY_K). Caller MUST follow with commit_batch_verify().
+    void forward_batch_verify(
+        const int32_t* group_slots,
+        const int32_t* group_lens,
+        int num_groups,
+        const int32_t* h_tokens,
+        int total_M,
+        float* h_logits_out,
+        int32_t* h_argmax_out = nullptr);
+    void commit_batch_verify(
+        const int32_t* group_slots,
+        const int32_t* group_offs,
+        const int32_t* group_accepted,
+        int num_groups);
     bool int8_global_kv() const { return opts_.int8_global_kv; }
     kvarn::KVarNMode kvarn_mode() const { return opts_.kvarn_mode; }
+    bool is_fixed_frame() const { return use_fixed_frame_; }
+    const hf::fixed_frame::FixedFrameConfig& fixed_frame_config() const { return ff_cfg_; }
+    int64_t slot_logical_seq_len(int slot) const {
+        return (slot >= 0 && slot < max_batch_slots_) ? slot_cursors_[slot].logical_pos : 0;
+    }
+    int64_t slot_swa_seq_len(int slot) const {
+        return (slot >= 0 && slot < max_batch_slots_) ? slot_cursors_[slot].swa_pos : 0;
+    }
+    bool slot_is_compacted(int slot) const {
+        return (slot >= 0 && slot < max_batch_slots_) && slot_cursors_[slot].is_compacted();
+    }
+    uint64_t slot_compaction_count(int slot) const {
+        return (slot >= 0 && slot < max_batch_slots_) ? slot_compaction_count_[slot] : 0;
+    }
+    uint64_t total_compactions() const { return ff_total_compactions_; }
+    uint64_t total_evicted_tokens() const { return ff_total_evicted_tokens_; }
+    void compact_fixed_frame_slot(int slot, int min_needed_tokens = 1);
+    void rehydrate_fixed_frame_band(
+        int slot,
+        const int32_t* h_tokens,
+        int count,
+        int offset_in_band = 0,
+        bool mask_tail = true);
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
     const Inkling2Config& config() const { return weights_.cfg; }
 
     static constexpr int NUM_PREFIX_SNAPS = 2;
     void save_prefix_snapshot(int slot);
-    void restore_prefix_snapshot(int slot);
+    bool restore_prefix_snapshot(int slot);
+
+    // Compact Host-RAM per-slot snapshot for instant LRU prefix switching & multi-slot reuse.
+    // Captures only active SWA window tokens (min(kv_len, sliding_window_size + 1)), active global KV,
+    // optional slot-0 PHOTON kv_logit_bias, and the 4 ShortConv states for `slot`.
+    struct SlotHostSnapshot {
+        std::vector<int32_t> raw_tokens;
+        int kv_len = 0;
+        int64_t logical_len = 0;
+        int64_t swa_len = 0;
+        bool has_photon_bias = false;
+        bool is_fixed_frame = false;
+        std::vector<uint8_t> data;
+    };
+    bool capture_slot_snapshot(
+        int slot,
+        const std::vector<int32_t>& raw_tokens,
+        bool has_photon_bias,
+        SlotHostSnapshot& out);
+    bool restore_slot_snapshot(int slot, const SlotHostSnapshot& snap);
 
     // Disk-backed session persistence (--session-resume): saves/restores active KV cache,
     // ShortConv states, kv_logit_bias, prefix snapshots, and token histories atomically.
+    struct SessionBlob {
+        std::vector<uint8_t> bytes;
+        std::vector<int32_t> cached_tokens;
+        int cur_pos = 0;
+    };
+    bool capture_session_blob(
+        const std::vector<int32_t>& cached_tokens,
+        const std::vector<int32_t> snap_tokens[NUM_PREFIX_SNAPS],
+        SessionBlob& out);
+    static bool write_session_blob_file(const std::string& path, const SessionBlob& blob);
     bool save_session(
         const std::string& path,
         const std::vector<int32_t>& cached_tokens,
@@ -117,7 +187,9 @@ public:
 
     // Register a callback invoked after each chunk with (d_taps[4], start_pos, num_tokens).
     using TapCallback = std::function<void(float* const taps[4], int start_pos, int num_tokens)>;
+    using SlotTapCallback = std::function<void(int slot, float* const taps[4], int start_pos, int num_tokens)>;
     void set_tap_callback(TapCallback cb) { tap_cb_ = std::move(cb); }
+    void set_slot_tap_callback(SlotTapCallback cb) { slot_tap_cb_ = std::move(cb); }
     void enable_tap_capture(bool en) { capture_taps_ = en; }
 
 private:
@@ -157,7 +229,14 @@ private:
         float* mlp_conv_hist   = nullptr;      // [MAX_VERIFY_K, H]
     };
 
-    void forward_chunk(const int32_t* h_tokens, int num_tokens, bool compute_last_logits, bool verify_all_logits = false);
+    void forward_chunk(
+        const int32_t* h_tokens,
+        int num_tokens,
+        bool compute_last_logits,
+        bool verify_all_logits = false,
+        bool rehydrate_mode = false,
+        int rehydrate_global_start = 0,
+        int rehydrate_swa_start = 0);
     void run_layer(
         int logical_idx,
         int num_tokens,
@@ -168,11 +247,16 @@ private:
         int& num_blocks,
         const __nv_bfloat16* d_messages,  // nullable [4, T, H] BF16 (q, k, v, mlp)
         bool record_conv_hist = false,
-        bool batch_decode = false);
+        bool batch_decode = false,
+        int batch_verify_groups = 0,
+        int swa_start_pos = -1,
+        const int32_t* d_swa_pos = nullptr,
+        const int32_t* d_batch_swa_pos = nullptr);
 
     void run_decode_step_body();
     void run_verify_step_body(int K);
     void run_batch_decode_step_body(int B);
+    void run_batch_verify_step_body(int num_groups, int total_M);
 
     void apply_message_gate_norm(
         const MessageGateWeights& gw,
@@ -232,27 +316,57 @@ private:
     cudaGraphExec_t verify_graph_execs_[MAX_VERIFY_K + 1] = {};
     cudaGraph_t batch_graphs_[MAX_BATCH_SLOTS + 1] = {};
     cudaGraphExec_t batch_graph_execs_[MAX_BATCH_SLOTS + 1] = {};
+    cudaGraph_t batch_verify_graphs_[MAX_BATCH_SLOTS + 1][MAX_VERIFY_K + 1] = {};
+    cudaGraphExec_t batch_verify_graph_execs_[MAX_BATCH_SLOTS + 1][MAX_VERIFY_K + 1] = {};
     int max_batch_slots_ = 1;
     int slot_kv_cap_ = 0;
     int slot_pos_[MAX_BATCH_SLOTS] = {};
+    int batch_verify_saved_pos_[MAX_BATCH_SLOTS] = {};
+    int64_t batch_verify_saved_swa_pos_[MAX_BATCH_SLOTS] = {};
+    int64_t batch_verify_saved_logical_pos_[MAX_BATCH_SLOTS] = {};
     int active_prefill_slot_ = 0;
-    int32_t* d_batch_slot_ids_ = nullptr; // [MAX_BATCH_SLOTS]
-    int32_t* d_batch_pos_      = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_batch_slot_ids_ = nullptr; // [max(MAX_BATCH_SLOTS, MAX_VERIFY_K)]
+    int32_t* d_batch_pos_      = nullptr; // [max(MAX_BATCH_SLOTS, MAX_VERIFY_K)]
+    int32_t* d_batch_swa_pos_  = nullptr; // [max(MAX_BATCH_SLOTS, MAX_VERIFY_K)]
+    int32_t* d_group_slots_    = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_group_offs_     = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_group_lens_     = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_group_acc_      = nullptr; // [MAX_BATCH_SLOTS]
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
+    int64_t verify_saved_swa_pos_ = 0;
+    int64_t verify_saved_logical_pos_ = 0;
     int verify_k_ = 0;
     int verify_branch_b_spec_ = 0;
+
+    // Fixed-Frame global KV state (BF16 contiguous across all 18 global layers)
+    bool use_fixed_frame_ = false;
+    hf::fixed_frame::FixedFrameConfig ff_cfg_{};
+    int n_global_layers_ = 0;
+    size_t ff_layer_stride_tokens_ = 0;
+    __nv_bfloat16* d_ff_global_k_ = nullptr; // [n_global_layers, max_batch_slots * frame_cap, H_kv, D]
+    __nv_bfloat16* d_ff_global_v_ = nullptr; // [n_global_layers, max_batch_slots * frame_cap, H_kv, D]
+    float* d_ff_gist_mass_        = nullptr; // [max_batch_slots, n_global_layers * H_kv, gist_cap]
+    hf::fixed_frame::FixedFrameCursors slot_cursors_[MAX_BATCH_SLOTS];
+    uint64_t slot_compaction_count_[MAX_BATCH_SLOTS] = {};
+    uint64_t ff_total_compactions_ = 0;
+    uint64_t ff_total_evicted_tokens_ = 0;
 
     struct PrefixSnapshot {
         uint8_t* buf = nullptr;
         size_t bytes = 0;
         int pos = -1;
+        int64_t logical_pos = 0;
+        int64_t swa_pos = 0;
+        int photon_compressed_end = 0;
+        uint64_t compaction_count = 0;
     };
     PrefixSnapshot prefix_snaps_[NUM_PREFIX_SNAPS];
 
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]
-    int32_t* d_cur_pos_         = nullptr; // [1] device scalar for HIP graph decode
+    int32_t* d_cur_pos_         = nullptr; // [1] device scalar for HIP graph decode (global phys_pos)
+    int32_t* d_swa_pos_         = nullptr; // [1] device scalar for HIP graph decode (monotonic swa_pos)
     int32_t* d_branch_b_spec_   = nullptr; // [1] device scalar: branch_b | (fork_d << 8) for tree verify
     float* d_hidden_                  = nullptr; // [T, H] FP32
     __nv_bfloat16* d_block_states_    = nullptr; // [MAX_BLOCKS, T, H] BF16
@@ -279,7 +393,7 @@ private:
     __nv_bfloat16* d_rel_log_   = nullptr; // [T, H_q * rel_extent]
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
-    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, attn_max_splits_, 130] Split-KV decode scratch
+    float* d_attn_split_        = nullptr; // [max(MAX_VERIFY_K, 16), H_q, attn_max_splits_, 130] Split-KV scratch
     int attn_max_splits_        = 8;
     int32_t* d_sparse_blocks_   = nullptr; // [H_kv, 128] Quest sparse selected block indices
     bool sparse_global_kv_      = true;    // Quest Min-Max sparse block attention for global INT8 layers
@@ -322,6 +436,7 @@ private:
     float* d_taps_[4]           = {nullptr, nullptr, nullptr, nullptr};
     bool capture_taps_          = false;
     TapCallback tap_cb_;
+    SlotTapCallback slot_tap_cb_;
 };
 
 } // namespace inkling2

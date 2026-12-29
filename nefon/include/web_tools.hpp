@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -28,9 +29,16 @@
 #endif
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
-#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#include <netinet/in.h>
 #endif
 
 #include <httplib.h>
@@ -827,13 +835,242 @@ inline HttpFetchResult http_get_url(const std::string& url, size_t max_bytes = (
 #endif
 }
 
-// Mount POST /api/tools/web_fetch and POST /api/tools/web_search on the given server.
-inline void register_web_tool_routes(httplib::Server& svr, bool web_fetch_enabled = false, bool web_search_enabled = false) {
+inline bool run_ext_tool_process(
+    const std::vector<std::string>& argv,
+    std::string_view stdin_data,
+    int timeout_ms,
+    std::string& stdout_out,
+    std::string& err_out)
+{
+#if defined(_WIN32)
+    (void)argv; (void)stdin_data; (void)timeout_ms; (void)stdout_out;
+    err_out = "External tools subprocess not supported on Windows";
+    return false;
+#else
+    stdout_out.clear();
+    err_out.clear();
+    if (argv.empty() || argv[0].empty()) {
+        err_out = "Empty external tool command";
+        return false;
+    }
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
+        if (in_pipe[0] >= 0) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
+        err_out = "pipe() failed";
+        return false;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_pipe[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, in_pipe[0]);
+    posix_spawn_file_actions_addclose(&fa, in_pipe[1]);
+    posix_spawn_file_actions_addclose(&fa, out_pipe[0]);
+    posix_spawn_file_actions_addclose(&fa, out_pipe[1]);
+
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+    cargv.push_back(nullptr);
+
+    pid_t pid = -1;
+    const int rc = ::posix_spawnp(&pid, argv[0].c_str(), &fa, nullptr, cargv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+
+    if (rc != 0) {
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        err_out = std::string("posix_spawnp failed: ") + std::strerror(rc);
+        return false;
+    }
+
+    if (stdin_data.empty()) {
+        ::close(in_pipe[1]);
+        in_pipe[1] = -1;
+    } else {
+        ::fcntl(in_pipe[1], F_SETFL, O_NONBLOCK);
+    }
+    ::fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    const auto t_start = std::chrono::steady_clock::now();
+    constexpr size_t kMaxOut = 512u << 10;
+    size_t woff = 0;
+    char buf[4096];
+    bool eof = false;
+    while (!eof) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_start).count();
+        const int rem = timeout_ms - static_cast<int>(elapsed);
+        if (rem <= 0) {
+            if (in_pipe[1] >= 0) ::close(in_pipe[1]);
+            ::kill(pid, SIGKILL);
+            ::close(out_pipe[0]);
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+            err_out = "External tool timed out";
+            return false;
+        }
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds++] = {out_pipe[0], POLLIN, 0};
+        if (in_pipe[1] >= 0) pfds[nfds++] = {in_pipe[1], POLLOUT, 0};
+        const int pr = ::poll(pfds, nfds, std::min(rem, 500));
+        if (pr > 0) {
+            if (in_pipe[1] >= 0 && nfds > 1 && (pfds[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
+                while (woff < stdin_data.size()) {
+                    ssize_t w = ::write(in_pipe[1], stdin_data.data() + woff, stdin_data.size() - woff);
+                    if (w > 0) {
+                        woff += static_cast<size_t>(w);
+                    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        break;
+                    } else {
+                        woff = stdin_data.size();
+                        break;
+                    }
+                }
+                if (woff >= stdin_data.size()) {
+                    ::close(in_pipe[1]);
+                    in_pipe[1] = -1;
+                }
+            }
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                for (;;) {
+                    ssize_t r = ::read(out_pipe[0], buf, sizeof(buf));
+                    if (r > 0) {
+                        const size_t take = std::min(static_cast<size_t>(r), kMaxOut - stdout_out.size());
+                        if (take > 0) stdout_out.append(buf, take);
+                        if (stdout_out.size() >= kMaxOut) { eof = true; break; }
+                    } else if (r == 0) {
+                        eof = true;
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (in_pipe[1] >= 0) ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        err_out = "External tool exited with non-zero status";
+        return false;
+    }
+    return true;
+#endif
+}
+
+// Mount POST /api/tools/web_fetch, POST /api/tools/web_search, and /api/tools/ext on the given server.
+inline void register_web_tool_routes(
+    httplib::Server& svr,
+    bool web_fetch_enabled = false,
+    bool web_search_enabled = false,
+    const std::string& ext_tools_path = "")
+{
 #if defined(NEFON_HAS_CURL)
     if (web_fetch_enabled || web_search_enabled) {
         ensure_curl_global_init();
     }
 #endif
+    auto ext_tools_list = std::make_shared<nlohmann::json>(nlohmann::json::array());
+    auto ext_tool_names = std::make_shared<std::unordered_set<std::string>>();
+    if (!ext_tools_path.empty()) {
+        std::string list_out, list_err;
+        if (run_ext_tool_process({ext_tools_path, "--list"}, "", 5000, list_out, list_err)) {
+            try {
+                nlohmann::json parsed = nlohmann::json::parse(list_out);
+                nlohmann::json arr = parsed.is_array()
+                    ? parsed
+                    : (parsed.is_object() && parsed.contains("tools") && parsed["tools"].is_array()
+                        ? parsed["tools"]
+                        : nlohmann::json::array());
+                for (const auto& t : arr) {
+                    if (!t.is_object()) continue;
+                    std::string tname;
+                    if (t.contains("function") && t["function"].is_object()) {
+                        tname = t["function"].value("name", "");
+                        if (!tname.empty()) {
+                            ext_tools_list->push_back(t);
+                            ext_tool_names->insert(tname);
+                        }
+                    } else if (t.contains("name") && t["name"].is_string()) {
+                        tname = t["name"].get<std::string>();
+                        if (!tname.empty()) {
+                            ext_tools_list->push_back({
+                                {"type", "function"},
+                                {"function", {
+                                    {"name", tname},
+                                    {"description", t.value("description", "")},
+                                    {"parameters", t.value("parameters", nlohmann::json({{"type", "object"}, {"properties", nlohmann::json::object()}}))}
+                                }}
+                            });
+                            ext_tool_names->insert(tname);
+                        }
+                    }
+                }
+                std::fprintf(stderr, "[WebTools] Loaded %zu external tool(s) from %s\n",
+                             ext_tools_list->size(), ext_tools_path.c_str());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[WebTools] Failed to parse --list JSON from %s: %s\n",
+                             ext_tools_path.c_str(), e.what());
+            }
+        } else {
+            std::fprintf(stderr, "[WebTools] Failed to run %s --list: %s\n",
+                         ext_tools_path.c_str(), list_err.c_str());
+        }
+    }
+
+    svr.Get("/api/tools/ext", [ext_tools_list](const httplib::Request&, httplib::Response& res) {
+        res.set_content(nlohmann::json({
+            {"ok", true},
+            {"tools", *ext_tools_list}
+        }).dump(), "application/json");
+    });
+
+    svr.Post("/api/tools/ext", [ext_tools_path, ext_tool_names](const httplib::Request& req, httplib::Response& res) {
+        if (ext_tools_path.empty()) {
+            res.status = 403;
+            res.set_content(nlohmann::json({{"ok", false}, {"error", "No --ext-tools provider configured"}}).dump(), "application/json");
+            return;
+        }
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"ok", false}, {"error", "Invalid JSON"}}).dump(), "application/json");
+            return;
+        }
+        const std::string name = body.value("name", "");
+        if (name.empty() || ext_tool_names->find(name) == ext_tool_names->end()) {
+            res.status = 404;
+            res.set_content(nlohmann::json({{"ok", false}, {"error", "Unknown external tool: " + name}}).dump(), "application/json");
+            return;
+        }
+        const nlohmann::json args = body.value("arguments", nlohmann::json::object());
+        std::string out_s, err_s;
+        if (!run_ext_tool_process({ext_tools_path, "--call", name}, args.dump(), 15000, out_s, err_s)) {
+            res.set_content(nlohmann::json({{"ok", false}, {"name", name}, {"error", err_s}}).dump(), "application/json");
+            return;
+        }
+        nlohmann::json result_val;
+        try {
+            result_val = nlohmann::json::parse(out_s);
+        } catch (...) {
+            result_val = out_s;
+        }
+        res.set_content(nlohmann::json({
+            {"ok", true},
+            {"name", name},
+            {"result", result_val}
+        }).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
+    });
     svr.Post("/api/tools/web_fetch", [web_fetch_enabled](const httplib::Request& req, httplib::Response& res) {
         if (!web_fetch_enabled) {
             res.status = 403;
@@ -853,9 +1090,16 @@ inline void register_web_tool_routes(httplib::Server& svr, bool web_fetch_enable
         }
         const std::string url = body.value("url", "");
         size_t max_chars = 12000;
-        if (body.contains("max_chars") && body["max_chars"].is_number_integer()) {
-            int mc = body["max_chars"].get<int>();
-            max_chars = static_cast<size_t>(std::clamp(mc, 500, 32000));
+        if (body.contains("max_chars")) {
+            int mc = 0;
+            if (body["max_chars"].is_number_integer()) {
+                mc = body["max_chars"].get<int>();
+            } else if (body["max_chars"].is_string()) {
+                try { mc = std::stoi(body["max_chars"].get<std::string>()); } catch (...) { mc = 0; }
+            }
+            if (mc > 0) {
+                max_chars = static_cast<size_t>(std::clamp(mc, 500, 65536));
+            }
         }
 
         auto fetched = http_get_url(url);
@@ -922,6 +1166,16 @@ inline void register_web_tool_routes(httplib::Server& svr, bool web_fetch_enable
                 {"ok", false},
                 {"query", query},
                 {"error", fetched.error}
+            }).dump(), "application/json");
+            return;
+        }
+        if (fetched.status_code == 202 ||
+            fetched.body.find("anomaly-modal") != std::string::npos ||
+            fetched.body.find("challenge-form") != std::string::npos) {
+            res.set_content(nlohmann::json({
+                {"ok", false},
+                {"query", query},
+                {"error", "Search blocked by DuckDuckGo anti-bot challenge (HTTP " + std::to_string(fetched.status_code) + ")"}
             }).dump(), "application/json");
             return;
         }
