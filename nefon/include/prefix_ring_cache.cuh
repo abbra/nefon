@@ -202,7 +202,8 @@ public:
         bool skip_state_copy = false,
         Tier2ColdKvPool* tier2 = nullptr,
         int tok_base_offset = 0,
-        int kv_slot_id = 0
+        int kv_slot_id = 0,
+        bool skip_kv_copy = false
     ) const;
 
     // KV chunks (L2 DRAM or L3) served by the last restore_prefix() call.

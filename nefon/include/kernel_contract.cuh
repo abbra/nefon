@@ -616,7 +616,9 @@ void launch_qsa_kvarn_write_and_flush(
     const int32_t* d_batch_kv_base = nullptr,
     int slot_kv_cap = 0,
     size_t slot_sink_stride = 0,
-    size_t slot_tail_stride = 0
+    size_t slot_tail_stride = 0,
+    const int32_t* const* d_batch_page_table_ptrs = nullptr,
+    const int32_t* d_prefill_page_table = nullptr
 );
 
 // Host-callable Split-KV QSA KVarN attention (used by parity tests; no cross-TU __global__ launch).
@@ -671,10 +673,12 @@ void launch_qsa_lora_o_add(
 
 struct QsaBatchDesc {
     const int32_t* d_past_len = nullptr;     // [M] logical pos before this token
-    const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (multiple of 256)
+    const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (fallback when page tables unused)
     half* const*   d_idx_raw_ptrs = nullptr; // [M] per-request base ptrs to [10][4][128] FP16
     int            slot_kv_cap = 0;          // per-slot token capacity (multiple of 256)
     const int32_t* d_slot_ids = nullptr;     // [M] batch slot index 0..max_batch_slots-1 (for KVarN sink/tail)
+    const int32_t* const* d_page_table_ptrs = nullptr; // [M] optional ptr to [max_pages] physical 256-tok page IDs (Issue #35 CoW)
+    int            max_pages = 0;            // entries per slot page table (max logical tokens = max_pages * 256)
 };
 
 void launch_qsa_forward(
@@ -699,8 +703,32 @@ void launch_qsa_forward(
     half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
     int hoist_wht_override = -1,                  // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
     int kv_slot_id = 0,                           // optional slot index 0..max_batch_slots-1 for single-slot prefill KVarN sink/tail
-    int idx_reuse_mode = 0                        // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
+    int idx_reuse_mode = 0,                       // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
+    const int32_t* d_prefill_page_table = nullptr // optional [max_pages] physical 256-tok page map for CoW prefill_slot
 );
+
+// Copy leading `n_tokens` (1..256) of physical page `src_page` into `dst_page` across all 10 QSA layers
+// (INT8 K/V + scales + FP16/INT8 indexer pool, or KVarN 128-tok tiles) for CoW partial tail page privatization.
+void launch_qsa_copy_kv_page_partial(
+    QsaPagedKvCache& kv,
+    int dst_page,
+    int src_page,
+    int n_tokens,
+    cudaStream_t stream
+);
+
+// Copy per-slot KVarN sink [10, 128, 2, 256] and tail [10, 256, 2, 256] FP16 buffers from parent to child slot.
+void launch_qsa_copy_kvarn_slot_buffers(
+    QsaPagedKvCache& kv,
+    int dst_slot,
+    int src_slot,
+    cudaStream_t stream
+);
+
+// Issue #35 GPU parity test hook (defined in csrc/attention/qsa_paged_int8.cu):
+// Verifies paged-table QSA KV store, indexer pool update, batch indexer scoring, dense/sparse
+// batch attention, and partial-page CoW copy against contiguous single-stream reference.
+int test_qsa_paged_cow_gpu_parity();
 
 // ---------------------------------------------------------------------------
 // NEFON_QSA_IDX_INT8 test hooks (defined in csrc/attention/qsa_paged_int8.cu).

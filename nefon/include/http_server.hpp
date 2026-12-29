@@ -141,6 +141,7 @@ private:
         std::atomic<uint64_t> prompt_tokens{0}, output_tokens{0}, reasoning_tokens{0};
         std::atomic<uint64_t> prefill_us{0}, decode_us{0}, decode_tokens{0};
         std::atomic<uint64_t> spec_steps{0}, spec_accepted{0}, m1_steps{0}, think_forced{0};
+        std::atomic<uint64_t> cow_forks{0}, cow_shared_tokens{0};
     } stats_;
     std::mutex finish_mtx_;
     std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason

@@ -847,8 +847,19 @@ struct OpenAiHttpServer::BatchScheduler {
             if (!a.was_batched && a.spec.m1_seeded) {
                 owner.calibrated_m1_ms_[a.spec_bucket] = a.spec.m1_ms_per_tok;
             }
+            owner.engine_.release_slot_pages(a.slot);
             slot_used[static_cast<size_t>(a.slot)] = false;
             active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
+        };
+
+        auto shared_prefix_len = [](const std::vector<int64_t>& a, const std::vector<int64_t>& b) -> int {
+            const size_t lim = std::min(a.size(), b.size());
+            if (lim <= 1) return 0;
+            // Strictly leave at least 1 trailing token in both prompts so every job computes its own logits!
+            const size_t max_l = lim - 1;
+            size_t i = 0;
+            while (i < max_l && a[i] == b[i]) ++i;
+            return static_cast<int>(i);
         };
 
         for (;;) {
@@ -878,6 +889,172 @@ struct OpenAiHttpServer::BatchScheduler {
                 // 2. Admit pending jobs into free slots (stop admitting once an exclusive waiter arrives)
                 while (static_cast<int>(active.size()) < max_slots) {
                     if (owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
+
+                    // 2a. Issue #35 Shared-Prefix CoW Micro-Batch Admission:
+                    //     When >= 2 pending jobs share a prefix >= 256 tokens (same tenant_salt),
+                    //     prefill the common prefix ONCE on parent_slot and instant-fork via CoW
+                    //     (zero-copy refcounted 256-tok KV pages + <0.2ms D2D GDN state copy)!
+                    if (owner.engine_.cow_paged_kv_enabled() &&
+                        static_cast<int>(active.size()) + 2 <= max_slots) {
+                        const int avail_slots = max_slots - static_cast<int>(active.size());
+                        std::vector<std::shared_ptr<BatchJob>> cow_group;
+                        int group_lcp = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            while (!pending.empty() && pending.front()->cancel.load(std::memory_order_acquire)) {
+                                finish_job(pending.front(), false);
+                                pending.pop_front();
+                            }
+                            if (pending.size() >= 2) {
+                                const auto& anchor = pending.front();
+                                int lcp = static_cast<int>(anchor->prompt_ids.size()) - 1;
+                                std::vector<size_t> matched_idx;
+                                matched_idx.push_back(0);
+                                for (size_t i = 1; i < pending.size() && static_cast<int>(matched_idx.size()) < avail_slots; ++i) {
+                                    const auto& cand = pending[i];
+                                    if (cand->cancel.load(std::memory_order_acquire)) continue;
+                                    if (cand->tenant_salt != anchor->tenant_salt) continue;
+                                    const int cur_lcp = std::min(lcp, shared_prefix_len(anchor->prompt_ids, cand->prompt_ids));
+                                    if (cur_lcp >= CowPagePool::PAGE_SIZE &&
+                                        static_cast<int>(cand->prompt_ids.size()) <= slot_cap) {
+                                        lcp = cur_lcp;
+                                        matched_idx.push_back(i);
+                                    }
+                                }
+                                if (matched_idx.size() >= 2 && lcp >= CowPagePool::PAGE_SIZE &&
+                                    static_cast<int>(anchor->prompt_ids.size()) <= slot_cap) {
+                                    group_lcp = lcp;
+                                    cow_group.reserve(matched_idx.size());
+                                    for (size_t idx : matched_idx) cow_group.push_back(pending[idx]);
+                                    for (size_t k = matched_idx.size(); k-- > 0;) {
+                                        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(matched_idx[k]));
+                                    }
+                                }
+                            }
+                        }
+                        if (cow_group.size() >= 2 && group_lcp >= CowPagePool::PAGE_SIZE) {
+                            const int G = static_cast<int>(cow_group.size());
+                            std::vector<int> g_slots;
+                            g_slots.reserve(static_cast<size_t>(G));
+                            for (int k = 0; k < G; ++k) {
+                                int fs = pick_free_slot();
+                                if (fs < 0) break;
+                                slot_used[static_cast<size_t>(fs)] = true;
+                                g_slots.push_back(fs);
+                            }
+                            if (static_cast<int>(g_slots.size()) == G) {
+                                auto tp0 = std::chrono::steady_clock::now();
+                                const int parent_slot = g_slots[0];
+                                auto& pjob = cow_group[0];
+                                try {
+                                    CancelScope cancel(owner.engine_, [pjob]() {
+                                        return pjob->cancel.load(std::memory_order_acquire);
+                                    });
+                                    Hash128 p_hash{};
+                                    int restored = 0;
+                                    for (auto& act : active) {
+                                        if (act.job->tenant_salt != pjob->tenant_salt) continue;
+                                        const int alcp = shared_prefix_len(act.job->prompt_ids, pjob->prompt_ids);
+                                        const int act_len = owner.engine_.slot_seq_len(act.slot);
+                                        const int eff_lcp = std::min({alcp, group_lcp, act_len});
+                                        if (eff_lcp >= PrefixRingCache::BLOCK_TOKENS) {
+                                            int fk = owner.engine_.fork_slot_cow_from_ring_prefix(
+                                                act.slot, parent_slot, pjob->prompt_ids.data(), eff_lcp,
+                                                pjob->system_prefix_len, pjob->tenant_salt, p_hash);
+                                            if (fk > 0) {
+                                                restored = fk;
+                                                act.was_batched = true;
+                                                owner.stats_.cow_forks.fetch_add(1, std::memory_order_relaxed);
+                                                owner.stats_.cow_shared_tokens.fetch_add(static_cast<uint64_t>(fk), std::memory_order_relaxed);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (restored == 0) {
+                                        restored = owner.engine_.begin_slot_prefill_with_prefix_cache(
+                                            parent_slot, pjob->prompt_ids.data(),
+                                            group_lcp + 1, pjob->system_prefix_len, pjob->tenant_salt, p_hash);
+                                        if (restored > group_lcp) {
+                                            restored = 0;
+                                            owner.engine_.reset_slot(parent_slot);
+                                            p_hash = Hash128{};
+                                        }
+                                    }
+                                    int pos = restored;
+                                    while (pos < group_lcp) {
+                                        const int next_bdy = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
+                                        const int end_p = std::min(group_lcp, next_bdy);
+                                        owner.engine_.advance_slot_prefill_chunk(
+                                            parent_slot, pjob->prompt_ids.data(), pos, end_p - pos,
+                                            static_cast<int>(pjob->prompt_ids.size()), /*compute_logits=*/false,
+                                            pjob->system_prefix_len, pjob->tenant_salt, p_hash);
+                                        pos = end_p;
+                                    }
+                                    ActiveSlot pas;
+                                    pas.slot            = parent_slot;
+                                    pas.job             = pjob;
+                                    pas.prefilling      = true;
+                                    pas.prefill_offset  = group_lcp;
+                                    pas.restored_tokens = restored;
+                                    pas.cur_hash        = p_hash;
+                                    pas.t_prefill_start = tp0;
+                                    pas.was_batched     = true;
+                                    active.push_back(std::move(pas));
+
+                                    for (int k = 1; k < G; ++k) {
+                                        const int cs = g_slots[static_cast<size_t>(k)];
+                                        auto& cjob = cow_group[static_cast<size_t>(k)];
+                                        int forked = owner.engine_.fork_slot_cow(parent_slot, cs);
+                                        Hash128 c_hash = p_hash;
+                                        if (forked > 0) {
+                                            owner.stats_.cow_forks.fetch_add(1, std::memory_order_relaxed);
+                                            owner.stats_.cow_shared_tokens.fetch_add(static_cast<uint64_t>(forked), std::memory_order_relaxed);
+                                        } else {
+                                            c_hash = Hash128{};
+                                            forked = owner.engine_.begin_slot_prefill_with_prefix_cache(
+                                                cs, cjob->prompt_ids.data(),
+                                                static_cast<int>(cjob->prompt_ids.size()),
+                                                cjob->system_prefix_len, cjob->tenant_salt, c_hash);
+                                        }
+                                        ActiveSlot cas;
+                                        cas.slot            = cs;
+                                        cas.job             = cjob;
+                                        cas.prefilling      = true;
+                                        cas.prefill_offset  = forked;
+                                        cas.restored_tokens = forked;
+                                        cas.cur_hash        = c_hash;
+                                        cas.t_prefill_start = tp0;
+                                        cas.was_batched     = true;
+                                        active.push_back(std::move(cas));
+                                    }
+                                    continue;
+                                } catch (const RequestCancelled&) {
+                                    for (int k = 0; k < G; ++k) {
+                                        owner.engine_.release_slot_pages(g_slots[static_cast<size_t>(k)]);
+                                        slot_used[static_cast<size_t>(g_slots[static_cast<size_t>(k)])] = false;
+                                    }
+                                    finish_job(pjob, true);
+                                    std::lock_guard<std::mutex> lk(mtx);
+                                    for (int k = G - 1; k >= 1; --k) pending.push_front(std::move(cow_group[static_cast<size_t>(k)]));
+                                    continue;
+                                } catch (const std::exception& e) {
+                                    for (int k = 0; k < G; ++k) {
+                                        owner.engine_.release_slot_pages(g_slots[static_cast<size_t>(k)]);
+                                        slot_used[static_cast<size_t>(g_slots[static_cast<size_t>(k)])] = false;
+                                    }
+                                    finish_job(pjob, false, e.what());
+                                    std::lock_guard<std::mutex> lk(mtx);
+                                    for (int k = G - 1; k >= 1; --k) pending.push_front(std::move(cow_group[static_cast<size_t>(k)]));
+                                    continue;
+                                }
+                            } else {
+                                for (int fs : g_slots) slot_used[static_cast<size_t>(fs)] = false;
+                                std::lock_guard<std::mutex> lk(mtx);
+                                for (int k = G - 1; k >= 0; --k) pending.push_front(std::move(cow_group[static_cast<size_t>(k)]));
+                            }
+                        }
+                    }
+
                     std::shared_ptr<BatchJob> next_job;
                     bool more_pending = false;
                     {
@@ -947,6 +1124,7 @@ struct OpenAiHttpServer::BatchScheduler {
                                 next_job->cv.notify_all();
                             }
                             if (stop_now) {
+                                owner.engine_.release_slot_pages(s);
                                 slot_used[static_cast<size_t>(s)] = false;
                             } else {
                                 ActiveSlot as;
@@ -964,15 +1142,57 @@ struct OpenAiHttpServer::BatchScheduler {
                                 active.push_back(std::move(as));
                             }
                         } else {
-                            // Concurrent arrival: non-blocking PrefixRingCache restore only;
-                            // chunked prefill advances below interleaved with active decode.
+                            // Concurrent arrival: try zero-copy CoW fork from an active slot sharing >= 2048 prefix
+                            // first, then fall back to non-blocking PrefixRingCache restore.
                             Hash128 cur_hash{};
-                            int restored = owner.engine_.begin_slot_prefill_with_prefix_cache(
-                                s, next_job->prompt_ids.data(),
-                                static_cast<int>(next_job->prompt_ids.size()),
-                                next_job->system_prefix_len,
-                                next_job->tenant_salt,
-                                cur_hash);
+                            int restored = 0;
+                            if (owner.engine_.cow_paged_kv_enabled() && !active.empty()) {
+                                int best_act_idx = -1;
+                                int best_lcp = 0;
+                                for (size_t ai = 0; ai < active.size(); ++ai) {
+                                    const auto& act = active[ai];
+                                    if (act.slot == s || act.job->tenant_salt != next_job->tenant_salt) continue;
+                                    const int lcp = shared_prefix_len(act.job->prompt_ids, next_job->prompt_ids);
+                                    const int act_len = owner.engine_.slot_seq_len(act.slot);
+                                    const int eff = std::min(lcp, act_len);
+                                    if (eff > best_lcp) {
+                                        best_lcp = eff;
+                                        best_act_idx = static_cast<int>(ai);
+                                    }
+                                }
+                                if (best_act_idx >= 0) {
+                                    auto& act = active[static_cast<size_t>(best_act_idx)];
+                                    const int act_len = owner.engine_.slot_seq_len(act.slot);
+                                    if (best_lcp == act_len && best_lcp >= CowPagePool::PAGE_SIZE && act.prefilling) {
+                                        int fk = owner.engine_.fork_slot_cow(act.slot, s);
+                                        if (fk > 0) {
+                                            restored = fk;
+                                            cur_hash = act.cur_hash;
+                                            act.was_batched = true;
+                                            owner.stats_.cow_forks.fetch_add(1, std::memory_order_relaxed);
+                                            owner.stats_.cow_shared_tokens.fetch_add(static_cast<uint64_t>(fk), std::memory_order_relaxed);
+                                        }
+                                    } else if (best_lcp >= PrefixRingCache::BLOCK_TOKENS) {
+                                        int fk = owner.engine_.fork_slot_cow_from_ring_prefix(
+                                            act.slot, s, next_job->prompt_ids.data(), best_lcp,
+                                            next_job->system_prefix_len, next_job->tenant_salt, cur_hash);
+                                        if (fk > 0) {
+                                            restored = fk;
+                                            act.was_batched = true;
+                                            owner.stats_.cow_forks.fetch_add(1, std::memory_order_relaxed);
+                                            owner.stats_.cow_shared_tokens.fetch_add(static_cast<uint64_t>(fk), std::memory_order_relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            if (restored == 0) {
+                                restored = owner.engine_.begin_slot_prefill_with_prefix_cache(
+                                    s, next_job->prompt_ids.data(),
+                                    static_cast<int>(next_job->prompt_ids.size()),
+                                    next_job->system_prefix_len,
+                                    next_job->tenant_salt,
+                                    cur_hash);
+                            }
                             ActiveSlot as;
                             as.slot = s;
                             as.job = std::move(next_job);
@@ -981,13 +1201,15 @@ struct OpenAiHttpServer::BatchScheduler {
                             as.restored_tokens = restored;
                             as.cur_hash = cur_hash;
                             as.t_prefill_start = tp0;
-                            as.was_batched = (s != 0);
+                            as.was_batched = (s != 0) || owner.engine_.cow_paged_kv_enabled();
                             active.push_back(std::move(as));
                         }
                     } catch (const RequestCancelled&) {
+                        owner.engine_.release_slot_pages(s);
                         slot_used[static_cast<size_t>(s)] = false;
                         finish_job(next_job, true);
                     } catch (const std::exception& e) {
+                        owner.engine_.release_slot_pages(s);
                         slot_used[static_cast<size_t>(s)] = false;
                         finish_job(next_job, false, e.what());
                     }
@@ -1052,6 +1274,7 @@ struct OpenAiHttpServer::BatchScheduler {
                                 a.job->cv.notify_all();
                             }
                             if (stop_now) {
+                                owner.engine_.release_slot_pages(a.slot);
                                 slot_used[static_cast<size_t>(a.slot)] = false;
                                 active.erase(active.begin() + static_cast<std::ptrdiff_t>(pi));
                             } else {
@@ -1092,7 +1315,9 @@ struct OpenAiHttpServer::BatchScheduler {
                 }
                 if (dec_idx.empty()) continue;
 
-                if (dec_idx.size() == 1 && active[dec_idx[0]].slot == 0 && !active[dec_idx[0]].was_batched) {
+                const bool solo_cow_ok = (!owner.engine_.cow_paged_kv_enabled()) ||
+                                         (active.size() == 1 && owner.engine_.can_solo_spec_slot0());
+                if (dec_idx.size() == 1 && active[dec_idx[0]].slot == 0 && !active[dec_idx[0]].was_batched && solo_cow_ok) {
                     // Single-stream speculative decode (DFlash-2/DFly2/MTP) on slot 0 — even while
                     // companion slots are chunk-prefilling on slots 1..N-1!
                     const int burst = long_prefill_pending ? spec_burst_cap : 1;
@@ -1313,6 +1538,14 @@ void OpenAiHttpServer::run() {
             {"model_id", cfg_.model_id},
             {"kv_cache", engine_.kv_cache_mode_name()},
             {"max_batch_slots", engine_.max_batch_slots()},
+            {"cow_paged_kv", {
+                {"enabled", engine_.cow_paged_kv_enabled()},
+                {"used_pages", engine_.cow_used_pages()},
+                {"shared_pages", engine_.cow_shared_pages()},
+                {"free_pages", engine_.cow_free_pages()},
+                {"forks_total", s.cow_forks.load(std::memory_order_relaxed)},
+                {"shared_tokens_total", s.cow_shared_tokens.load(std::memory_order_relaxed)}
+            }},
             {"drafter", drafter},
             {"photon_enabled", engine_.has_photon()},
             {"lora_enabled", engine_.has_lora()},

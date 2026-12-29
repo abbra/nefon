@@ -1507,7 +1507,8 @@ int PrefixRingCache::restore_prefix(
     bool skip_state_copy,
     Tier2ColdKvPool* tier2,
     int tok_base_offset,
-    int kv_slot_id
+    int kv_slot_id,
+    bool skip_kv_copy
 ) const {
     if (!enabled_) return 0;
     const auto t_start = std::chrono::steady_clock::now();
@@ -1586,37 +1587,39 @@ int PrefixRingCache::restore_prefix(
     // 2. Walk ancestor chain from leaf back to block 0 (checking both L2 and L3 metadata first)
     const int num_chunks = leaf_meta.prefix_len / BLOCK_TOKENS;
     const int vram_chunks = std::min(num_chunks, avail_vram / BLOCK_TOKENS);
-    const bool use_tier2 = !is_extra_slot && (tier2 != nullptr) && tier2->enabled &&
+    const bool use_tier2 = !skip_kv_copy && !is_extra_slot && (tier2 != nullptr) && tier2->enabled &&
                            kv_mode_ == kvarn::KVarNMode::OFF && leaf_meta.prefix_len > kv.max_tokens;
     std::vector<Hash128> chain_hashes(static_cast<size_t>(num_chunks));
     std::vector<int> kv_slots(static_cast<size_t>(num_chunks), -1);
     std::vector<uint64_t> chunk_exact_masks(static_cast<size_t>(num_chunks) * 8, ~0ULL);
-    Hash128 cur = target_hash;
-    for (int c = num_chunks - 1; c >= 0; --c) {
-        chain_hashes[static_cast<size_t>(c)] = cur;
-        auto cit = entries_.find(cur);
-        if (cit != entries_.end() && kv_slot_live(cit->second)) {
-            const int ks = cit->second.kv_slot;
-            kv_slots[static_cast<size_t>(c)] = ks;
-            kv_slot_epoch_[ks] = ++access_epoch_;
-            if (kv_slot_hits_[ks] < UINT32_MAX) ++kv_slot_hits_[ks];
-            std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8],
-                        &kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], 8 * sizeof(uint64_t));
-            cur = cit->second.parent_hash;
-        } else if (spill_.enabled()) {
-            PrefixDiskSpill::KvDiskMeta km{};
-            if (!spill_.has_kv(cur, &km)) return 0;
-            std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8], km.exact_mask, 8 * sizeof(uint64_t));
-            cur = km.parent_hash;
-        } else {
-            return 0;
+    if (!skip_kv_copy) {
+        Hash128 cur = target_hash;
+        for (int c = num_chunks - 1; c >= 0; --c) {
+            chain_hashes[static_cast<size_t>(c)] = cur;
+            auto cit = entries_.find(cur);
+            if (cit != entries_.end() && kv_slot_live(cit->second)) {
+                const int ks = cit->second.kv_slot;
+                kv_slots[static_cast<size_t>(c)] = ks;
+                kv_slot_epoch_[ks] = ++access_epoch_;
+                if (kv_slot_hits_[ks] < UINT32_MAX) ++kv_slot_hits_[ks];
+                std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8],
+                            &kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], 8 * sizeof(uint64_t));
+                cur = cit->second.parent_hash;
+            } else if (spill_.enabled()) {
+                PrefixDiskSpill::KvDiskMeta km{};
+                if (!spill_.has_kv(cur, &km)) return 0;
+                std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8], km.exact_mask, 8 * sizeof(uint64_t));
+                cur = km.parent_hash;
+            } else {
+                return 0;
+            }
         }
     }
 
-    // 2b. Zero-copy VRAM shared-prefix skip (slot 0 only): chunks already live in VRAM with the same
-    //     chain hash need neither DMA nor unpack.
-    int skip_c = 0;
-    if (!is_extra_slot) {
+    // 2b. Zero-copy VRAM shared-prefix skip (slot 0 or CoW shared-page fork): chunks already live
+    //     in VRAM with the same chain hash need neither DMA nor unpack.
+    int skip_c = skip_kv_copy ? vram_chunks : 0;
+    if (!skip_kv_copy && !is_extra_slot) {
         int valid_tokens = kv.seq_len;
         if (valid_tokens <= 0) valid_tokens = vram_preserved_tokens_;
         const int valid_chunks = valid_tokens / BLOCK_TOKENS;
@@ -1629,7 +1632,7 @@ int PrefixRingCache::restore_prefix(
 
     // 3. Promote any L3-only chunks that will actually be unpacked into L2 slots
     //    (protecting the active chain from self-eviction).
-    for (int c = skip_c; c < num_chunks; ++c) {
+    for (int c = skip_c; !skip_kv_copy && c < num_chunks; ++c) {
         if (kv_slots[static_cast<size_t>(c)] >= 0) continue;
         const Hash128 ch = chain_hashes[static_cast<size_t>(c)];
         const int ks = alloc_kv_slot_locked(chain_hashes.data(), chain_hashes.size());
@@ -1804,7 +1807,7 @@ int PrefixRingCache::restore_prefix(
     }
 
     // All VRAM chunks [0 .. vram_chunks) are now bit-exact in VRAM for this chain (slot 0 tracking only).
-    if (!is_extra_slot) {
+    if (!skip_kv_copy && !is_extra_slot) {
         vram_chunk_hashes_.assign(chain_hashes.begin(), chain_hashes.begin() + vram_chunks);
         vram_preserved_tokens_ = 0;
     }

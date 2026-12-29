@@ -1058,7 +1058,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_ver_pkt_       = sb.alloc_typed<VerifyInputPacket>(1);
     d_ver_inv_       = sb.alloc_typed<int32_t>(MV * ModelConfig::PLE_NUM_HEADS);
     d_ver_heads_     = sb.alloc_typed<int32_t>(MV * ModelConfig::PLE_NUM_HEADS);
-    d_batch_pkt_     = sb.alloc_typed<BatchDecodePacket>(1);
+    d_batch_pkt_       = sb.alloc_typed<BatchDecodePacket>(1);
+    d_slot_page_tables_= sb.alloc_typed<int32_t>(static_cast<size_t>(MAX_BATCH_SLOTS) * 2048ULL); // 64 KiB static arena
     void* d_cublas_ws = sb.alloc(32ULL << 20);
     cublasSetWorkspace(cublas_, d_cublas_ws, 32ULL << 20);
     work_scratch_bytes_ = sb.capacity() - sb.used() - 4096;
@@ -1111,15 +1112,26 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         kv_.num_pages  = capped_pages;
         kv_.max_tokens = capped_pages * QsaPagedKvCache::PAGE_SIZE;
     }
+    cow_enabled_   = false;
+    cow_max_pages_ = 0;
     if (max_batch_slots_ > 1) {
         const int pages_per_slot = kv_.num_pages / max_batch_slots_;
         if (pages_per_slot < 4) {
             max_batch_slots_ = 1;
             slot_kv_cap_ = kv_.max_tokens;
+        } else if (cow_paged_kv_env_enabled() && !cfg_.photon_mode_b && !tier2_kv_.enabled && kv_.num_pages >= 8) {
+            cow_enabled_   = true;
+            cow_max_pages_ = std::min(kv_.num_pages, 2048);
+            slot_kv_cap_   = cow_max_pages_ * QsaPagedKvCache::PAGE_SIZE;
+            cow_pool_.init(kv_.num_pages, max_batch_slots_);
+            std::fprintf(stderr,
+                         "[Engine] Continuous Batching CoW Paged KV enabled: max_batch_slots=%d, "
+                         "pool=%d pages (%d tok shared, up to %d tok/slot)\n",
+                         max_batch_slots_, kv_.num_pages, kv_.max_tokens, slot_kv_cap_);
         } else {
             slot_kv_cap_ = pages_per_slot * QsaPagedKvCache::PAGE_SIZE;
             std::fprintf(stderr,
-                         "[Engine] Continuous Batching enabled: max_batch_slots=%d, slot_kv_cap=%d tok/slot (total KV=%d tok)\n",
+                         "[Engine] Continuous Batching enabled (static slices): max_batch_slots=%d, slot_kv_cap=%d tok/slot (total KV=%d tok)\n",
                          max_batch_slots_, slot_kv_cap_, kv_.max_tokens);
         }
     } else {
@@ -1413,11 +1425,13 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
     float* alt_post = d_post_b_;
 
     QsaBatchDesc qsa_bd{};
-    qsa_bd.d_past_len     = d_batch_pkt_->past_len;
-    qsa_bd.d_kv_base      = d_batch_pkt_->kv_base;
-    qsa_bd.d_idx_raw_ptrs = d_batch_pkt_->idx_raw_ptrs;
-    qsa_bd.slot_kv_cap    = slot_kv_cap_;
-    qsa_bd.d_slot_ids     = d_batch_pkt_->slot_ids;
+    qsa_bd.d_past_len        = d_batch_pkt_->past_len;
+    qsa_bd.d_kv_base         = d_batch_pkt_->kv_base;
+    qsa_bd.d_idx_raw_ptrs    = d_batch_pkt_->idx_raw_ptrs;
+    qsa_bd.slot_kv_cap       = slot_kv_cap_;
+    qsa_bd.d_slot_ids        = d_batch_pkt_->slot_ids;
+    qsa_bd.d_page_table_ptrs = cow_enabled_ ? d_batch_pkt_->page_table_ptrs : nullptr;
+    qsa_bd.max_pages         = cow_max_pages_;
 
     const bool use_fp8 = use_hc_fp8_streams_ && (d_streams_fp8_.data != nullptr);
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
@@ -1792,6 +1806,10 @@ void HyperFoldEngine::release() {
     for (int s = 0; s < MAX_BATCH_SLOTS - 1; ++s) extra_slots_[s] = {};
     max_batch_slots_ = 1;
     slot_kv_cap_ = 0;
+    cow_enabled_ = false;
+    cow_max_pages_ = 0;
+    d_slot_page_tables_ = nullptr;
+    cow_pool_.init(0, 1);
     if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
     if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
     if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
@@ -2188,6 +2206,7 @@ void HyperFoldEngine::reset_state(bool skip_state_reset) {
         state_.working = 1;
     }
     kv_.reset();
+    if (cow_enabled_) cow_pool_.release_slot(0);
     mtp_kv_.reset();
     mtp_kv_.reset_ring(stream_compute_);
     dflash2_.reset();
@@ -2722,6 +2741,239 @@ int HyperFoldEngine::slot_seq_len(int slot) const {
     return 0;
 }
 
+void HyperFoldEngine::sync_slot_page_table_to_gpu(int slot) {
+    if (!cow_enabled_ || d_slot_page_tables_ == nullptr || slot < 0 || slot >= max_batch_slots_) return;
+    const auto& sp = cow_pool_.slot_pages(slot);
+    if (sp.empty()) return;
+    const int n = std::min(static_cast<int>(sp.size()), cow_max_pages_);
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_slot_page_tables_ + static_cast<size_t>(slot) * static_cast<size_t>(cow_max_pages_),
+        sp.data(), static_cast<size_t>(n) * sizeof(int32_t),
+        cudaMemcpyHostToDevice, stream_compute_));
+}
+
+void HyperFoldEngine::sync_slot0_if_solo() {
+    if (!cow_enabled_) return;
+    if (cow_pool_.is_solo_slot0() && cow_pool_.is_slot_contiguous_from_zero(0)) {
+        const int need_pages = (kv_.seq_len + QsaPagedKvCache::PAGE_SIZE - 1) / QsaPagedKvCache::PAGE_SIZE;
+        if (static_cast<int>(cow_pool_.slot_pages(0).size()) != need_pages) {
+            if (cow_pool_.sync_contiguous_slot0(kv_.seq_len)) {
+                sync_slot_page_table_to_gpu(0);
+            }
+        }
+    }
+}
+
+void HyperFoldEngine::apply_cow_copies(const std::vector<CowPageCopyOp>& copies) {
+    for (const auto& op : copies) {
+        if (op.copy_tokens > 0 && op.src_page >= 0 && op.dst_page >= 0 && op.src_page != op.dst_page) {
+            launch_qsa_copy_kv_page_partial(kv_, op.dst_page, op.src_page, op.copy_tokens, stream_compute_);
+        }
+    }
+}
+
+void HyperFoldEngine::release_slot_pages(int slot) {
+    if (!initialized_ || !cow_enabled_ || slot < 0 || slot >= max_batch_slots_) return;
+    if (slot == 0 && cow_pool_.is_solo_slot0() && cow_pool_.is_slot_contiguous_from_zero(0)) {
+        // Keep solo slot-0 KV intact for in-place session resume when no other slot is active,
+        // unless another slot later needs pages (reset_slot(0) / release_slot(0) reclaims them).
+        return;
+    }
+    cow_pool_.release_slot(slot);
+}
+
+int HyperFoldEngine::fork_slot_cow(int parent_slot, int child_slot) {
+    if (!initialized_ || !cow_enabled_) return 0;
+    if (parent_slot < 0 || parent_slot >= max_batch_slots_ ||
+        child_slot < 0 || child_slot >= max_batch_slots_ ||
+        parent_slot == child_slot) {
+        return 0;
+    }
+    sync_slot0_if_solo();
+    if (parent_slot == 0 && (lazy_active_ || sess_comp_end_ > sess_comp_start_)) {
+        return 0; // Do not CoW-share PHOTON-compressed KV pages
+    }
+    const int shared_tokens = slot_seq_len(parent_slot);
+    if (shared_tokens <= 0 || shared_tokens > slot_kv_cap_) return 0;
+
+    CowPageCopyOp tail_copy{};
+    if (!cow_pool_.fork_slot(parent_slot, child_slot, shared_tokens, tail_copy)) {
+        return 0;
+    }
+
+    invalidate_live_cursor();
+    prefix_ring_.invalidate_vram_tracking(0);
+    session_prompt_.clear();
+    session_tenant_salt_ = Hash128{};
+    ckpt_sys_.len = ckpt_last_.len = 0;
+    stash_ = {};
+    guest_ = false;
+    consecutive_guests_ = 0;
+
+    if (tail_copy.copy_tokens > 0) {
+        launch_qsa_copy_kv_page_partial(kv_, tail_copy.dst_page, tail_copy.src_page,
+                                        tail_copy.copy_tokens, stream_compute_);
+    }
+    if (kv_.kvarn_mode != kvarn::KVarNMode::OFF) {
+        launch_qsa_copy_kvarn_slot_buffers(kv_, child_slot, parent_slot, stream_compute_);
+    }
+
+    // D2D copy recurrent state (GDN state + GDN conv + PLE conv + QSA idx_raw) parent -> child (<0.2 ms)
+    const float* src_gdn   = (parent_slot == 0) ? state_.gdn_state[state_.committed] : extra_slots_[parent_slot - 1].gdn_state;
+    const half*  src_gconv = (parent_slot == 0) ? state_.gdn_conv[state_.committed]  : extra_slots_[parent_slot - 1].gdn_conv;
+    const half*  src_pconv = (parent_slot == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[parent_slot - 1].ple_conv;
+    const half*  src_iraw  = (parent_slot == 0) ? kv_.idx_raw                        : extra_slots_[parent_slot - 1].qsa_idx_raw;
+    const int64_t* src_l2  = (parent_slot == 0) ? state_.ple_last_ids                : extra_slots_[parent_slot - 1].ple_last_ids;
+
+    float* dst_gdn   = nullptr;
+    half*  dst_gconv = nullptr;
+    half*  dst_pconv = nullptr;
+    half*  dst_iraw  = nullptr;
+    int64_t* dst_l2  = nullptr;
+    if (child_slot == 0) {
+        disarm_lazy_photon();
+        state_.committed = 0;
+        state_.working   = 1;
+        dst_gdn   = state_.gdn_state[0];
+        dst_gconv = state_.gdn_conv[0];
+        dst_pconv = state_.ple_conv[0];
+        dst_iraw  = kv_.idx_raw;
+        dst_l2    = state_.ple_last_ids;
+        kv_.seq_len = shared_tokens;
+        if (dflash2_.loaded()) dflash2_.invalidate_prefix(shared_tokens);
+    } else {
+        auto& es = extra_slots_[child_slot - 1];
+        dst_gdn   = es.gdn_state;
+        dst_gconv = es.gdn_conv;
+        dst_pconv = es.ple_conv;
+        dst_iraw  = es.qsa_idx_raw;
+        dst_l2    = es.ple_last_ids;
+        es.seq_len = shared_tokens;
+    }
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(dst_gdn, src_gdn,
+        ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(dst_gconv, src_gconv,
+        ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS * sizeof(half),
+        cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(dst_pconv, src_pconv,
+        DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half),
+        cudaMemcpyDeviceToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(dst_iraw, src_iraw,
+        ModelConfig::NUM_QSA_LAYERS * 4 * QsaPagedKvCache::IDX_DIM * sizeof(half),
+        cudaMemcpyDeviceToDevice, stream_compute_));
+    dst_l2[0] = src_l2[0];
+    dst_l2[1] = src_l2[1];
+
+    sync_slot_page_table_to_gpu(parent_slot);
+    sync_slot_page_table_to_gpu(child_slot);
+    return shared_tokens;
+}
+
+int HyperFoldEngine::fork_slot_cow_from_ring_prefix(
+    int parent_slot,
+    int child_slot,
+    const int64_t* tokens,
+    int shared_len,
+    int pinned_prefix,
+    Hash128 tenant_salt,
+    Hash128& out_cur_hash
+) {
+    out_cur_hash = Hash128{};
+    if (!initialized_ || !cow_enabled_ || !prefix_ring_.enabled() || tokens == nullptr) return 0;
+    if (parent_slot < 0 || parent_slot >= max_batch_slots_ ||
+        child_slot < 0 || child_slot >= max_batch_slots_ ||
+        parent_slot == child_slot) {
+        return 0;
+    }
+    if (shared_len < PrefixRingCache::BLOCK_TOKENS) return 0;
+    sync_slot0_if_solo();
+    if (parent_slot == 0 && (lazy_active_ || sess_comp_end_ > sess_comp_start_)) {
+        return 0; // Do not CoW-share PHOTON-compressed KV pages
+    }
+    if (slot_seq_len(parent_slot) < shared_len) return 0;
+
+    Hash128 hit_hash{};
+    // shared_len < M is enforced by caller, so tokens[0..shared_len] is valid and lookup returns
+    // the longest 2048-aligned prefix <= shared_len with a live recurrent state imprint!
+    const int ring_len = prefix_ring_.lookup_longest_prefix(
+        tokens, shared_len + 1, hit_hash, /*out_tail=*/nullptr, pinned_prefix, tenant_salt);
+    if (ring_len < PrefixRingCache::BLOCK_TOKENS || ring_len > shared_len || ring_len > slot_kv_cap_) {
+        return 0;
+    }
+    PrefixRingCache::LeafInfo leaf{};
+    if (!prefix_ring_.leaf_info(hit_hash, leaf) || leaf.comp_end > leaf.comp_start) {
+        return 0;
+    }
+
+    // Zero-copy refcount share of parent's physical pages [0 .. ring_len/256 - 1]
+    CowPageCopyOp tail_copy{};
+    if (!cow_pool_.fork_slot(parent_slot, child_slot, ring_len, tail_copy)) {
+        return 0;
+    }
+
+    DualSlotRecurrentState slot_state{};
+    QsaPagedKvCache slot_kv = kv_;
+    if (child_slot == 0) {
+        disarm_lazy_photon();
+        state_.committed = 0;
+        state_.working   = 1;
+        slot_state = state_;
+    } else {
+        auto& es = extra_slots_[child_slot - 1];
+        slot_state.committed    = 0;
+        slot_state.working      = 0;
+        slot_state.gdn_state[0] = es.gdn_state;
+        slot_state.gdn_conv[0]  = es.gdn_conv;
+        slot_state.ple_conv[0]  = es.ple_conv;
+        slot_state.ple_last_ids[0] = es.ple_last_ids[0];
+        slot_state.ple_last_ids[1] = es.ple_last_ids[1];
+        slot_kv.idx_raw = es.qsa_idx_raw;
+    }
+
+    // Restore ONLY recurrent state (GDN + conv + PLE + idx_raw) from PrefixRing — ZERO KV DMA!
+    const int restored = prefix_ring_.restore_prefix(
+        hit_hash, slot_state, slot_kv, d_work_scratch_,
+        host_dma_.dma_stream(), stream_compute_, &leaf, nullptr,
+        /*skip_state_copy=*/false, /*tier2=*/nullptr,
+        /*tok_base_offset=*/0, /*kv_slot_id=*/child_slot, /*skip_kv_copy=*/true);
+    if (restored != ring_len) {
+        cow_pool_.release_slot(child_slot);
+        return 0;
+    }
+
+    if (kv_.kvarn_mode != kvarn::KVarNMode::OFF) {
+        // Child shares tiles >= 1 via CoW page table; copy parent's 128-tok rotated sink (tile 0) D2D.
+        launch_qsa_copy_kvarn_slot_buffers(kv_, child_slot, parent_slot, stream_compute_);
+    }
+
+    invalidate_live_cursor();
+    prefix_ring_.invalidate_vram_tracking(0);
+    session_prompt_.clear();
+    session_tenant_salt_ = Hash128{};
+    ckpt_sys_.len = ckpt_last_.len = 0;
+    stash_ = {};
+    guest_ = false;
+    consecutive_guests_ = 0;
+
+    out_cur_hash = hit_hash;
+    if (child_slot == 0) {
+        kv_.seq_len = restored;
+        state_.ple_last_ids[0] = slot_state.ple_last_ids[0];
+        state_.ple_last_ids[1] = slot_state.ple_last_ids[1];
+        if (dflash2_.loaded()) dflash2_.invalidate_prefix(restored);
+    } else {
+        auto& es = extra_slots_[child_slot - 1];
+        es.seq_len = restored;
+        es.ple_last_ids[0] = slot_state.ple_last_ids[0];
+        es.ple_last_ids[1] = slot_state.ple_last_ids[1];
+    }
+    sync_slot_page_table_to_gpu(parent_slot);
+    sync_slot_page_table_to_gpu(child_slot);
+    return restored;
+}
+
 void HyperFoldEngine::reset_slot(int slot) {
     if (!initialized_) return;
     invalidate_live_cursor();
@@ -2733,6 +2985,7 @@ void HyperFoldEngine::reset_slot(int slot) {
     if (slot < 0 || slot >= max_batch_slots_) {
         throw std::runtime_error("reset_slot: invalid slot " + std::to_string(slot));
     }
+    if (cow_enabled_) cow_pool_.release_slot(slot);
     auto& es = extra_slots_[slot - 1];
     HF_CUDA_CHECK(cudaMemsetAsync(es.gdn_state, 0,
         ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(float), stream_compute_));
@@ -2751,34 +3004,63 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
     if (!initialized_ || M <= 0) return nullptr;
     invalidate_live_cursor();
     prefix_ring_.invalidate_vram_tracking(0);
-    if (slot == 0) {
-        return forward_tokens(tokens, M, compute_logits);
+    sync_slot0_if_solo();
+    if (slot == 0 && (!cow_enabled_ || (cow_pool_.is_solo_slot0() && cow_pool_.is_slot_contiguous_from_zero(0)))) {
+        const float* out = forward_tokens(tokens, M, compute_logits);
+        sync_slot0_if_solo();
+        return out;
     }
     if (slot < 0 || slot >= max_batch_slots_) {
         throw std::runtime_error("prefill_slot: invalid slot " + std::to_string(slot));
     }
-    auto& es = extra_slots_[slot - 1];
-    if (es.seq_len + M > slot_kv_cap_) {
+    const int cur_seq_len = slot_seq_len(slot);
+    if (cur_seq_len + M > slot_kv_cap_) {
         throw std::runtime_error("prefill_slot: slot KV capacity exceeded (" +
-                                 std::to_string(es.seq_len + M) + " > " + std::to_string(slot_kv_cap_) + ")");
+                                 std::to_string(cur_seq_len + M) + " > " + std::to_string(slot_kv_cap_) + ")");
     }
     last_fwd_computed_argmax_ = false;
-    // Extra batch slots use KV pages at `slot * slot_kv_cap_`, which can overwrite
-    // long single-slot session-resume KV state; invalidate resume checkpoints/stash.
     session_prompt_.clear();
     session_tenant_salt_ = Hash128{};
     ckpt_sys_.len = ckpt_last_.len = 0;
     stash_ = {};
     guest_ = false;
     consecutive_guests_ = 0;
-    const int kv_base_offset = slot * slot_kv_cap_;
+
+    const int32_t* d_prefill_pt = nullptr;
+    int kv_base_offset = slot * slot_kv_cap_;
+    if (cow_enabled_) {
+        std::vector<CowPageCopyOp> cow_copies;
+        if (!cow_pool_.ensure_writable_range(slot, cur_seq_len, cur_seq_len + M, cow_copies)) {
+            throw std::runtime_error("prefill_slot: CoW KV page pool exhausted (" +
+                                     std::to_string(cow_pool_.used_pages()) + "/" +
+                                     std::to_string(cow_pool_.total_pages()) + " pages in use)");
+        }
+        apply_cow_copies(cow_copies);
+        sync_slot_page_table_to_gpu(slot);
+        d_prefill_pt   = d_slot_page_tables_ + static_cast<size_t>(slot) * static_cast<size_t>(cow_max_pages_);
+        kv_base_offset = 0;
+    }
 
     DualSlotRecurrentState slot_state{};
-    slot_state.committed    = 0;
-    slot_state.working      = 0;
-    slot_state.gdn_state[0] = es.gdn_state;
-    slot_state.gdn_conv[0]  = es.gdn_conv;
-    slot_state.ple_conv[0]  = es.ple_conv;
+    half*    slot_idx_raw  = nullptr;
+    int64_t* slot_last2    = nullptr;
+    int*     slot_seq_ptr  = nullptr;
+    if (slot == 0) {
+        slot_state   = state_;
+        slot_idx_raw = kv_.idx_raw;
+        slot_last2   = state_.ple_last_ids;
+        slot_seq_ptr = &kv_.seq_len;
+    } else {
+        auto& es = extra_slots_[slot - 1];
+        slot_state.committed    = 0;
+        slot_state.working      = 0;
+        slot_state.gdn_state[0] = es.gdn_state;
+        slot_state.gdn_conv[0]  = es.gdn_conv;
+        slot_state.ple_conv[0]  = es.ple_conv;
+        slot_idx_raw = es.qsa_idx_raw;
+        slot_last2   = es.ple_last_ids;
+        slot_seq_ptr = &es.seq_len;
+    }
 
     int offset = 0;
     const float* last_logits_ptr = nullptr;
@@ -2786,11 +3068,11 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
         check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
         const bool is_last_chunk = (offset + chunk == M);
-        const int past_len = es.seq_len;
+        const int past_len = *slot_seq_ptr;
 
         std::vector<int64_t> hist(static_cast<size_t>(2 + chunk));
-        hist[0] = es.ple_last_ids[0];
-        hist[1] = es.ple_last_ids[1];
+        hist[0] = slot_last2[0];
+        hist[1] = slot_last2[1];
         for (int i = 0; i < chunk; ++i) hist[2 + i] = tokens[offset + i];
 
         if (ple_dma_in_flight_) {
@@ -2847,7 +3129,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                     d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
                     kv_, past_len, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
                     nullptr, false, cublas_, false, nullptr, nullptr, nullptr,
-                    nullptr, kv_base_offset, es.qsa_idx_raw, -1, slot);
+                    nullptr, kv_base_offset, slot_idx_raw, -1, slot, 0, d_prefill_pt);
             } else {
                 launch_gdn_forward(
                     d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
@@ -2891,9 +3173,9 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
             launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
         }
 
-        es.seq_len += chunk;
-        es.ple_last_ids[0] = hist[chunk];
-        es.ple_last_ids[1] = hist[chunk + 1];
+        *slot_seq_ptr += chunk;
+        slot_last2[0] = hist[chunk];
+        slot_last2[1] = hist[chunk + 1];
         offset += chunk;
     }
     return last_logits_ptr;
@@ -2916,9 +3198,9 @@ int HyperFoldEngine::begin_slot_prefill_with_prefix_cache(
         throw std::runtime_error("begin_slot_prefill_with_prefix_cache: prompt exceeds slot_kv_cap (" +
                                  std::to_string(M) + " > " + std::to_string(slot_kv_cap_) + ")");
     }
+    sync_slot0_if_solo();
     reset_slot(slot);
 
-    const int kv_base_offset = slot * slot_kv_cap_;
     DualSlotRecurrentState slot_state{};
     QsaPagedKvCache slot_kv = kv_;
     if (slot == 0) {
@@ -2944,22 +3226,38 @@ int HyperFoldEngine::begin_slot_prefill_with_prefix_cache(
             PrefixRingCache::LeafInfo leaf{};
             const bool leaf_ok = prefix_ring_.leaf_info(hit_hash, leaf) && (leaf.comp_end <= leaf.comp_start);
             if (leaf_ok) {
-                restored = prefix_ring_.restore_prefix(
-                    hit_hash, slot_state, slot_kv, d_work_scratch_,
-                    host_dma_.dma_stream(), stream_compute_, &leaf, nullptr,
-                    /*skip_state_copy=*/false, /*tier2=*/nullptr, kv_base_offset, slot);
-                if (restored > 0) {
-                    out_cur_hash = hit_hash;
-                    if (slot == 0) {
-                        kv_.seq_len = restored;
-                        state_.ple_last_ids[0] = slot_state.ple_last_ids[0];
-                        state_.ple_last_ids[1] = slot_state.ple_last_ids[1];
-                        if (dflash2_.loaded()) dflash2_.invalidate_prefix(restored);
+                int kv_base_offset = slot * slot_kv_cap_;
+                bool can_restore = true;
+                if (cow_enabled_) {
+                    int base_page = -1;
+                    const int need_pages = (ring_len + QsaPagedKvCache::PAGE_SIZE - 1) / QsaPagedKvCache::PAGE_SIZE;
+                    if (cow_pool_.try_alloc_contiguous_pages(slot, need_pages, base_page)) {
+                        kv_base_offset = base_page * QsaPagedKvCache::PAGE_SIZE;
                     } else {
-                        auto& es = extra_slots_[slot - 1];
-                        es.seq_len = restored;
-                        es.ple_last_ids[0] = slot_state.ple_last_ids[0];
-                        es.ple_last_ids[1] = slot_state.ple_last_ids[1];
+                        can_restore = false;
+                    }
+                }
+                if (can_restore) {
+                    restored = prefix_ring_.restore_prefix(
+                        hit_hash, slot_state, slot_kv, d_work_scratch_,
+                        host_dma_.dma_stream(), stream_compute_, &leaf, nullptr,
+                        /*skip_state_copy=*/false, /*tier2=*/nullptr, kv_base_offset, slot);
+                    if (restored > 0) {
+                        out_cur_hash = hit_hash;
+                        if (slot == 0) {
+                            kv_.seq_len = restored;
+                            state_.ple_last_ids[0] = slot_state.ple_last_ids[0];
+                            state_.ple_last_ids[1] = slot_state.ple_last_ids[1];
+                            if (dflash2_.loaded()) dflash2_.invalidate_prefix(restored);
+                        } else {
+                            auto& es = extra_slots_[slot - 1];
+                            es.seq_len = restored;
+                            es.ple_last_ids[0] = slot_state.ple_last_ids[0];
+                            es.ple_last_ids[1] = slot_state.ple_last_ids[1];
+                        }
+                        if (cow_enabled_) sync_slot_page_table_to_gpu(slot);
+                    } else if (cow_enabled_) {
+                        cow_pool_.release_slot(slot);
                     }
                 }
             }
@@ -2989,35 +3287,47 @@ void HyperFoldEngine::advance_slot_prefill_chunk(
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     }
     if (prefix_ring_.enabled() && (end_pos % PrefixRingCache::BLOCK_TOKENS) == 0 && end_pos < M) {
-        const int kv_base_offset = slot * slot_kv_cap_;
-        DualSlotRecurrentState slot_state{};
-        QsaPagedKvCache slot_kv = kv_;
-        if (slot == 0) {
-            slot_state = state_;
-        } else {
-            const auto& es = extra_slots_[slot - 1];
-            slot_state.committed    = 0;
-            slot_state.working      = 0;
-            slot_state.gdn_state[0] = es.gdn_state;
-            slot_state.gdn_conv[0]  = es.gdn_conv;
-            slot_state.ple_conv[0]  = es.ple_conv;
-            slot_state.ple_last_ids[0] = es.ple_last_ids[0];
-            slot_state.ple_last_ids[1] = es.ple_last_ids[1];
-            slot_kv.idx_raw = es.qsa_idx_raw;
+        int kv_base_offset = slot * slot_kv_cap_;
+        bool can_capture = true;
+        if (cow_enabled_) {
+            const int need_pages = end_pos / QsaPagedKvCache::PAGE_SIZE;
+            const int base_page = cow_pool_.contiguous_base_page(slot, need_pages);
+            if (base_page >= 0) {
+                kv_base_offset = base_page * QsaPagedKvCache::PAGE_SIZE;
+            } else {
+                can_capture = false; // Non-contiguous CoW pages; skip contiguous PrefixRing boundary capture
+            }
         }
-        Hash128 parent_h = io_cur_hash;
-        Hash128 eff_parent = parent_h;
-        const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
-        if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
-            eff_parent.hi ^= tenant_salt.hi;
-            eff_parent.lo ^= tenant_salt.lo;
+        if (can_capture) {
+            DualSlotRecurrentState slot_state{};
+            QsaPagedKvCache slot_kv = kv_;
+            if (slot == 0) {
+                slot_state = state_;
+            } else {
+                const auto& es = extra_slots_[slot - 1];
+                slot_state.committed    = 0;
+                slot_state.working      = 0;
+                slot_state.gdn_state[0] = es.gdn_state;
+                slot_state.gdn_conv[0]  = es.gdn_conv;
+                slot_state.ple_conv[0]  = es.ple_conv;
+                slot_state.ple_last_ids[0] = es.ple_last_ids[0];
+                slot_state.ple_last_ids[1] = es.ple_last_ids[1];
+                slot_kv.idx_raw = es.qsa_idx_raw;
+            }
+            Hash128 parent_h = io_cur_hash;
+            Hash128 eff_parent = parent_h;
+            const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
+            if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
+                eff_parent.hi ^= tenant_salt.hi;
+                eff_parent.lo ^= tenant_salt.lo;
+            }
+            io_cur_hash = blake3_128_chain(eff_parent, tokens + blk_start, PrefixRingCache::BLOCK_TOKENS);
+            const bool should_pin = (end_pos <= pinned_prefix);
+            const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
+            prefix_ring_.capture_boundary(
+                parent_h, io_cur_hash, end_pos, slot_state, slot_kv, d_work_scratch_, stream_compute_,
+                0, 0, should_pin, supersede_parent, nullptr, nullptr, kv_base_offset, slot);
         }
-        io_cur_hash = blake3_128_chain(eff_parent, tokens + blk_start, PrefixRingCache::BLOCK_TOKENS);
-        const bool should_pin = (end_pos <= pinned_prefix);
-        const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
-        prefix_ring_.capture_boundary(
-            parent_h, io_cur_hash, end_pos, slot_state, slot_kv, d_work_scratch_, stream_compute_,
-            0, 0, should_pin, supersede_parent, nullptr, nullptr, kv_base_offset, slot);
     }
 }
 
@@ -3061,11 +3371,13 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
     invalidate_live_cursor();
     prefix_ring_.invalidate_vram_tracking(0);
     last_fwd_computed_argmax_ = false;
+    sync_slot0_if_solo();
     HF_CUDA_CHECK(cudaEventSynchronize(ev_batch_dma_));
 
     int max_past = 0;
     bool has_extra_slot = false;
     int64_t batch_hists[MAX_BATCH_SLOTS][3] = {};
+    std::vector<CowPageCopyOp> cow_copies;
     for (int m = 0; m < B; ++m) {
         const int s = slot_ids[m];
         if (s < 0 || s >= max_batch_slots_) {
@@ -3078,6 +3390,21 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
                                      " KV capacity exceeded (" + std::to_string(plen + 1) + " > " +
                                      std::to_string(slot_kv_cap_) + ")");
         }
+        if (cow_enabled_) {
+            const int prev_n_pages = static_cast<int>(cow_pool_.slot_pages(s).size());
+            const int target_lp = plen / QsaPagedKvCache::PAGE_SIZE;
+            const bool need_sync = (target_lp >= prev_n_pages) ||
+                (cow_pool_.page_ref_count(cow_pool_.slot_pages(s)[static_cast<size_t>(target_lp)]) > 1);
+            if (need_sync) {
+                if (!cow_pool_.ensure_writable_range(s, plen, plen + 1, cow_copies)) {
+                    throw std::runtime_error("forward_batch_decode_logits: CoW KV page pool exhausted (" +
+                                             std::to_string(cow_pool_.used_pages()) + "/" +
+                                             std::to_string(cow_pool_.total_pages()) + " pages in use)");
+                }
+                apply_cow_copies(cow_copies);
+                sync_slot_page_table_to_gpu(s);
+            }
+        }
         if (plen > max_past) max_past = plen;
 
         const int64_t* last2 = (s == 0) ? state_.ple_last_ids : extra_slots_[s - 1].ple_last_ids;
@@ -3085,13 +3412,16 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
         batch_hists[m][1] = last2[1];
         batch_hists[m][2] = tokens[m];
 
-        h_batch_pkt_->past_len[m]       = plen;
-        h_batch_pkt_->kv_base[m]        = s * slot_kv_cap_;
-        h_batch_pkt_->slot_ids[m]       = s;
-        h_batch_pkt_->gdn_state_ptrs[m] = (s == 0) ? state_.gdn_state[state_.committed] : extra_slots_[s - 1].gdn_state;
-        h_batch_pkt_->gdn_conv_ptrs[m]  = (s == 0) ? state_.gdn_conv[state_.committed]  : extra_slots_[s - 1].gdn_conv;
-        h_batch_pkt_->ple_conv_ptrs[m]  = (s == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[s - 1].ple_conv;
-        h_batch_pkt_->idx_raw_ptrs[m]   = (s == 0) ? kv_.idx_raw                        : extra_slots_[s - 1].qsa_idx_raw;
+        h_batch_pkt_->past_len[m]        = plen;
+        h_batch_pkt_->kv_base[m]         = cow_enabled_ ? 0 : (s * slot_kv_cap_);
+        h_batch_pkt_->slot_ids[m]        = s;
+        h_batch_pkt_->gdn_state_ptrs[m]  = (s == 0) ? state_.gdn_state[state_.committed] : extra_slots_[s - 1].gdn_state;
+        h_batch_pkt_->gdn_conv_ptrs[m]   = (s == 0) ? state_.gdn_conv[state_.committed]  : extra_slots_[s - 1].gdn_conv;
+        h_batch_pkt_->ple_conv_ptrs[m]   = (s == 0) ? state_.ple_conv[state_.committed]  : extra_slots_[s - 1].ple_conv;
+        h_batch_pkt_->idx_raw_ptrs[m]    = (s == 0) ? kv_.idx_raw                        : extra_slots_[s - 1].qsa_idx_raw;
+        h_batch_pkt_->page_table_ptrs[m] = cow_enabled_
+            ? (d_slot_page_tables_ + static_cast<size_t>(s) * static_cast<size_t>(cow_max_pages_))
+            : nullptr;
     }
     host_dma_.pack_multi_tokens_host(batch_hists, B, h_batch_pkt_->embed, h_batch_pkt_->ngram_rows);
     if (has_extra_slot) {
