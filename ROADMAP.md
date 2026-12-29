@@ -13,7 +13,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#27](https://github.com/catonooka/nefon/issues/27) | **P0** | 90% DONE in `v0.4.13` | `performance`, `rocm`, `kernels` | perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity |
 | [#28](https://github.com/catonooka/nefon/issues/28) | **P1** | PARTIAL in `v0.4.13` | `performance`, `kernels` | perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage |
 | [#29](https://github.com/catonooka/nefon/issues/29) | **P0** | 85% DONE in `v0.4.13` | `performance`, `cuda`, `rocm` | perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics |
-| [#30](https://github.com/catonooka/nefon/issues/30) | **P0** | PARTIAL in `v0.4.13` | `performance`, `memory` | perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables |
+| [#30](https://github.com/catonooka/nefon/issues/30) | **P0** | DONE (`PR #117`) | `performance`, `memory` | perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables |
 | [#31](https://github.com/catonooka/nefon/issues/31) | **P1** | DONE (`PR #43, #44`) | `enhancement`, `memory`, `long-context` | feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context |
 | [#32](https://github.com/catonooka/nefon/issues/32) | **P2** | TODO in `v0.4.13` | `experiment`, `memory`, `prefix-cache` | feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills |
 | [#33](https://github.com/catonooka/nefon/issues/33) | **P1** | 75% DONE in `v0.4.13` | `enhancement`, `speculative-decoding` | feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix |
@@ -49,7 +49,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 
 ## 3. Hybrid Memory Tiering (GDN + QSA + Engram/PLE)
 
-- [ ] **[#30](https://github.com/catonooka/nefon/issues/30) — [P0] perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables** *(PARTIAL in `v0.4.13`)*
+- [x] **[#30](https://github.com/catonooka/nefon/issues/30) — [P0] perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables** *(DONE via PR #117)*
   - **Labels:** `P0`, `performance`, `memory`
   - **Target:** Reduce Layer-2 PLE lookup stall to **~0 ms** (`< 0.15 ms` synchronization wait) even when running `--mmap-ngram` directly from cold NVMe storage.
 - [x] **[#31](https://github.com/catonooka/nefon/issues/31) — [P1] feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context** *(DONE via PR #43 & #44)*
