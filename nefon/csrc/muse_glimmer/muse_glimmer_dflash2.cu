@@ -1022,7 +1022,7 @@ void mg_df2_block_attn_b16_gqa4_splitk_kernel(
         const int tb = b_sub + j;
         if (tb < B) {
             float* dst = partial_grp + ((size_t(tb) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(ks)) * 130;
-            reinterpret_cast<float4*>(dst)[lane] = acc[j];
+            mg_store_f4_a8(dst + 4 * lane, acc[j]);
             if (lane == 0) {
                 dst[128] = m_max[j];
                 dst[129] = l_sum[j];
@@ -1116,7 +1116,7 @@ void mg_df2_block_attn_gqa4_splitk_kernel(
     }
 
     float* dst = partial_grp + ((size_t(b) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(ks)) * 130;
-    reinterpret_cast<float4*>(dst)[lane] = acc;
+    mg_store_f4_a8(dst + 4 * lane, acc);
     if (lane == 0) {
         dst[128] = m_max;
         dst[129] = l_sum;
@@ -1147,7 +1147,7 @@ void mg_df2_block_attn_combine_kernel(
         const float mk = p[128];
         const float lk = p[129];
         if (lk <= 0.0f) continue;
-        const float4 vk = reinterpret_cast<const float4*>(p)[lane];
+        const float4 vk = mg_load_f4_a8(p + 4 * lane);
         const float new_max = fmaxf(m_max, mk);
         const float a = __expf(m_max - new_max);
         const float b_w = __expf(mk - new_max);
