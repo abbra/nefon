@@ -203,6 +203,113 @@ void mtp_combine_streams_kernel(
     streams_out[idx] = h_f32[idx] + e_f32[m * D + d];
 }
 
+__global__ __launch_bounds__(256)
+void mtp_gather_embed_bf16_kernel(
+    const __nv_bfloat16* __restrict__ embed_table, // [VOCAB_SIZE, 2048] mapped host or GPU table
+    const int64_t* __restrict__ d_tok_id,          // [1] device-resident token id
+    __nv_bfloat16* __restrict__ d_emb_out)         // [2048]
+{
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    int64_t tid = *d_tok_id;
+    if (tid < 0) tid = 0;
+    if (tid >= ModelConfig::VOCAB_SIZE) tid = ModelConfig::VOCAB_SIZE - 1;
+    const __nv_bfloat16* src = embed_table + static_cast<size_t>(tid) * D;
+    // 256 threads x 8 BF16s (uint4) = 2048 BF16s in 1 coalesced vector load/store!
+    const int idx = threadIdx.x;
+    reinterpret_cast<uint4*>(d_emb_out)[idx] = __ldg(reinterpret_cast<const uint4*>(src) + idx);
+}
+
+__global__ __launch_bounds__(1)
+void mtp_i32_to_i64_kernel(const int32_t* __restrict__ src, int64_t* __restrict__ dst) {
+    *dst = static_cast<int64_t>(*src);
+}
+
+__global__ __launch_bounds__(1)
+void mtp_ring_tag_slot_kernel(
+    int32_t* __restrict__ slot_pos,
+    const int32_t* __restrict__ d_pos,
+    int max_tokens
+) {
+    const int p = *d_pos;
+    if (p >= 0 && p < max_tokens) slot_pos[p] = p;
+}
+
+__global__ __launch_bounds__(256)
+void mtp_argmax_stage1_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ blk_vals,
+    int32_t* __restrict__ blk_ids,
+    int V
+) {
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * 256;
+    float best_v = -1e30f;
+    int best_i = 0;
+    for (int i = blockIdx.x * 256 + tid; i < V; i += stride) {
+        const float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        const int   oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int   s_i[8];
+    if ((tid & 31) == 0) { s_v[tid >> 5] = best_v; s_i[tid >> 5] = best_i; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = s_v[0]; int gi = s_i[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) { gv = s_v[w]; gi = s_i[w]; }
+        }
+        blk_vals[blockIdx.x] = gv;
+        blk_ids[blockIdx.x]  = gi;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void mtp_argmax_stage2_kernel(
+    const float* __restrict__ blk_vals,
+    const int32_t* __restrict__ blk_ids,
+    int64_t* __restrict__ out_id,
+    int num_blks
+) {
+    const int tid = threadIdx.x;
+    float bv = (tid < num_blks) ? blk_vals[tid] : -1e30f;
+    int   bi = (tid < num_blks) ? blk_ids[tid]  : 0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int   oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[4];
+    __shared__ int   s_i[4];
+    if ((tid & 31) == 0) { s_v[tid >> 5] = bv; s_i[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = s_v[0]; int gi = s_i[0];
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) { gv = s_v[w]; gi = s_i[w]; }
+        }
+        *out_id = static_cast<int64_t>(gi);
+    }
+}
+
+static void launch_mtp_argmax_vocab(
+    const float* logits, void* scratch, int64_t* out_id, int V, cudaStream_t stream
+) {
+    constexpr int NB = 128;
+    float*   bvals = static_cast<float*>(scratch);
+    int32_t* bids  = reinterpret_cast<int32_t*>(bvals + NB);
+    mtp_argmax_stage1_kernel<<<NB, 256, 0, stream>>>(logits, bvals, bids, V);
+    mtp_argmax_stage2_kernel<<<1, 128, 0, stream>>>(bvals, bids, out_id, NB);
+}
+
 } // namespace
 
 // Allocate a compact 1-layer QSA KV cache for the temporary M2 MTP drafter (16,384 tokens = ~18 MiB)
@@ -356,6 +463,101 @@ void launch_mtp_single_step(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+void launch_mtp_single_step_graphable(
+    const float* d_in_streams,
+    const int64_t* d_tok_id,
+    const __nv_bfloat16* d_embed_mapped,
+    const int32_t* d_mtp_pos,
+    bool force_sparse_graph,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    int64_t* d_out_tok_i64,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (!weights.mtp.loaded || d_tok_id == nullptr || d_mtp_pos == nullptr) return;
+    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    auto* d_emb_bf16  = sb.alloc_typed<__nv_bfloat16>(ModelConfig::HIDDEN_SIZE);
+    auto* d_norm_h    = sb.alloc_typed<half>(ModelConfig::HC_FLAT_DIM);
+    auto* d_norm_e    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
+    auto* d_fc_h      = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
+    auto* d_fc_e      = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
+    auto* d_mixed     = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
+    auto* d_sub_y     = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
+    auto* d_post_a    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
+    auto* d_post_b    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
+    auto* d_tok_i32   = sb.alloc_typed<int32_t>(1);
+    void* work        = sb.alloc(32ULL << 20);
+
+    // 1. Gather 4 KB BF16 token embedding directly on GPU via zero-copy mapped table (graph-safe!)
+    if (d_embed_mapped != nullptr) {
+        mtp_gather_embed_bf16_kernel<<<1, 256, 0, stream>>>(d_embed_mapped, d_tok_id, d_emb_bf16);
+    } else {
+        HF_CUDA_CHECK(cudaMemsetAsync(d_emb_bf16, 0, ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16), stream));
+    }
+
+    // 2. Qwen4ExpMTPInputLayer: fc_hidden(rmsnorm_flat(streams)) + fc_embedding(rmsnorm(embed))
+    const bool fused_nw = mtp_fused_norm_wht_enabled();
+    mtp_norm_hidden_flat_kernel<<<1, 256, 0, stream>>>(
+        d_in_streams, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h,
+        fused_nw ? weights.mtp.fc_hidden.suh : nullptr);
+    mtp_norm_embed_kernel<<<1, 256, 0, stream>>>(
+        d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e,
+        fused_nw ? weights.mtp.fc_embedding.suh : nullptr);
+
+    if (fused_nw) {
+        launch_exl3_linear_prerotated(d_norm_h, work, weights.mtp.fc_hidden,    d_fc_h, nullptr, 4, stream);
+        launch_exl3_linear_prerotated(d_norm_e, work, weights.mtp.fc_embedding, d_fc_e, nullptr, 1, stream);
+    } else {
+        launch_exl3_linear(d_norm_h, work, weights.mtp.fc_hidden,    d_fc_h, nullptr, 4, stream);
+        launch_exl3_linear(d_norm_e, work, weights.mtp.fc_embedding, d_fc_e, nullptr, 1, stream);
+    }
+    mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
+        d_fc_h, d_fc_e, d_out_streams, 1);
+
+    // 3. Single Qwen4 QSA + MoE decoder block (`mtp.layers.0`) with device-resident d_mtp_pos!
+    const auto& l0 = weights.mtp.layer0;
+    launch_gated_residual_mix(
+        d_out_streams, l0.attn_hc, nullptr, nullptr, d_mixed, d_post_a, work, cublas, 1, stream);
+    launch_qsa_forward(
+        d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, /*past_len=*/0, d_sub_y, work, 1, stream,
+        /*d_past_len=*/d_mtp_pos, /*force_sparse_graph=*/force_sparse_graph, /*cublas=*/nullptr,
+        /*speculative_verify=*/false, /*photon=*/nullptr, /*tier2=*/nullptr,
+        /*d_branch_b_idx=*/nullptr, /*batch_desc=*/nullptr, /*kv_base_offset=*/0,
+        /*idx_raw_override=*/nullptr, /*idx_reuse_mode=*/0);
+    if (mtp_kv.slot_logical_pos != nullptr) {
+        mtp_ring_tag_slot_kernel<<<1, 1, 0, stream>>>(
+            mtp_kv.slot_logical_pos, d_mtp_pos, mtp_kv.max_tokens);
+    }
+    launch_gated_residual_mix(
+        d_out_streams, l0.mlp_hc, d_sub_y, d_post_a, d_mixed, d_post_b, work, cublas, 1, stream);
+    launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
+    launch_gated_residual_apply(d_out_streams, d_sub_y, d_post_b, 1, stream);
+
+    // 4. Collapse streams via mtp.final_mixer -> NanoSpec argmax OR shared 6-bpw lm_head + argmax
+    launch_gated_residual_mix(
+        d_out_streams, weights.mtp.final_mixer, nullptr, nullptr, d_mixed, nullptr, work, cublas, 1, stream);
+    if (d_out_tok_i64 != nullptr && weights.mtp_nanospec.valid()) {
+        launch_mtp_nanospec_argmax(
+            d_mixed, weights.lm_head, weights.mtp_nanospec,
+            d_tok_i32, reinterpret_cast<float*>(work), stream);
+        mtp_i32_to_i64_kernel<<<1, 1, 0, stream>>>(d_tok_i32, d_out_tok_i64);
+    } else if (d_out_logits != nullptr) {
+        launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+        if (d_out_tok_i64 != nullptr) {
+            const int V = (weights.lm_head.out_features > 0)
+                ? weights.lm_head.out_features
+                : ModelConfig::VOCAB_SIZE;
+            launch_mtp_argmax_vocab(d_out_logits, work, d_out_tok_i64, V, stream);
+        }
+    }
+
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 // Prefill / refresh MTP QSA KV cache for M positions [mtp_pos .. mtp_pos + M - 1]
 // using exact backbone streams `d_in_streams[M, 8192]` and next-token IDs `tokens_next[M]`.
 // Only runs up through mtp.layers.0.self_attn (skips MoE + final_mixer + lm_head).
@@ -472,6 +674,14 @@ void test_launch_mtp_norm_embed(
 ) {
     mtp_norm_embed_kernel<<<M, 256, 0, stream>>>(emb_bf16, norm_w_p1, out_f16, out_suh);
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+bool mtp_graph_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_MTP_GRAPH");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    return enabled;
 }
 
 } // namespace hf

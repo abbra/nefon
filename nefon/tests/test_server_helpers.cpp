@@ -1326,6 +1326,42 @@ int main() {
                   "64K-128K bucket prefill_tps_p50 == 900.0");
             check(ContextScaleStats::bucket_index(1048576) == ContextScaleStats::kNumBuckets - 1,
                   "1M+ context maps to final bucket");
+
+            // Issue #29: LiveTelemetry TPOT p50/p99 ring buffer & wraparound
+            LiveTelemetry tpot_lt;
+            check(tpot_lt.tpot_sample_count() == 0 && tpot_lt.tpot_p50_ms() == 0.0 && tpot_lt.tpot_p99_ms() == 0.0,
+                  "LiveTelemetry TPOT empty state returns 0.0");
+            for (int i = 1; i <= 100; ++i) {
+                tpot_lt.record_tpot_ms(static_cast<double>(i));
+            }
+            check(tpot_lt.tpot_sample_count() == 100, "LiveTelemetry TPOT records 100 samples");
+            check(std::fabs(tpot_lt.tpot_p50_ms() - 50.5) < 0.05, "LiveTelemetry TPOT p50 == 50.5 ms");
+            check(std::fabs(tpot_lt.tpot_p99_ms() - 99.01) < 0.05, "LiveTelemetry TPOT p99 == 99.01 ms");
+            // Burst recording splits total burst ms across count tokens
+            tpot_lt.record_tpot_ms(20.0, 4);
+            check(tpot_lt.tpot_sample_count() == 104, "LiveTelemetry TPOT burst records count samples");
+            // Ring buffer wraparound caps size at 4096 and retains latest values
+            for (int i = 0; i < 4200; ++i) {
+                tpot_lt.record_tpot_ms(6.25);
+            }
+            check(tpot_lt.tpot_sample_count() == 4096, "LiveTelemetry TPOT ring caps at 4096 samples");
+            check(std::fabs(tpot_lt.tpot_p50_ms() - 6.25) < 1e-6 &&
+                  std::fabs(tpot_lt.tpot_p99_ms() - 6.25) < 1e-6,
+                  "LiveTelemetry TPOT ring wraparound overwrites stale entries");
+
+            // Speculative burst coalescing: 15 ms step emitting 3 tokens (15.0, 0.007, 0.006 ms)
+            // amortizes to ~5.004 ms/tok instead of polluting p50 with 0.007 ms loop ticks!
+            LiveTelemetry burst_lt;
+            burst_lt.record_tpot_interval_ms(15.0, 1);
+            burst_lt.record_tpot_interval_ms(0.007, 1);
+            burst_lt.record_tpot_interval_ms(0.006, 1);
+            burst_lt.record_tpot_interval_ms(12.0, 1);
+            burst_lt.record_tpot_interval_ms(0.005, 1);
+            burst_lt.flush_pending_tpot_burst();
+            check(burst_lt.tpot_sample_count() == 5, "LiveTelemetry burst coalescing preserves total token count");
+            check(std::fabs(burst_lt.tpot_p50_ms() - 5.00433) < 0.01 &&
+                  std::fabs(burst_lt.tpot_p99_ms() - 6.0025) < 0.01,
+                  "LiveTelemetry burst coalescing amortizes speculative steps cleanly");
         }
 
         // Offline --eval-logits CLI parsing & validation (Issue #38)

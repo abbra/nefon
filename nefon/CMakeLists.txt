@@ -208,6 +208,7 @@ if(BUILD_TESTING)
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
             tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu tests/test_spinormind_sparse.cu
             tests/test_fixed_frame_kv.cu tests/test_mtp_idx_reuse.cu
+            tests/test_mtp_graph_telemetry.cu
             tests/test_exl3_multi_bpw.cu
             PROPERTIES LANGUAGE HIP)
     endif()
@@ -326,6 +327,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_mtp_idx_reuse PRIVATE nefon_core)
     add_test(NAME mtp_idx_reuse COMMAND test_mtp_idx_reuse)
     set_tests_properties(mtp_idx_reuse PROPERTIES LABELS "gpu")
+
+    # Graph-captured K-step MTP draft loop parity across dense/sparse regimes (Issue #29, GPU).
+    add_executable(test_mtp_graph_telemetry tests/test_mtp_graph_telemetry.cu)
+    target_link_libraries(test_mtp_graph_telemetry PRIVATE nefon_core)
+    add_test(NAME mtp_graph_telemetry COMMAND test_mtp_graph_telemetry)
+    set_tests_properties(mtp_graph_telemetry PROPERTIES LABELS "gpu")
 
     # PLE fused key/value projection decode parity for M = 1, 2, 4, 6, 7, 8 (CPU FP32 reference).
     add_executable(test_ple_decode_parity tests/test_ple_decode_parity.cu)

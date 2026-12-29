@@ -779,6 +779,36 @@ void launch_mtp_single_step(
     int32_t* d_out_tok_i32 = nullptr,
     int idx_reuse_mode = 0
 );
+// Graph-capturable MTP draft packet (Issue #29): holds per-step device-resident logical
+// positions and chained draft token IDs so a single CUDA/HIP Graph runs all k=1..7 draft steps
+// with zero host launch gaps and zero per-step D2H syncs.
+struct alignas(256) MtpGraphPacket {
+    static constexpr int MAX_DRAFT_STEPS = 8;
+    int32_t step_pos[MAX_DRAFT_STEPS];
+    int64_t draft_toks[MAX_DRAFT_STEPS + 1]; // [0]=pending_token, [k+1]=argmax(step k)
+};
+
+// Runtime toggle `NEFON_MTP_GRAPH=1/0` (default 1; =0 restores eager per-step MTP draft loop).
+bool mtp_graph_enabled();
+
+// Graph-capturable single MTP draft step reading `*d_tok_id` from zero-copy mapped BF16
+// `d_embed_mapped` and `*d_mtp_pos` on GPU, writing greedy argmax to `*d_out_tok_i64`.
+void launch_mtp_single_step_graphable(
+    const float* d_in_streams,
+    const int64_t* d_tok_id,
+    const __nv_bfloat16* d_embed_mapped,
+    const int32_t* d_mtp_pos,
+    bool force_sparse_graph,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    int64_t* d_out_tok_i64,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
     const int64_t* tokens_next,  // [M] host token IDs for positions mtp_pos+1..mtp_pos+M

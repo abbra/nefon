@@ -406,6 +406,19 @@ public:
     size_t vram_weights_mib() const { return weights_.total_gpu_weight_bytes >> 20; }
     cudaStream_t compute_stream() const { return stream_compute_; }
 
+    // CUDA/HIP Graph execution hit-rate telemetry (Issue #29)
+    uint64_t graph_hits() const { return graph_hits_.load(std::memory_order_relaxed); }
+    uint64_t graph_misses() const { return graph_misses_.load(std::memory_order_relaxed); }
+    double graph_hit_rate() const {
+        const uint64_t h = graph_hits_.load(std::memory_order_relaxed);
+        const uint64_t m = graph_misses_.load(std::memory_order_relaxed);
+        return (h + m > 0) ? (static_cast<double>(h) / static_cast<double>(h + m)) : 1.0;
+    }
+    void reset_graph_stats() {
+        graph_hits_.store(0, std::memory_order_relaxed);
+        graph_misses_.store(0, std::memory_order_relaxed);
+    }
+
     const Qwen4ModelWeights& weights() const { return weights_; }
     const DualSlotRecurrentState& state() const { return state_; }
     const QsaPagedKvCache& kv_cache() const { return kv_; }
@@ -473,8 +486,11 @@ private:
     float*         d_dfly_probs_sub_= nullptr; // [6, 32768] FlashHead-32K draft probs on GPU
     DFly2RuntimePacket* h_dfly_pkt_ = nullptr; // pinned host packet
     DFly2RuntimePacket* d_dfly_pkt_ = nullptr; // GPU packet
+    MtpGraphPacket*     h_mtp_pkt_  = nullptr; // pinned host packet for graph-captured MTP drafts
+    MtpGraphPacket*     d_mtp_pkt_  = nullptr; // GPU packet for graph-captured MTP drafts
     cudaGraphExec_t graph_dfly2_exec_[6] = {}; // cached static CUDA Graph per draft_k in [1..5]
     cudaGraphExec_t graph_df2_head_exec_[8] = {}; // cached static CUDA Graph for DFlash-2 lm_head + topk16 per draft_k in [1..7]
+    cudaGraphExec_t graph_mtp_exec_[MtpGraphPacket::MAX_DRAFT_STEPS + 1][2] = {}; // [draft_k][is_sparse]
     void*          d_work_scratch_  = nullptr; // remaining ~385 MiB scratch
     size_t         work_scratch_bytes_ = 0;
 
@@ -537,10 +553,13 @@ private:
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
+    mutable std::atomic<uint64_t> graph_hits_{0};
+    mutable std::atomic<uint64_t> graph_misses_{0};
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);
     void capture_batch_graph(int B, int is_sparse);
+    void capture_mtp_graph(int draft_k, int is_sparse);
     void destroy_m1_graphs();
 
     // Shared Batched Halo-Warmed Seeded Contiguous Exact 1x Span Refresher (Prefill Stage 3b + LazyPHOTON Decode!)

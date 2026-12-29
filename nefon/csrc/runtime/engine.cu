@@ -1052,6 +1052,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_spec_acc_      = sb.alloc_typed<int32_t>(1);
     d_dfly_probs_sub_= sb.alloc_typed<float>(6ULL * 65536ULL);
     d_dfly_pkt_      = sb.alloc_typed<DFly2RuntimePacket>(1);
+    d_mtp_pkt_       = sb.alloc_typed<MtpGraphPacket>(1);
     d_m1_packet_     = sb.alloc_typed<M1InputPacket>(1);
     d_m1_seq16_      = sb.alloc_typed<int32_t>(ModelConfig::PLE_NUM_HEADS);
     d_ver_pkt_       = sb.alloc_typed<VerifyInputPacket>(1);
@@ -1063,8 +1064,9 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     work_scratch_bytes_ = sb.capacity() - sb.used() - 4096;
     d_work_scratch_  = sb.alloc(work_scratch_bytes_);
 
-    // Allocate 16-slot pinned host packet ring + DFly2 & Verify runtime packets
+    // Allocate 16-slot pinned host packet ring + DFly2, MTP & Verify runtime packets
     HF_CUDA_CHECK(cudaHostAlloc(&h_dfly_pkt_, sizeof(DFly2RuntimePacket), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_pkt_, sizeof(MtpGraphPacket), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_ver_pkt_, sizeof(VerifyInputPacket), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_batch_pkt_, sizeof(BatchDecodePacket), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_batch_dma_, cudaEventDisableTiming));
@@ -1177,6 +1179,33 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             for (int s = 0; s < 2; ++s) {
                 for (int sp = 0; sp < 2; ++sp) {
                     for (int m = 2; m <= precap_m; ++m) {
+                        capture_verify_graph(s, m, sp);
+                    }
+                }
+            }
+        }
+        // Issue #29: pre-capture bucketed verify widths + graph-captured K-step MTP draft chains
+        // at startup so Request #1 hits 100% steady-state graph replay with zero cold capture spikes.
+        if (weights_.mtp.loaded) {
+            constexpr int kMtpVerifyBuckets[] = {2, 3, 4, 5, 6, 7, 8};
+            for (int s = 0; s < 2; ++s) {
+                for (int sp = 0; sp < 2; ++sp) {
+                    for (int m : kMtpVerifyBuckets) {
+                        capture_verify_graph(s, m, sp);
+                    }
+                }
+            }
+            if (mtp_graph_enabled() && d_embed_mapped_ != nullptr && !weights_.mtp_nanospec.valid()) {
+                for (int k = 1; k <= 3; ++k) {
+                    for (int sp = 0; sp < 2; ++sp) {
+                        capture_mtp_graph(k, sp);
+                    }
+                }
+            }
+        } else if (cfg_.ngram_draft) {
+            for (int s = 0; s < 2; ++s) {
+                for (int sp = 0; sp < 2; ++sp) {
+                    for (int m = 2; m <= 4; ++m) {
                         capture_verify_graph(s, m, sp);
                     }
                 }
@@ -1340,6 +1369,14 @@ void HyperFoldEngine::destroy_m1_graphs() {
         if (graph_df2_head_exec_[k]) {
             cudaGraphExecDestroy(graph_df2_head_exec_[k]);
             graph_df2_head_exec_[k] = nullptr;
+        }
+    }
+    for (int k = 0; k <= MtpGraphPacket::MAX_DRAFT_STEPS; ++k) {
+        for (int sp = 0; sp < 2; ++sp) {
+            if (graph_mtp_exec_[k][sp]) {
+                cudaGraphExecDestroy(graph_mtp_exec_[k][sp]);
+                graph_mtp_exec_[k][sp] = nullptr;
+            }
         }
     }
     for (int s = 0; s < 2; ++s) {
@@ -1700,6 +1737,46 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
     state_.committed = saved_committed;
 }
 
+void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
+    if (draft_k < 1 || draft_k > MtpGraphPacket::MAX_DRAFT_STEPS ||
+        !weights_.mtp.loaded || d_embed_mapped_ == nullptr || d_mtp_pkt_ == nullptr ||
+        graph_mtp_exec_[draft_k][is_sparse] != nullptr) {
+        return;
+    }
+
+    cudaGraph_t graph = nullptr;
+    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+    const bool use_nanospec = weights_.mtp_nanospec.valid();
+    for (int k = 0; k < draft_k; ++k) {
+        const float* cur_in = (k == 0) ? d_prev_streams_
+                                       : ((k & 1) ? d_mtp_streams_a_ : d_mtp_streams_b_);
+        float* nxt_out = (k & 1) ? d_mtp_streams_b_ : d_mtp_streams_a_;
+        launch_mtp_single_step_graphable(
+            cur_in,
+            &d_mtp_pkt_->draft_toks[k],
+            d_embed_mapped_,
+            &d_mtp_pkt_->step_pos[k],
+            /*force_sparse_graph=*/(is_sparse != 0),
+            weights_,
+            mtp_kv_,
+            nxt_out,
+            use_nanospec ? nullptr : d_mtp_logits_,
+            &d_mtp_pkt_->draft_toks[k + 1],
+            d_work_scratch_,
+            cublas_,
+            stream_compute_);
+    }
+    HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
+    cudaError_t irc = cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse], graph, nullptr, nullptr, 0);
+    HF_CUDA_CHECK(cudaGraphDestroy(graph));
+    if (irc == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        graph_mtp_exec_[draft_k][is_sparse] = nullptr;
+    } else {
+        HF_CUDA_CHECK(irc);
+    }
+}
+
 void HyperFoldEngine::release() {
     stop_prefetch_async();
     destroy_m1_graphs();
@@ -1707,6 +1784,7 @@ void HyperFoldEngine::release() {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
     }
     if (h_dfly_pkt_) { cudaFreeHost(h_dfly_pkt_); h_dfly_pkt_ = nullptr; }
+    if (h_mtp_pkt_) { cudaFreeHost(h_mtp_pkt_); h_mtp_pkt_ = nullptr; }
     if (h_ver_pkt_) { cudaFreeHost(h_ver_pkt_); h_ver_pkt_ = nullptr; }
     if (h_batch_pkt_) { cudaFreeHost(h_batch_pkt_); h_batch_pkt_ = nullptr; }
     if (ev_batch_dma_) { cudaEventDestroy(ev_batch_dma_); ev_batch_dma_ = nullptr; }
@@ -2305,9 +2383,13 @@ const float* HyperFoldEngine::forward_tokens(
 
         const int slot = state_.committed;
         const int is_sparse = (kv_.seq_len >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
-        if (graph_m1_exec_[slot][is_sparse] == nullptr) {
+        const bool was_cached = (graph_m1_exec_[slot][is_sparse] != nullptr);
+        if (!was_cached) {
             capture_m1_graph(slot, is_sparse);
             last_step_had_overhead_ = true;
+            graph_misses_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            graph_hits_.fetch_add(1, std::memory_order_relaxed);
         }
 
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -2333,6 +2415,9 @@ const float* HyperFoldEngine::forward_tokens(
         last_fwd_computed_argmax_ = true;
         if (lazy_active_) maybe_lazy_refresh_decode();
         return d_logits_;
+    }
+    if (M == 1 && compute_logits && hooks == nullptr) {
+        graph_misses_.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Process in chunks up to cfg_.max_prefill_chunk (512)
@@ -3018,8 +3103,12 @@ const float* HyperFoldEngine::forward_batch_decode_logits(const int32_t* slot_id
     }
 
     const int is_sparse = (max_past >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
-    if (graph_batch_exec_[B][is_sparse] == nullptr) {
+    const bool was_cached = (graph_batch_exec_[B][is_sparse] != nullptr);
+    if (!was_cached) {
         capture_batch_graph(B, is_sparse);
+        graph_misses_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        graph_hits_.fetch_add(1, std::memory_order_relaxed);
     }
 
     HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -6073,13 +6162,13 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    // Keep persistent CUDA/HIP verify graphs for M <= 6 (hot DFlash2/MTP steady-state),
-    // tree verify (branch_b > 0), and any pre-captured graph (e.g. DFlash-2 M=7..8).
+    // Keep persistent CUDA/HIP verify graphs for M <= 8 (hot DFlash2/MTP/n-gram steady-state),
+    // tree verify (branch_b > 0), and any pre-captured graph.
     // Occasional long GaaD-lite linear drafts (M = 9..16 without a pre-captured graph) run
     // via the eager path below so we never lazily instantiate extra 40-layer graphs and OOM.
     const int ver_slot = state_.committed;
     const int ver_is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
-    const bool allow_ver_graph = (M <= 6 || branch_b > 0 || graph_ver_exec_[ver_slot][M][ver_is_sparse] != nullptr);
+    const bool allow_ver_graph = (M <= 8 || branch_b > 0 || graph_ver_exec_[ver_slot][M][ver_is_sparse] != nullptr);
     if (!do_prof_ver && use_m1_cuda_graph_ && allow_ver_graph && host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         int64_t ver_hists[DualSlotRecurrentState::MAX_VERIFY_TOK][3] = {};
@@ -6101,8 +6190,9 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+        const bool was_cached = (graph_ver_exec_[slot][M][is_sparse] != nullptr);
         bool graph_ok = true;
-        if (graph_ver_exec_[slot][M][is_sparse] == nullptr) {
+        if (!was_cached) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (128ULL << 20)) {
                 graph_ok = false;
@@ -6115,6 +6205,12 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
                 d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
             cudaError_t lrc = cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_);
             if (lrc == cudaSuccess) {
+                if (was_cached) {
+                    graph_hits_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    last_step_had_overhead_ = true;
+                    graph_misses_.fetch_add(1, std::memory_order_relaxed);
+                }
                 return d_logits_;
             }
             if (lrc == cudaErrorMemoryAllocation) {
@@ -6126,6 +6222,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
             }
         }
     }
+    graph_misses_.fetch_add(1, std::memory_order_relaxed);
 
     if (ple_dma_in_flight_) {
         HF_CUDA_CHECK(cudaEventSynchronize(ev_ple_done_));
@@ -6376,35 +6473,89 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
     const bool mtp_idx_reuse = mtp_idx_reuse_enabled() && (mtp_base_pos >= 8192);
-    for (int k = 0; k < draft_k; ++k) {
-        const int idx_reuse_mode = mtp_idx_reuse ? (k == 0 ? 1 : 2) : 0;
-        int64_t d_tok = 0;
-        if (use_nanospec) {
-            auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
-            launch_mtp_single_step(
-                cur_streams, cur_tok, mtp_base_pos + k,
-                weights_, host_dma_, mtp_kv_,
-                next_streams, /*d_out_logits=*/nullptr, d_work_scratch_, cublas_, stream_compute_,
-                d_tok_i32, idx_reuse_mode);
-            int32_t tok32 = 0;
-            HF_CUDA_CHECK(cudaMemcpyAsync(&tok32, d_tok_i32, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
-            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
-            d_tok = static_cast<int64_t>(tok32);
-        } else {
-            launch_mtp_single_step(
-                cur_streams, cur_tok, mtp_base_pos + k,
-                weights_, host_dma_, mtp_kv_,
-                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
-                nullptr, idx_reuse_mode);
-            launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
-                                      d_work_scratch_, d_argmax_out_, stream_compute_);
-            HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
-            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    const bool mtp_span_linear = (mtp_base_pos + draft_k <= mtp_kv_.max_tokens) && (mtp_kv_.ring_wrapped_flag == 0);
+    const int mtp_sp_first = (mtp_base_pos >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+    const int mtp_sp_last  = ((mtp_base_pos + draft_k - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+    const bool mtp_nanospec_static = !use_nanospec ||
+        (weights_.mtp_nanospec.active_count == weights_.mtp_nanospec.cap);
+    const bool can_mtp_graph = mtp_graph_enabled() && use_m1_cuda_graph_ && !mtp_idx_reuse &&
+        mtp_span_linear && (mtp_sp_first == mtp_sp_last) && mtp_nanospec_static &&
+        d_embed_mapped_ != nullptr && h_mtp_pkt_ != nullptr && d_mtp_pkt_ != nullptr &&
+        draft_k <= MtpGraphPacket::MAX_DRAFT_STEPS;
+
+    bool ran_mtp_graph = false;
+    if (can_mtp_graph) {
+        const int sp = mtp_sp_first;
+        const bool was_cached = (graph_mtp_exec_[draft_k][sp] != nullptr);
+        if (!was_cached) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b >= (64ULL << 20)) {
+                capture_mtp_graph(draft_k, sp);
+            }
         }
-        verify_tokens[k + 1] = d_tok;
-        cur_tok = d_tok;
-        cur_streams = next_streams;
-        std::swap(next_streams, alt_streams);
+        if (graph_mtp_exec_[draft_k][sp] != nullptr) {
+            h_mtp_pkt_->draft_toks[0] = pending_token;
+            for (int k = 0; k < draft_k; ++k) {
+                h_mtp_pkt_->step_pos[k] = mtp_base_pos + k;
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_mtp_pkt_, h_mtp_pkt_, sizeof(MtpGraphPacket), cudaMemcpyHostToDevice, stream_compute_));
+            cudaError_t lrc = cudaGraphLaunch(graph_mtp_exec_[draft_k][sp], stream_compute_);
+            if (lrc == cudaSuccess) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    verify_tokens + 1, &d_mtp_pkt_->draft_toks[1],
+                    static_cast<size_t>(draft_k) * sizeof(int64_t),
+                    cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+                if (was_cached) {
+                    graph_hits_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    last_step_had_overhead_ = true;
+                    graph_misses_.fetch_add(1, std::memory_order_relaxed);
+                }
+                ran_mtp_graph = true;
+            } else if (lrc == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                cudaGraphExecDestroy(graph_mtp_exec_[draft_k][sp]);
+                graph_mtp_exec_[draft_k][sp] = nullptr;
+            } else {
+                HF_CUDA_CHECK(lrc);
+            }
+        }
+    }
+
+    if (!ran_mtp_graph) {
+        graph_misses_.fetch_add(1, std::memory_order_relaxed);
+        for (int k = 0; k < draft_k; ++k) {
+            const int idx_reuse_mode = mtp_idx_reuse ? (k == 0 ? 1 : 2) : 0;
+            int64_t d_tok = 0;
+            if (use_nanospec) {
+                auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
+                launch_mtp_single_step(
+                    cur_streams, cur_tok, mtp_base_pos + k,
+                    weights_, host_dma_, mtp_kv_,
+                    next_streams, /*d_out_logits=*/nullptr, d_work_scratch_, cublas_, stream_compute_,
+                    d_tok_i32, idx_reuse_mode);
+                int32_t tok32 = 0;
+                HF_CUDA_CHECK(cudaMemcpyAsync(&tok32, d_tok_i32, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+                d_tok = static_cast<int64_t>(tok32);
+            } else {
+                launch_mtp_single_step(
+                    cur_streams, cur_tok, mtp_base_pos + k,
+                    weights_, host_dma_, mtp_kv_,
+                    next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
+                    nullptr, idx_reuse_mode);
+                launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
+                                          d_work_scratch_, d_argmax_out_, stream_compute_);
+                HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            }
+            verify_tokens[k + 1] = d_tok;
+            cur_tok = d_tok;
+            cur_streams = next_streams;
+            std::swap(next_streams, alt_streams);
+        }
     }
 
     // 2. Parallel target verification on M = draft_k + 1 tokens!

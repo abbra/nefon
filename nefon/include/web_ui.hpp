@@ -175,6 +175,7 @@ class LiveTelemetry {
 public:
     static constexpr size_t kMaxHistory = 64;
     static constexpr size_t kMaxBuckets = 120;
+    static constexpr size_t kMaxTpotSamples = 4096;
 
     struct LifetimeBucket {
         uint64_t minute = 0;
@@ -237,23 +238,94 @@ public:
         active_prefix_hit_.store(prefix_hit, std::memory_order_relaxed);
     }
 
+    static int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     void mark_prefill_done(size_t prefix_hit, size_t initial_out_tokens = 1) {
+        flush_pending_tpot_burst();
         active_prefix_hit_.store(prefix_hit, std::memory_order_relaxed);
         active_output_tokens_.store(initial_out_tokens, std::memory_order_relaxed);
         active_first_token_ms_.store(now_ms(), std::memory_order_relaxed);
+        last_tok_ns_.store(now_ns(), std::memory_order_relaxed);
         active_phase_.store(2, std::memory_order_release);
     }
 
+    void record_tpot_ms(double ms, size_t count = 1) {
+        if (!(ms > 0.0) || !std::isfinite(ms) || count == 0) return;
+        const double per_tok = ms / static_cast<double>(count);
+        std::lock_guard<std::mutex> lk(tpot_mtx_);
+        push_tpot_locked(per_tok, count);
+    }
+
+    void flush_pending_tpot_burst() {
+        std::lock_guard<std::mutex> lk(tpot_mtx_);
+        flush_burst_locked();
+    }
+
+    // Coalesce sub-250us synchronous burst ticks (multiple tokens emitted by one speculative step)
+    // into a single amortized step latency so TPOT p50/p99 stays accurate under speculative decode.
     void add_output_tokens(size_t n_tokens, size_t n_reasoning = 0) {
         if (n_tokens > 0) {
-            active_output_tokens_.fetch_add(n_tokens, std::memory_order_relaxed);
+            const size_t prev = active_output_tokens_.fetch_add(n_tokens, std::memory_order_relaxed);
+            const int64_t now = now_ns();
+            const int64_t prev_ns = last_tok_ns_.exchange(now, std::memory_order_relaxed);
+            if (prev >= 1 && prev_ns > 0 && now > prev_ns && active_phase_.load(std::memory_order_relaxed) == 2) {
+                const double dt_ms = static_cast<double>(now - prev_ns) * 1e-6;
+                if (dt_ms < 60000.0) {
+                    record_tpot_interval_ms(dt_ms, n_tokens);
+                }
+            }
         }
         if (n_reasoning > 0) {
             active_reasoning_tokens_.fetch_add(n_reasoning, std::memory_order_relaxed);
         }
     }
 
+    // Deterministic entry point for burst-coalesced inter-token interval accounting (also unit-tested).
+    void record_tpot_interval_ms(double dt_ms, size_t n_tokens = 1) {
+        if (!(dt_ms > 0.0) || !std::isfinite(dt_ms) || n_tokens == 0) return;
+        std::lock_guard<std::mutex> lk(tpot_mtx_);
+        if (pending_burst_count_ > 0 && dt_ms < kBurstCoalesceMs) {
+            pending_burst_ms_ += dt_ms;
+            pending_burst_count_ += n_tokens;
+        } else {
+            flush_burst_locked();
+            pending_burst_ms_ = dt_ms;
+            pending_burst_count_ = n_tokens;
+        }
+    }
+
+    double tpot_percentile_ms(double q) const {
+        std::vector<double> tmp;
+        {
+            std::lock_guard<std::mutex> lk(tpot_mtx_);
+            tmp = tpot_samples_;
+            if (pending_burst_count_ > 0 && pending_burst_ms_ > 0.0) {
+                const double per_tok = pending_burst_ms_ / static_cast<double>(pending_burst_count_);
+                const size_t n = std::min<size_t>(pending_burst_count_, 16);
+                for (size_t i = 0; i < n; ++i) tmp.push_back(per_tok);
+            }
+            if (tmp.empty()) return 0.0;
+        }
+        std::sort(tmp.begin(), tmp.end());
+        const double idx = std::max(0.0, std::min(1.0, q)) * static_cast<double>(tmp.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = std::min(tmp.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        return tmp[lo] * (1.0 - frac) + tmp[hi] * frac;
+    }
+
+    double tpot_p50_ms() const { return tpot_percentile_ms(0.50); }
+    double tpot_p99_ms() const { return tpot_percentile_ms(0.99); }
+    size_t tpot_sample_count() const {
+        std::lock_guard<std::mutex> lk(tpot_mtx_);
+        return std::min(kMaxTpotSamples, tpot_samples_.size() + std::min<size_t>(pending_burst_count_, 16));
+    }
+
     void end_request() {
+        flush_pending_tpot_burst();
         active_phase_.store(0, std::memory_order_release);
     }
 
@@ -388,6 +460,34 @@ private:
     std::atomic<size_t> active_reasoning_tokens_{0};
     std::atomic<int64_t> active_start_ms_{0};
     std::atomic<int64_t> active_first_token_ms_{0};
+    std::atomic<int64_t> last_tok_ns_{0};
+
+    static constexpr double kBurstCoalesceMs = 0.25;
+    mutable std::mutex tpot_mtx_;
+    std::vector<double> tpot_samples_;
+    size_t tpot_cursor_ = 0;
+    double pending_burst_ms_ = 0.0;
+    size_t pending_burst_count_ = 0;
+
+    void push_tpot_locked(double per_tok, size_t count) {
+        const size_t n = std::min<size_t>(count, 16);
+        for (size_t i = 0; i < n; ++i) {
+            if (tpot_samples_.size() < kMaxTpotSamples) {
+                tpot_samples_.push_back(per_tok);
+            } else {
+                tpot_samples_[tpot_cursor_] = per_tok;
+                tpot_cursor_ = (tpot_cursor_ + 1) % kMaxTpotSamples;
+            }
+        }
+    }
+
+    void flush_burst_locked() {
+        if (pending_burst_count_ > 0 && pending_burst_ms_ > 0.0) {
+            push_tpot_locked(pending_burst_ms_ / static_cast<double>(pending_burst_count_), pending_burst_count_);
+        }
+        pending_burst_ms_ = 0.0;
+        pending_burst_count_ = 0;
+    }
 
     mutable std::mutex hist_mtx_;
     std::deque<RequestRecord> history_;

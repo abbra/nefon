@@ -1313,6 +1313,12 @@ void OpenAiHttpServer::run() {
             {"busy", busy_.load()},
             {"last_prefix_first_diff", last_prefix_first_diff_.load(std::memory_order_relaxed)},
             {"uptime_s", telemetry_.uptime_seconds()},
+            {"tpot_p50_ms", std::round(telemetry_.tpot_p50_ms() * 1000.0) / 1000.0},
+            {"tpot_p99_ms", std::round(telemetry_.tpot_p99_ms() * 1000.0) / 1000.0},
+            {"tpot_samples", telemetry_.tpot_sample_count()},
+            {"graph_hit_rate", std::round(engine_.graph_hit_rate() * 10000.0) / 10000.0},
+            {"graph_hits", engine_.graph_hits()},
+            {"graph_misses", engine_.graph_misses()},
             {"vram", {
                 {"used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
                 {"total_mib", std::round(tot_b / 104857.6) / 10.0},
@@ -1541,6 +1547,12 @@ void OpenAiHttpServer::run() {
         metric("gauge", "busy", "1 while a request is generating.", busy_.load() ? 1 : 0);
         metric("gauge", "seq_len", "Tokens in the engine's live sequence.", double(engine_.seq_len()));
         metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(effective_max_ctx()));
+        metric("gauge", "tpot_p50_ms", "Median inter-token decode latency (ms) over recent decode tokens.", telemetry_.tpot_p50_ms());
+        metric("gauge", "tpot_p99_ms", "99th-percentile inter-token decode latency (ms) over recent decode tokens.", telemetry_.tpot_p99_ms());
+        metric("gauge", "tpot_samples", "Number of inter-token latency samples in the TPOT ring buffer.", double(telemetry_.tpot_sample_count()));
+        metric("gauge", "graph_hit_rate", "Fraction of decode/verify/draft steps executing a cached CUDA/HIP graph.", engine_.graph_hit_rate());
+        metric("counter", "graph_hits_total", "Decode/verify/draft steps executed via a cached CUDA/HIP graph.", double(engine_.graph_hits()));
+        metric("counter", "graph_misses_total", "Decode/verify/draft steps that required cold graph capture or eager fallback.", double(engine_.graph_misses()));
         metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(tot_b - free_b));
         metric("gauge", "device_memory_total_bytes", "Device memory total.", double(tot_b));
         res.set_content(o, "text/plain; version=0.0.4");
