@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "eval_logits.hpp"
+#include "photon_prefix_layout.hpp"
 #include "tool_schema_index.hpp"
 #include "http_common.hpp"
 #include "server_helpers.hpp"
@@ -916,6 +917,15 @@ struct OpenAiHttpServer::BatchScheduler {
                                         static_cast<int>(next_job->prompt_ids.size()),
                                         [&](int64_t id) { return owner.tok_.decode_one(id, false); },
                                         std::max(512, owner.engine_.config().photon_front_exact)));
+                            }
+                            if (owner.engine_.has_photon() && owner.engine_.config().photon_entropy_gate &&
+                                hf::photon_entropy_gate_env_enabled() &&
+                                next_job->prompt_ids.size() >= static_cast<size_t>(owner.engine_.config().photon_threshold)) {
+                                owner.engine_.set_next_photon_structural_ratios(
+                                    hf::photon_classify_structural_from_tokens(
+                                        next_job->prompt_ids.data(),
+                                        static_cast<int>(next_job->prompt_ids.size()),
+                                        [&](int64_t id) { return owner.tok_.decode_one(id, false); }));
                             }
                             int restored = owner.engine_.prefill_with_prefix_cache(
                                 next_job->prompt_ids.data(),
@@ -2003,6 +2013,14 @@ void OpenAiHttpServer::run() {
                             [&](int64_t id) { return tok_.decode_one(id, false); },
                             std::max(512, engine_.config().photon_front_exact)));
                 }
+                if (engine_.has_photon() && engine_.config().photon_entropy_gate &&
+                    hf::photon_entropy_gate_env_enabled() &&
+                    prompt_ids.size() >= static_cast<size_t>(engine_.config().photon_threshold)) {
+                    engine_.set_next_photon_structural_ratios(
+                        hf::photon_classify_structural_from_tokens(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); }));
+                }
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -2535,14 +2553,22 @@ void OpenAiHttpServer::run() {
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
                     update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
                                              tok_, pids, req_tenant_salt);
-                    if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
-                    engine_.set_next_pinned_exact_ranges(
-                        hf::build_atomic_tool_pin_ranges_from_tokens(
-                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                            [&](int64_t id) { return tok_.decode_one(id, false); },
-                            std::max(512, engine_.config().photon_front_exact)));
-                }
-                const int restored = engine_.prefill_with_prefix_cache(
+                    if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && pids.size() >= 4096) {
+                        engine_.set_next_pinned_exact_ranges(
+                            hf::build_atomic_tool_pin_ranges_from_tokens(
+                                pids.data(), static_cast<int>(pids.size()),
+                                [&](int64_t id) { return tok_.decode_one(id, false); },
+                                std::max(512, engine_.config().photon_front_exact)));
+                    }
+                    if (engine_.has_photon() && engine_.config().photon_entropy_gate &&
+                        hf::photon_entropy_gate_env_enabled() &&
+                        pids.size() >= static_cast<size_t>(engine_.config().photon_threshold)) {
+                        engine_.set_next_photon_structural_ratios(
+                            hf::photon_classify_structural_from_tokens(
+                                pids.data(), static_cast<int>(pids.size()),
+                                [&](int64_t id) { return tok_.decode_one(id, false); }));
+                    }
+                    const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
                         /*use_prefix_cache=*/!has_visuals_stream,
@@ -3443,6 +3469,14 @@ void OpenAiHttpServer::run() {
                             [&](int64_t id) { return tok_.decode_one(id, false); },
                             std::max(512, engine_.config().photon_front_exact)));
                 }
+                if (engine_.has_photon() && engine_.config().photon_entropy_gate &&
+                    hf::photon_entropy_gate_env_enabled() &&
+                    prompt_ids.size() >= static_cast<size_t>(engine_.config().photon_threshold)) {
+                    engine_.set_next_photon_structural_ratios(
+                        hf::photon_classify_structural_from_tokens(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            [&](int64_t id) { return tok_.decode_one(id, false); }));
+                }
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
@@ -3728,14 +3762,22 @@ void OpenAiHttpServer::run() {
                                      static_cast<int>(pids.size()) + max_tokens + 16, req_tenant_salt);
                     update_prefix_first_diff(last_prompt_tokens_, last_prompt_tenant_salt_, last_prefix_first_diff_,
                                              tok_, pids, req_tenant_salt);
-                    if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && prompt_ids.size() >= 4096) {
-                    engine_.set_next_pinned_exact_ranges(
-                        hf::build_atomic_tool_pin_ranges_from_tokens(
-                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                            [&](int64_t id) { return tok_.decode_one(id, false); },
-                            std::max(512, engine_.config().photon_front_exact)));
-                }
-                const int restored = engine_.prefill_with_prefix_cache(
+                    if (engine_.has_photon() && hf::atomic_tool_schema_enabled() && pids.size() >= 4096) {
+                        engine_.set_next_pinned_exact_ranges(
+                            hf::build_atomic_tool_pin_ranges_from_tokens(
+                                pids.data(), static_cast<int>(pids.size()),
+                                [&](int64_t id) { return tok_.decode_one(id, false); },
+                                std::max(512, engine_.config().photon_front_exact)));
+                    }
+                    if (engine_.has_photon() && engine_.config().photon_entropy_gate &&
+                        hf::photon_entropy_gate_env_enabled() &&
+                        pids.size() >= static_cast<size_t>(engine_.config().photon_threshold)) {
+                        engine_.set_next_photon_structural_ratios(
+                            hf::photon_classify_structural_from_tokens(
+                                pids.data(), static_cast<int>(pids.size()),
+                                [&](int64_t id) { return tok_.decode_one(id, false); }));
+                    }
+                    const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
                         /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
                         /*use_prefix_cache=*/!has_visuals_stream,

@@ -131,6 +131,16 @@ struct EngineRuntimeConfig {
     // 2048-10240 when cold turns must see a large <tools> block exactly; a cache-hit
     // turn does not depend on it.
     int photon_front_exact = 512;
+    // Causal Exact-Tail Window (Issue #24): trailing tokens forced to 1:1 exact resolution
+    // matching the QSA local/selection window (0 = engine default 2304 w/ PrefixRing or 1024;
+    // set e.g. 2048-4096 via --photon-tail-exact).
+    int photon_tail_exact = 0;
+    // Entropy-Gated PHOTON dynamic 1:1 / 4:1 / 8:1 compression (Issue #24; opt-out via
+    // --no-photon-entropy-gate or NEFON_PHOTON_ENTROPY_GATE=0).
+    bool photon_entropy_gate = true;
+    float photon_entropy_tau_mid = 1.22f;
+    float photon_entropy_tau_high = 1.36f;
+    float photon_entropy_max_exact_frac = 0.25f;
     // Decode-time LazyPHOTON refresh budget (-1 = engine default: 1 burst x 4 tiles on CUDA;
     // 0 = disable decode-time bursts for max decode throughput after prefill/probe refresh).
     int photon_lazy_bursts = -1;

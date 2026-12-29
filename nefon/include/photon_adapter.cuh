@@ -37,10 +37,11 @@ struct PhotonHeader {
 };
 
 struct PhotonGdnLayerGate {
-    const float* decay_mult = nullptr; // [32] exp(log_decay_mult), ~8.0 for C=8 post-L2 GDN layers
-    const float* beta_bias  = nullptr; // [32] additive pre-sigmoid bias on b_t
-    const float* v_scale    = nullptr; // [32] multiplicative value write scale
-    const float* c_eff      = nullptr; // [32] closed-form multi-step Delta-rule exponent: beta_eff = 1 - (1 - beta)^c_eff
+    const float* decay_mult   = nullptr; // [32] exp(log_decay_mult), ~8.0 for C=8 post-L2 GDN layers
+    const float* beta_bias    = nullptr; // [32] additive pre-sigmoid bias on b_t
+    const float* v_scale      = nullptr; // [32] multiplicative value write scale
+    const float* c_eff        = nullptr; // [32] closed-form multi-step Delta-rule exponent: beta_eff = 1 - (1 - beta)^c_eff
+    const uint8_t* step_spans = nullptr; // optional [M] per-step span {1, 4, 8} for mixed 1:1/4:1/8:1 PHOTON (Issue #24)
 };
 
 struct PhotonQsaSkipLayer {
@@ -113,6 +114,15 @@ struct QsaPhotonCoarseHooks {
     //   In forward_tokens:     [10, total_M, 4, 128] FP16 (per-layer stride = dump_idx_q_layer_stride elems)
     half*          dump_idx_q_nope_out     = nullptr;
     size_t         dump_idx_q_layer_stride = 0;
+    // Optional Issue #24 Mixed 1:1 / 4:1 / 8:1 Entropy-Gated PHOTON Schedule:
+    // When mixed_win_tokens > 0, each step m in [0..M-1] has its exact logical RoPE center
+    // `d_step_rope_pos[m]`, causal upper token bound `d_step_causal_end[m]`, and span `d_step_span[m]`
+    // in {1, 4, 8}, while `d_tok_to_step[rel_t]` maps every token in [0..mixed_win_tokens-1] to step m.
+    const float*   d_step_rope_pos         = nullptr; // [M] FP32 exact logical RoPE center
+    const int32_t* d_step_causal_end       = nullptr; // [M] INT32 last logical token covered by step m
+    const int32_t* d_tok_to_step           = nullptr; // [mixed_win_tokens] INT32 token -> step index
+    const uint8_t* d_step_span             = nullptr; // [M] UINT8 span in {1, 4, 8}
+    int            mixed_win_tokens        = 0;       // 0 => legacy uniform coarse_c schedule
 };
 
 // ============================================================================
@@ -222,6 +232,56 @@ void launch_photon_skip_kv_write_mode_a(
     int base_token_pos,             // exact starting token position (multiple of 8)
     int M_c,                        // number of C=8 chunks
     void* d_scratch,                // >= 64 MiB
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
+// Issue #24: Post-L2 Surprisal / Hidden-Delta Gate (GPU):
+// Measures per-8-token-group mean normalized hidden delta `||h_t - h_{t-1}||_2 / (||h_t||_2 + eps)`
+// directly on exact Post-L2 `h_bar_2` [N_tok, 2048] FP16 -> `d_delta_out` [N_tok / 8] FP32.
+void launch_photon_post_l2_surprisal(
+    const half* d_h_bar_2,          // [N_tok, 2048] FP16
+    float* d_delta_out,             // [N_tok / 8] FP32
+    int N_tok,                      // positive multiple of 8
+    cudaStream_t stream
+);
+
+// Issue #24: Mixed 1:1 / 4:1 / 8:1 Post-L2 Chunker (GPU):
+// Pools FP16 Post-L2 4-stream tensor `d_h2_streams_f16` [win_tokens, 4, 2048] according to
+// per-step `(d_step_tok_start[m], d_step_span[m])` where span in {1, 4, 8}:
+//   - span == 1: exact verbatim copy (zero pooling distortion)
+//   - span == 4: RMS-energy-preserving 4->1 weighted pool
+//   - span == 8: RMS-energy-preserving 8->1 weighted pool
+void launch_photon_mixed_pool_post_l2(
+    const half* d_h2_streams_f16,   // [win_tokens, 4, 2048] FP16
+    const float* d_gate_pos_bias,   // [4, 8] FP32 (optional, nullptr => uniform weights)
+    const int32_t* d_step_tok_start,// [M_sched] INT32 window-relative start token
+    const uint8_t* d_step_span,     // [M_sched] UINT8 span in {1, 4, 8}
+    float* d_mixed_streams_out,     // [M_sched, 4, 2048] FP32
+    int M_sched,
+    cudaStream_t stream
+);
+
+// Issue #24: Mixed 1:1 / 4:1 / 8:1 Mode-A Skip-KV Writer (GPU):
+// For `span == 1` steps writes exact (k_step_raw, v_step, idx_k_step_raw) directly with zero
+// Skip-KV approximation; for `span == 4` and `span == 8` steps applies exact-position Mode-A
+// Skip-KV residuals from `h_bar_2` with exact `k_norm_p1` and true logical `pos_id` NEOX RoPE!
+void launch_photon_skip_kv_mixed_write_mode_a(
+    const float* k_step_raw,        // [M_sched, 512] FP32
+    const float* v_step,            // [M_sched, 512] FP32
+    const float* idx_qk_step,       // [M_sched, 640] FP32 (raw K at cols 512..639)
+    const half* h_bar_2,            // [win_tokens, 2048] FP16
+    const int32_t* d_tok_to_step,   // [win_tokens] INT32
+    const uint8_t* d_step_span,     // [M_sched] UINT8
+    const PhotonQsaSkipLayer& skip,
+    const QSAWeights& qsa,
+    int qsa_ord,
+    QsaPagedKvCache& kv,
+    const Tier2ColdKvPool* tier2,
+    int base_token_pos,
+    int win_tokens,
+    int M_sched,
+    void* d_scratch,
     cublasHandle_t cublas,
     cudaStream_t stream
 );

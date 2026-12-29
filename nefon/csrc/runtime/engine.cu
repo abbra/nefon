@@ -4287,6 +4287,10 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                                  std::to_string(total_M) + " > " +
                                  std::to_string(total_context_capacity()) + ")");
     }
+    struct PhotonHintCleaner {
+        std::vector<uint8_t>& ratios;
+        ~PhotonHintCleaner() { ratios.clear(); }
+    } photon_hint_cleaner{next_photon_structural_ratios_};
     disarm_lazy_photon();
     if (!photon_.loaded || (total_M - start_offset) < cfg_.photon_threshold) {
         return forward_tokens(full_tokens + start_offset, total_M - start_offset, compute_logits, nullptr);
@@ -4338,14 +4342,16 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     // Invariant 4 (PHOTON v3): L0 -> L1.ple -> L1 -> L2 run at EXACT 1x resolution.
     // Partition N_pre as a multiple of 48 (6 x C=8 chunks = 12 QSA blocks -> gap-free 48-tok refresh tiles!)
-    // leaving trailing N_tail >= 2,304 tokens when PrefixRing is enabled so a 2,048-boundary falls inside exact tail.
-    const PhotonSplit split = photon_split_prefix(M, eff_start, cfg_.photon_mode_b, prefix_ring_.enabled());
+    // leaving trailing N_tail >= max(2304, photon_tail_exact) when PrefixRing is enabled so a 2,048-boundary falls inside exact tail.
+    const PhotonSplit split = photon_split_prefix(
+        M, eff_start, cfg_.photon_mode_b, prefix_ring_.enabled(), cfg_.photon_tail_exact);
     const int align_unit = split.align_unit;
-    const int min_tail_env = []() {
+    const int min_tail_env = [&]() {
         const char* s = std::getenv("HF_PHOTON_DSA_MIN_TAIL");
         if (s) return std::atoi(s);
         const char* d = std::getenv("HF_DIAG_MIN_TAIL");
         if (d) return std::atoi(d);
+        if (cfg_.photon_tail_exact > 0) return 0; // explicit --photon-tail-exact wins over default 12288
         const char* dsa = std::getenv("HF_PHOTON_DSA");
         return (dsa && std::atoi(dsa) != 0) ? 12288 : 0;
     }();
@@ -4498,7 +4504,12 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     active_gdn_ckpt_root_ = compute_gdn_ckpt_root(full_tokens, total_M);
     GdnCkptBucket* cur_ckpt_bucket = v4_ckpt_save ? &reset_gdn_ckpt_bucket(active_gdn_ckpt_root_) : nullptr;
     int last_ckpt_saved_pos = -v4_ckpt_stride;
-    const int MAX_WIN = diag_reslift ? 1008 : (v4_ckpt_save ? 2016 : ((align_unit == 48) ? 8160 : std::min(8192, cfg_.max_prefill_chunk * 8))); // 8,160 = 170 x 48 = 1020 x 8!
+    const bool use_entropy_gate =
+        !cfg_.photon_mode_b && !diag_reslift &&
+        cfg_.photon_entropy_gate && photon_entropy_gate_env_enabled() &&
+        (work_scratch_bytes_ >= (128ULL << 20));
+    const int MAX_WIN_BASE = diag_reslift ? 1008 : (v4_ckpt_save ? 2016 : ((align_unit == 48) ? 8160 : std::min(8192, cfg_.max_prefill_chunk * 8))); // 8,160 = 170 x 48 = 1020 x 8!
+    const int MAX_WIN = use_entropy_gate ? std::min(MAX_WIN_BASE, 2016) : MAX_WIN_BASE;
     float* d_rl_h2_full   = nullptr;
     float* d_rl_h2_coarse = nullptr;
     float* d_rl_htok      = nullptr;
@@ -4531,16 +4542,51 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const Tier2ColdKvPool* t2 = tier2_kv_.enabled ? &tier2_kv_ : nullptr;
 
     // Partition static d_work_scratch_ cleanly (ZERO runtime cudaMalloc!):
-    //   [0 .. 32 MiB)    : d_photon_hbar   [MAX_WIN, 2048] FP16
-    //   [32 .. 64 MiB)   : d_photon_coarse [MAX_WIN/8, 4, 2048] FP32 (used during L0..L2, then copied to d_streams_)
-    //   [64 .. 342 MiB)  : scratch_l02     (278 MiB for L0..L2 & chunker)
-    //   [32 .. 342 MiB)  : scratch_l339    (310+ MiB for L3..L39)
-    //   [342 .. 352 MiB) : d_tile_sigs     [<= 10,240 tiles, 512] FP16 (covers up to 491K compressed tokens!)
+    //   Legacy uniform C=8:
+    //     [0 .. 32 MiB)    : d_photon_hbar   [MAX_WIN, 2048] FP16
+    //     [32 .. 64 MiB)   : d_photon_coarse [MAX_WIN/8, 4, 2048] FP32
+    //   Issue #24 Entropy-Gated Mixed 1:1/4:1/8:1 (MAX_WIN <= 2016):
+    //     [0 .. 8 MiB)     : d_photon_hbar   [<=2016, 2048] FP16 (7.875 MiB)
+    //     [8 .. 16 MiB)    : d_photon_coarse [<=252, 4, 2048] FP32 (7.875 MiB)
+    //     [16 .. 18 MiB)   : d_mixed_meta    (< 64 KiB, survives Stage 1 & Stage 2 untouched)
+    //     [32 .. 64 MiB)   : d_photon_h2_f16 [<=2016, 4, 2048] FP16 (31.5 MiB -> reclaimed by scratch_l339)
+    //   Common:
+    //     [64 .. 342 MiB)  : scratch_l02     (278 MiB for L0..L2 & chunker)
+    //     [32 .. 342 MiB)  : scratch_l339    (310+ MiB for L3..L39)
+    //     [342 .. 352 MiB) : d_tile_sigs     [<= 10,240 tiles, 512] FP16 (covers up to 491K compressed tokens!)
     uint8_t* ws = static_cast<uint8_t*>(d_work_scratch_);
     half*  d_photon_hbar   = reinterpret_cast<half*>(ws);
-    float* d_photon_coarse = reinterpret_cast<float*>(ws + (32ULL << 20));
+    float* d_photon_coarse = reinterpret_cast<float*>(ws + (use_entropy_gate ? (8ULL << 20) : (32ULL << 20)));
+    half*  d_photon_h2_f16 = use_entropy_gate ? reinterpret_cast<half*>(ws + (32ULL << 20)) : nullptr;
     void*  scratch_l02     = ws + (64ULL << 20);
     void*  scratch_l339    = ws + (32ULL << 20);
+
+    // Static device metadata slots for Issue #24 mixed schedule in [16 .. 18 MiB) (ZERO cudaMalloc!)
+    const int mixed_max_steps = std::min(cfg_.max_prefill_chunk, 1024);
+    float*   d_surprisal_out   = nullptr;
+    int32_t* d_step_tok_start  = nullptr;
+    float*   d_step_rope_pos   = nullptr;
+    int32_t* d_step_causal_end = nullptr;
+    int32_t* d_tok_to_step     = nullptr;
+    uint8_t* d_step_span       = nullptr;
+    if (use_entropy_gate) {
+        ScratchBumpAllocator mb(ws + (16ULL << 20), 2ULL << 20);
+        d_surprisal_out   = mb.alloc_typed<float>(static_cast<size_t>(MAX_WIN / 8));
+        d_step_tok_start  = mb.alloc_typed<int32_t>(static_cast<size_t>(mixed_max_steps));
+        d_step_rope_pos   = mb.alloc_typed<float>(static_cast<size_t>(mixed_max_steps));
+        d_step_causal_end = mb.alloc_typed<int32_t>(static_cast<size_t>(mixed_max_steps));
+        d_tok_to_step     = mb.alloc_typed<int32_t>(static_cast<size_t>(MAX_WIN));
+        d_step_span       = mb.alloc_typed<uint8_t>(static_cast<size_t>(mixed_max_steps));
+    }
+    // Persistent host staging vectors (outlive async H2D uploads across Stage 2 on both CUDA & HIP)
+    std::vector<float>   h_mixed_surprisal;
+    std::vector<int32_t> h_mixed_tok_start;
+    std::vector<float>   h_mixed_rope_pos;
+    std::vector<int32_t> h_mixed_causal_end;
+    std::vector<int32_t> h_mixed_tok_to_step;
+    std::vector<uint8_t> h_mixed_step_span;
+    std::vector<uint8_t> mixed_exact_blks(static_cast<size_t>(N_pre / 4), 0u);
+    static const bool dbg_photon_entropy = (std::getenv("HF_DEBUG_PHOTON") != nullptr);
     static constexpr int MAX_SIG_TILES = 10240;
     const size_t aux_off = (work_scratch_bytes_ >= (368ULL << 20)) ? (352ULL << 20) : (work_scratch_bytes_ - (12ULL << 20));
     const size_t sig_off = (work_scratch_bytes_ >= (368ULL << 20)) ? (342ULL << 20) : (work_scratch_bytes_ - (24ULL << 20));
@@ -4683,6 +4729,13 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     static_cast<size_t>(sub) * ModelConfig::HC_FLAT_DIM * sizeof(float),
                     cudaMemcpyDeviceToDevice, stream_compute_));
             }
+            if (use_entropy_gate && d_photon_h2_f16 != nullptr) {
+                const size_t n_h2_elems = static_cast<size_t>(sub) * ModelConfig::HC_FLAT_DIM;
+                trace_f32_to_f16_kernel<<<static_cast<unsigned int>((n_h2_elems + 255) / 256), 256, 0, stream_compute_>>>(
+                    d_streams_,
+                    d_photon_h2_f16 + static_cast<size_t>(sub_off) * ModelConfig::HC_FLAT_DIM,
+                    n_h2_elems);
+            }
 
             if (stage1_end == 3) {
                 // Compress Post-L2 H^(2) -> exact h_bar^(2) [sub, 2048] + C=8 H_coarse [sub/8, 4, 2048]
@@ -4706,27 +4759,114 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         }
 
         // ------------------------------------------------------------------
-        // STAGE 2: Coarse 1/C-Rate Sweep through L_{start} .. L39 on M_c2 chunks!
+        // STAGE 2: Coarse 1/C-Rate (or Issue #24 Mixed 1:1/4:1/8:1) Sweep through L_{start} .. L39!
         // ------------------------------------------------------------------
-        const int M_c2 = diag_reslift ? (win / diag_rl_c) : M_c;
+        bool run_mixed_step = false;
+        int M_c2 = diag_reslift ? (win / diag_rl_c) : M_c;
         const int stage2_start = diag_reslift ? diag_rl_start_l : 3;
-        if (diag_reslift && (diag_rl_c != 8 || diag_rl_start_l != 3)) {
-            photon_mean_pool_c_kernel<<<M_c2, 256, 0, stream_compute_>>>(
-                d_rl_h2_full, d_rl_h2_coarse, M_c2, diag_rl_c);
+        if (use_entropy_gate && d_photon_h2_f16 != nullptr) {
+            const int n_groups = win / 8;
+            launch_photon_post_l2_surprisal(d_photon_hbar, d_surprisal_out, win, stream_compute_);
+            h_mixed_surprisal.resize(static_cast<size_t>(n_groups));
             HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_streams_, d_rl_h2_coarse,
-                static_cast<size_t>(M_c2) * ModelConfig::HC_FLAT_DIM * sizeof(float),
-                cudaMemcpyDeviceToDevice, stream_compute_));
-        } else {
-            HF_CUDA_CHECK(cudaMemcpyAsync(
-                d_streams_, d_photon_coarse,
-                static_cast<size_t>(M_c2) * ModelConfig::HC_FLAT_DIM * sizeof(float),
-                cudaMemcpyDeviceToDevice, stream_compute_));
-            if (diag_reslift) {
+                h_mixed_surprisal.data(), d_surprisal_out,
+                static_cast<size_t>(n_groups) * sizeof(float),
+                cudaMemcpyDeviceToHost, stream_compute_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+
+            std::vector<uint8_t> win_cpu_ratios;
+            if (!next_photon_structural_ratios_.empty()) {
+                win_cpu_ratios.assign(static_cast<size_t>(n_groups),
+                                      static_cast<uint8_t>(PhotonGroupRatio::COARSE_8X));
+                for (int g = 0; g < n_groups; ++g) {
+                    const int g_abs = (kv_win_start + g * 8) / 8;
+                    if (g_abs >= 0 && static_cast<size_t>(g_abs) < next_photon_structural_ratios_.size()) {
+                        win_cpu_ratios[static_cast<size_t>(g)] = next_photon_structural_ratios_[static_cast<size_t>(g_abs)];
+                    }
+                }
+            } else {
+                win_cpu_ratios = photon_classify_structural_token_ids(suffix_tokens + pos, win);
+            }
+
+            PhotonMixedSchedule sched = photon_build_mixed_schedule(
+                kv_win_start, win, win_cpu_ratios, h_mixed_surprisal,
+                cfg_.photon_entropy_tau_mid, cfg_.photon_entropy_tau_high,
+                cfg_.photon_entropy_max_exact_frac, mixed_max_steps);
+
+            for (size_t b = 0; b < sched.exact_blk_flags.size(); ++b) {
+                const size_t dst_b = static_cast<size_t>(pos / 4) + b;
+                if (dst_b < mixed_exact_blks.size()) {
+                    mixed_exact_blks[dst_b] = sched.exact_blk_flags[b];
+                }
+            }
+
+            if (dbg_photon_entropy) {
+                std::vector<float> ss = h_mixed_surprisal;
+                std::sort(ss.begin(), ss.end());
+                const float s_min = ss.empty() ? 0.0f : ss.front();
+                const float s_p50 = ss.empty() ? 0.0f : ss[ss.size() / 2];
+                const float s_p90 = ss.empty() ? 0.0f : ss[(ss.size() * 9) / 10];
+                const float s_max = ss.empty() ? 0.0f : ss.back();
+                std::fprintf(stderr,
+                    "[PHOTON-ENTROPY] win_pos=%d win=%d steps=%d (1:1=%d 4:1=%d 8:1=%d, eff=%.2fx | surp min/p50/p90/max=%.3f/%.3f/%.3f/%.3f)\n",
+                    kv_win_start, win, sched.num_steps,
+                    sched.n_exact_groups, sched.n_medium_groups, sched.n_coarse_groups,
+                    static_cast<double>(win) / std::max(1, sched.num_steps),
+                    s_min, s_p50, s_p90, s_max);
+            }
+
+            if (sched.num_steps > 0 && (sched.n_exact_groups > 0 || sched.n_medium_groups > 0)) {
+                run_mixed_step = true;
+                M_c2 = sched.num_steps;
+                h_mixed_tok_start.resize(static_cast<size_t>(M_c2));
+                h_mixed_rope_pos.resize(static_cast<size_t>(M_c2));
+                h_mixed_causal_end.resize(static_cast<size_t>(M_c2));
+                h_mixed_step_span.resize(static_cast<size_t>(M_c2));
+                for (int s = 0; s < M_c2; ++s) {
+                    h_mixed_tok_start[static_cast<size_t>(s)]  = sched.steps[static_cast<size_t>(s)].tok_start;
+                    h_mixed_rope_pos[static_cast<size_t>(s)]   = sched.steps[static_cast<size_t>(s)].rope_pos;
+                    h_mixed_causal_end[static_cast<size_t>(s)] = sched.steps[static_cast<size_t>(s)].causal_end;
+                    h_mixed_step_span[static_cast<size_t>(s)]  = sched.steps[static_cast<size_t>(s)].span;
+                }
+                h_mixed_tok_to_step = std::move(sched.tok_to_step);
+
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_step_tok_start, h_mixed_tok_start.data(),
+                                              static_cast<size_t>(M_c2) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_step_rope_pos, h_mixed_rope_pos.data(),
+                                              static_cast<size_t>(M_c2) * sizeof(float), cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_step_causal_end, h_mixed_causal_end.data(),
+                                              static_cast<size_t>(M_c2) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_to_step, h_mixed_tok_to_step.data(),
+                                              static_cast<size_t>(win) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_compute_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_step_span, h_mixed_step_span.data(),
+                                              static_cast<size_t>(M_c2) * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_compute_));
+
+                launch_photon_mixed_pool_post_l2(
+                    d_photon_h2_f16, photon_.gate_pos_bias,
+                    d_step_tok_start, d_step_span,
+                    d_streams_, M_c2, stream_compute_);
+            }
+        }
+
+        if (!run_mixed_step) {
+            if (diag_reslift && (diag_rl_c != 8 || diag_rl_start_l != 3)) {
+                photon_mean_pool_c_kernel<<<M_c2, 256, 0, stream_compute_>>>(
+                    d_rl_h2_full, d_rl_h2_coarse, M_c2, diag_rl_c);
                 HF_CUDA_CHECK(cudaMemcpyAsync(
-                    d_rl_h2_coarse, d_photon_coarse,
+                    d_streams_, d_rl_h2_coarse,
                     static_cast<size_t>(M_c2) * ModelConfig::HC_FLAT_DIM * sizeof(float),
                     cudaMemcpyDeviceToDevice, stream_compute_));
+            } else {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_streams_, d_photon_coarse,
+                    static_cast<size_t>(M_c2) * ModelConfig::HC_FLAT_DIM * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream_compute_));
+                if (diag_reslift) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        d_rl_h2_coarse, d_photon_coarse,
+                        static_cast<size_t>(M_c2) * ModelConfig::HC_FLAT_DIM * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream_compute_));
+                }
             }
         }
 
@@ -4770,6 +4910,13 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     ph_qsa.h_bar_2         = d_photon_hbar;
                     ph_qsa.coarse_base_pos = kv_win_start;
                     ph_qsa.mode_b_recgen   = cfg_.photon_mode_b;
+                    if (run_mixed_step) {
+                        ph_qsa.d_step_rope_pos   = d_step_rope_pos;
+                        ph_qsa.d_step_causal_end = d_step_causal_end;
+                        ph_qsa.d_tok_to_step     = d_tok_to_step;
+                        ph_qsa.d_step_span       = d_step_span;
+                        ph_qsa.mixed_win_tokens  = win;
+                    }
                 }
                 launch_qsa_forward(
                     d_mixed_, lw.qsa, qsa_ord, kv_, kv_win_start,
@@ -4777,10 +4924,14 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     nullptr, false, cublas_, false, &ph_qsa, t2);
             } else {
                 const int gdn_ord = ModelConfig::gdn_layer_ordinal(l);
+                PhotonGdnLayerGate mixed_gdn_gate = photon_.gdn_gates[gdn_ord];
+                if (run_mixed_step) {
+                    mixed_gdn_gate.step_spans = d_step_span;
+                }
                 const PhotonGdnLayerGate* gdn_gate_ptr =
                     (diag_reslift && (diag_rl_c != 8 || diag_rl_start_l != 3))
                         ? &rl_gdn_gate
-                        : &photon_.gdn_gates[gdn_ord];
+                        : (run_mixed_step ? &mixed_gdn_gate : &photon_.gdn_gates[gdn_ord]);
                 launch_gdn_forward(
                     d_mixed_, lw.gdn, gdn_ord, state_, false,
                     d_sublayer_y_, scratch_l339, cublas_, M_c2, stream_compute_,
@@ -5156,6 +5307,26 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         const int mask_len   = std::min(kv_.max_blocks, total_blks);
         lazy_exact_blk_mask_.assign(static_cast<size_t>(mask_len), 1u);
         for (int b = kv_blk_start; b < std::min(kv_blk_end, mask_len); ++b) lazy_exact_blk_mask_[b] = 0u;
+        // Only mark whole 48-token tiles whose 12 blocks all ran at exact 1:1 (avoids partial-tile comp_logit_bias cliffs!)
+        const int n_mixed_tiles = N_pre / 48;
+        std::vector<uint8_t> mixed_tile_exact(static_cast<size_t>(n_mixed_tiles), 0u);
+        for (int t = 0; t < n_mixed_tiles; ++t) {
+            bool all_exact = true;
+            for (int j = 0; j < 12; ++j) {
+                const size_t lb = static_cast<size_t>(t * 12 + j);
+                if (lb >= mixed_exact_blks.size() || mixed_exact_blks[lb] == 0u) {
+                    all_exact = false;
+                    break;
+                }
+            }
+            if (all_exact) {
+                mixed_tile_exact[static_cast<size_t>(t)] = 1u;
+                for (int j = 0; j < 12; ++j) {
+                    const int b = kv_blk_start + t * 12 + j;
+                    if (b < mask_len) lazy_exact_blk_mask_[static_cast<size_t>(b)] = 1u;
+                }
+            }
+        }
 
         if ((dsa_enabled || v4_enabled) && halo_toks_early == 16 && !diag_no_stage3b) {
             const int n_tiles = N_pre / 48;
@@ -5164,7 +5335,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 ? ((dsa_budget_env >= 0) ? dsa_budget_env : dsa_adaptive_budget)
                 : v4_budget_env;
             const int eff_budget = std::min(raw_budget, std::max(32, n_tiles / 2));
-            std::vector<uint8_t> none_exact(static_cast<size_t>(n_tiles), 0u);
+            std::vector<uint8_t> none_exact = mixed_tile_exact;
 
             if (use_probe_l2) {
                 // Step B: Tri-Signal GPU Probe (Post-L2 Cosine + L3 QSA Indexer + k-NN Novelty) in <0.35 ms!
@@ -5704,18 +5875,43 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             std::sort(nov_tiles.begin(), nov_tiles.end(), [](const ScoredTile& a, const ScoredTile& b) { return a.score > b.score; });
         }
 
-        // Prepare LazyPHOTON exactness mask (1 = exact front/tail/refreshed, 0 = still compressed!)
+        // Prepare LazyPHOTON exactness mask (1 = exact front/tail/refreshed/1:1-mixed tiles, 0 = still compressed!)
         // In PHOTON v4, lazy_exact_blk_mask_ already holds the pre-tail BM25 exact islands — do NOT wipe it!
         if (kv_blk_end <= kv_.max_blocks && v4_pre_tiles.empty()) {
             const int total_blks = (total_M + 3) / 4;
             const int mask_len   = std::min(kv_.max_blocks, total_blks);
             lazy_exact_blk_mask_.assign(static_cast<size_t>(mask_len), 1u);
-            for (int b = kv_blk_start; b < std::min(kv_blk_end, mask_len); ++b) {
-                lazy_exact_blk_mask_[b] = 0u;
+            for (int b = kv_blk_start; b < std::min(kv_blk_end, mask_len); ++b) lazy_exact_blk_mask_[b] = 0u;
+            for (int t = 0; t < n_tiles; ++t) {
+                bool all_exact = true;
+                for (int j = 0; j < 12; ++j) {
+                    const size_t lb = static_cast<size_t>(t * 12 + j);
+                    if (lb >= mixed_exact_blks.size() || mixed_exact_blks[lb] == 0u) {
+                        all_exact = false;
+                        break;
+                    }
+                }
+                if (all_exact) {
+                    for (int j = 0; j < 12; ++j) {
+                        const int b = kv_blk_start + t * 12 + j;
+                        if (b < mask_len) lazy_exact_blk_mask_[static_cast<size_t>(b)] = 1u;
+                    }
+                }
             }
         }
 
         std::vector<uint8_t> picked_tile(static_cast<size_t>(n_tiles), 0u);
+        for (int t = 0; t < n_tiles; ++t) {
+            bool all_exact = true;
+            for (int j = 0; j < 12; ++j) {
+                const size_t lb = static_cast<size_t>(t * 12 + j);
+                if (lb >= mixed_exact_blks.size() || mixed_exact_blks[lb] == 0u) {
+                    all_exact = false;
+                    break;
+                }
+            }
+            if (all_exact) picked_tile[static_cast<size_t>(t)] = 1u;
+        }
         for (int t : v4_pre_tiles) {
             if (t >= 0 && t < n_tiles) picked_tile[t] = 1u;
         }

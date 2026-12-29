@@ -411,7 +411,8 @@ void qsa_q_norm_rope_kernel(
     float pos_scale = 1.0f, float pos_bias = 0.0f,
     const int32_t* __restrict__ d_span_starts = nullptr,
     const int32_t* __restrict__ d_branch_b_idx = nullptr,
-    const int32_t* __restrict__ d_batch_past_len = nullptr
+    const int32_t* __restrict__ d_batch_past_len = nullptr,
+    const float* __restrict__ d_step_rope_pos = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -453,7 +454,9 @@ void qsa_q_norm_rope_kernel(
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         // MRoPE: per-token (t, h, w) positions while a visual prompt is being served.
         float pos;
-        if (d_batch_past_len) {
+        if (d_step_rope_pos) {
+            pos = d_step_rope_pos[m];
+        } else if (d_batch_past_len) {
             pos = qsa_rope_pos(pair, d_batch_past_len[m]);
         } else if (d_span_starts) {
             pos = float(d_span_starts[m >> 6] + (m & 63));
@@ -629,7 +632,8 @@ void qsa_indexer_q_norm_rope_kernel(
     float pos_scale = 1.0f, float pos_bias = 0.0f,
     const int32_t* __restrict__ d_span_starts = nullptr,
     const int32_t* __restrict__ d_branch_b_idx = nullptr,
-    const int32_t* __restrict__ d_batch_past_len = nullptr
+    const int32_t* __restrict__ d_batch_past_len = nullptr,
+    const float* __restrict__ d_step_rope_pos = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -664,7 +668,9 @@ void qsa_indexer_q_norm_rope_kernel(
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         // MRoPE: per-token (t, h, w) positions while a visual prompt is being served.
         float pos;
-        if (d_batch_past_len) {
+        if (d_step_rope_pos) {
+            pos = d_step_rope_pos[m];
+        } else if (d_batch_past_len) {
             pos = qsa_rope_pos(pair, d_batch_past_len[m]);
         } else if (d_span_starts) {
             pos = float(d_span_starts[m >> 6] + (m & 63));
@@ -1896,7 +1902,8 @@ void qsa_select_top512_blocks_kernel(
     float wavefront_tau = 0.65f,
     const half* __restrict__ idx_pool = nullptr,
     int vram_blocks = 0,
-    const int32_t* __restrict__ d_kv_base = nullptr
+    const int32_t* __restrict__ d_kv_base = nullptr,
+    const int32_t* __restrict__ d_step_causal_end = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -1905,11 +1912,13 @@ void qsa_select_top512_blocks_kernel(
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
-    const int abs_pos = d_batch_past_len
-        ? d_batch_past_len[m]
-        : (d_span_starts
-            ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
-            : ((branch_b > 0 && m >= branch_b) ? (past_len + fork_d) : (past_len + (m + 1) * query_stride - 1)));
+    const int abs_pos = d_step_causal_end
+        ? d_step_causal_end[m]
+        : (d_batch_past_len
+            ? d_batch_past_len[m]
+            : (d_span_starts
+                ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
+                : ((branch_b > 0 && m >= branch_b) ? (past_len + fork_d) : (past_len + (m + 1) * query_stride - 1))));
     const int nb_q = min((abs_pos + 1) >> 2, score_stride);
     const int KSEL_CAP = min(ksel_cap, nb_q);
     if (tid == 0) sel_counts[m] = KSEL_CAP;
@@ -3670,7 +3679,8 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     const half* __restrict__ t2_cache_ks = nullptr, const half* __restrict__ t2_cache_vs = nullptr,
     const int8_t* __restrict__ t2_ring_k = nullptr, const int8_t* __restrict__ t2_ring_v = nullptr,
     const half* __restrict__ t2_ring_ks = nullptr, const half* __restrict__ t2_ring_vs = nullptr,
-    int ring_lo = 0x7fffffff
+    int ring_lo = 0x7fffffff,
+    const int32_t* __restrict__ d_step_causal_end = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
@@ -3755,9 +3765,11 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     float o_acc[2][4] = {{0.0f}};
 #endif
 
-    const int abs_pos = d_span_starts
-        ? (d_span_starts[m >> 6] + (m & 63))
-        : (past_len + (m + 1) * query_stride - 1);
+    const int abs_pos = d_step_causal_end
+        ? d_step_causal_end[m]
+        : (d_span_starts
+            ? (d_span_starts[m >> 6] + (m & 63))
+            : (past_len + (m + 1) * query_stride - 1));
     const bool use_sp = sparse && (abs_pos >= ModelConfig::QSA_SPARSE_THRESHOLD);
 
     const int q0_idx = tg * 2;
@@ -4229,15 +4241,18 @@ void qsa_indexer_relu_sum_mask_kernel(
     int rd_stride = 0,
     int vram_blocks = 0,
     const half* __restrict__ t2_idx_sc = nullptr,
-    const float* __restrict__ idx_q_sc = nullptr
+    const float* __restrict__ idx_q_sc = nullptr,
+    const int32_t* __restrict__ d_step_causal_end = nullptr
 ) {
     const int blk = blockIdx.x * blockDim.x + threadIdx.x;
     const int lm  = blockIdx.y;
     if (blk >= total_blks || lm >= m_cnt) return;
     const int m = m_off + lm;
-    const int abs_pos = d_span_starts
-        ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
-        : (past_len + (m + 1) * query_stride - 1);
+    const int abs_pos = d_step_causal_end
+        ? d_step_causal_end[m]
+        : (d_span_starts
+            ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
+            : (past_len + (m + 1) * query_stride - 1));
     const int nb_q = (abs_pos + 1) >> 2;
     if (blk >= nb_q) {
         scores[static_cast<size_t>(m) * score_stride + blk] = -1e30f;
@@ -6234,7 +6249,9 @@ void qsa_gqa8_prefill_kvarn_attend_kernel(
     const int32_t* __restrict__ sel_blks,
     const int32_t* __restrict__ sel_cnts,
     half* __restrict__ attn_out_f16,
-    int past_len, int M, bool sparse, int query_stride = 1)
+    int past_len, int M, bool sparse, int query_stride = 1,
+    const int32_t* __restrict__ d_step_causal_end = nullptr,
+    int total_end_pos = -1)
 {
     constexpr int D = 256;
     constexpr int V = 8;
@@ -6249,8 +6266,8 @@ void qsa_gqa8_prefill_kvarn_attend_kernel(
     const int lane = tid & 31;
     const int qh = kvh * 8 + warp;
     const int d0 = lane * V;
-    const int abs_pos = past_len + (m + 1) * query_stride - 1;
-    const int num_full_tiles = (past_len + M * query_stride) >> 7;
+    const int abs_pos = d_step_causal_end ? d_step_causal_end[m] : (past_len + (m + 1) * query_stride - 1);
+    const int num_full_tiles = ((total_end_pos > 0) ? total_end_pos : (past_len + M * query_stride)) >> 7;
 
     const float* q_ptr = q_buf + (static_cast<size_t>(m) * 16 + qh) * D + d0;
     float q_rot[V];
@@ -6351,7 +6368,9 @@ void qsa_gqa8_prefill_kvarn_wmma_kernel(
     const int32_t* __restrict__ sel_blks,
     const int32_t* __restrict__ sel_cnts,
     half* __restrict__ attn_out_f16,
-    int past_len, int M, bool sparse, int query_stride = 1)
+    int past_len, int M, bool sparse, int query_stride = 1,
+    const int32_t* __restrict__ d_step_causal_end = nullptr,
+    int total_end_pos = -1)
 {
     constexpr int D = 256;
     constexpr int TILE_T = 32;
@@ -6430,8 +6449,8 @@ void qsa_gqa8_prefill_kvarn_wmma_kernel(
     o_wacc[0] = wmma_fv8_t{0,0,0,0,0,0,0,0};
     o_wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
 
-    const int abs_pos = past_len + (m + 1) * query_stride - 1;
-    const int num_full_tiles = (past_len + M * query_stride) >> 7;
+    const int abs_pos = d_step_causal_end ? d_step_causal_end[m] : (past_len + (m + 1) * query_stride - 1);
+    const int num_full_tiles = ((total_end_pos > 0) ? total_end_pos : (past_len + M * query_stride)) >> 7;
     const bool use_sp = sparse && (abs_pos >= ModelConfig::QSA_SPARSE_THRESHOLD);
 
     auto process_tile = [&](int n_valid, int my_tok_base) {
@@ -7111,6 +7130,11 @@ void launch_qsa_forward(
 ) {
     const bool is_batch      = (batch_desc != nullptr);
     const bool photon_mode_a = (!is_batch && photon != nullptr && photon->skip_layer != nullptr && !photon->mode_b_recgen);
+    const bool photon_mixed  = (photon_mode_a && photon->mixed_win_tokens > 0 &&
+                                photon->d_step_rope_pos != nullptr &&
+                                photon->d_step_causal_end != nullptr &&
+                                photon->d_tok_to_step != nullptr &&
+                                photon->d_step_span != nullptr);
     const bool trace_exact   = (!is_batch && photon != nullptr && photon->trace_attend_exact_kv);
     const bool coarse_8x     = photon_mode_a || trace_exact;
     const int  coarse_c      = (photon != nullptr && photon->coarse_c > 0) ? photon->coarse_c : 8;
@@ -7118,9 +7142,13 @@ void launch_qsa_forward(
     const int query_stride   = coarse_8x ? coarse_c : 1;
     const float pos_scale    = coarse_8x ? static_cast<float>(coarse_c) : 1.0f;
     const float pos_bias     = coarse_8x ? (0.5f * static_cast<float>(coarse_c - 1)) : 0.0f;
+    const float*   d_step_rope_pos   = photon_mixed ? photon->d_step_rope_pos : nullptr;
+    const int32_t* d_step_causal_end = photon_mixed ? photon->d_step_causal_end : nullptr;
     const int eff_vram_cap   = std::max(0, kv.max_tokens - kv_base_offset);
     const int total_cap      = eff_vram_cap + ((kv_base_offset == 0 && tier2 && tier2->enabled) ? tier2->cold_max_tokens : 0);
-    const int max_end_pos    = d_span_starts ? photon->max_span_end_pos : (past_len + M * query_stride);
+    const int max_end_pos    = d_span_starts
+        ? photon->max_span_end_pos
+        : (photon_mixed ? (past_len + photon->mixed_win_tokens) : (past_len + M * query_stride));
 
     // Windowed-MTP ring: active only on the MTP int8 cache (ring_sink >= 0); non-MTP caches are untouched.
     const bool ring_on = kv.ring_enabled() && !is_batch && d_past_len == nullptr &&
@@ -7416,11 +7444,20 @@ void launch_qsa_forward(
     if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
         if (photon_mode_a) {
             qsa_q_norm_rope_kernel<<<dim3(M, 16), 256, 0, stream>>>(
-                qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, nullptr, M, pos_scale, pos_bias);
-            launch_photon_skip_kv_write_mode_a(
-                k_f32, v_f32, idx_qk_f32, photon->h_bar_2,
-                *photon->skip_layer, qsa, qsa_ord, kv, tier2,
-                photon->coarse_base_pos, M, lin_scratch, cublas, stream);
+                qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, nullptr, M, pos_scale, pos_bias,
+                nullptr, nullptr, nullptr, d_step_rope_pos);
+            if (photon_mixed) {
+                launch_photon_skip_kv_mixed_write_mode_a(
+                    k_f32, v_f32, idx_qk_f32, photon->h_bar_2,
+                    photon->d_tok_to_step, photon->d_step_span,
+                    *photon->skip_layer, qsa, qsa_ord, kv, tier2,
+                    photon->coarse_base_pos, photon->mixed_win_tokens, M, lin_scratch, cublas, stream);
+            } else {
+                launch_photon_skip_kv_write_mode_a(
+                    k_f32, v_f32, idx_qk_f32, photon->h_bar_2,
+                    *photon->skip_layer, qsa, qsa_ord, kv, tier2,
+                    photon->coarse_base_pos, M, lin_scratch, cublas, stream);
+            }
         } else if (trace_exact) {
             qsa_q_norm_rope_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, nullptr, M, pos_scale, pos_bias);
@@ -7467,13 +7504,22 @@ void launch_qsa_forward(
             }
         }
     } else if (photon_mode_a) {
-        // Post-L2 PHOTON Mode A: chunk-center Q RoPE (8m + 3.5) + exact-position Skip-KV for all 8*M tokens!
+        // Post-L2 PHOTON Mode A: chunk-center (or mixed per-step) Q RoPE + exact-position Skip-KV!
         qsa_q_norm_rope_kernel<<<dim3(M, 16), 256, 0, stream>>>(
-            qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, nullptr, M, pos_scale, pos_bias);
-        launch_photon_skip_kv_write_mode_a(
-            k_f32, v_f32, idx_qk_f32, photon->h_bar_2,
-            *photon->skip_layer, qsa, qsa_ord, kv, tier2,
-            photon->coarse_base_pos, M, lin_scratch, cublas, stream);
+            qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, nullptr, M, pos_scale, pos_bias,
+            nullptr, nullptr, nullptr, d_step_rope_pos);
+        if (photon_mixed) {
+            launch_photon_skip_kv_mixed_write_mode_a(
+                k_f32, v_f32, idx_qk_f32, photon->h_bar_2,
+                photon->d_tok_to_step, photon->d_step_span,
+                *photon->skip_layer, qsa, qsa_ord, kv, tier2,
+                photon->coarse_base_pos, photon->mixed_win_tokens, M, lin_scratch, cublas, stream);
+        } else {
+            launch_photon_skip_kv_write_mode_a(
+                k_f32, v_f32, idx_qk_f32, photon->h_bar_2,
+                *photon->skip_layer, qsa, qsa_ord, kv, tier2,
+                photon->coarse_base_pos, M, lin_scratch, cublas, stream);
+        }
     } else if (trace_exact) {
         // Offline Pass-2 trace alignment: chunk-center Q RoPE (8m + 3.5) attending to Pass-1's intact exact KV!
         qsa_q_norm_rope_kernel<<<dim3(M, 16), 256, 0, stream>>>(
@@ -7573,7 +7619,8 @@ void launch_qsa_forward(
                 ring_map ? kv.ring_len : 0);
         } else {
             qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
-                idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
+                idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias,
+                d_span_starts, d_branch_b_idx, nullptr, d_step_rope_pos);
 
             // NEFON_QSA_IDX_INT8=1: the Tensor-Core / cuBLAS prefill scorers read FP16 keys, so
             // dequantize the INT8 pool into scratch once per layer here; the decode path below
@@ -7649,6 +7696,7 @@ void launch_qsa_forward(
             const bool use_fused_indexer =
                 qsa_fused_indexer_enabled() &&
                 d_span_starts == nullptr &&
+                d_step_causal_end == nullptr &&
                 !use_t2_i8 &&
                 M >= 32 &&
                 score_stride >= 64 &&
@@ -7752,7 +7800,8 @@ void launch_qsa_forward(
                     dim3 g_red((score_stride + 255) / 256, m_cnt);
                     qsa_indexer_relu_sum_mask_kernel<half><<<g_red, 256, 0, stream>>>(
                         raw_dots, scores, past_len + m_off * query_stride, /*m_off=*/0, m_cnt, score_stride, score_stride, query_stride,
-                        d_span_starts, m_off);
+                        d_span_starts, m_off, 0, 0, nullptr, nullptr,
+                        d_step_causal_end ? (d_step_causal_end + m_off) : nullptr);
                 }
 #else
                 if (n_vram_b > 0) {
@@ -7793,7 +7842,8 @@ void launch_qsa_forward(
                     raw_dots, scores, past_len + m_off * query_stride, /*m_off=*/0, m_cnt, score_stride, score_stride, query_stride,
                     d_span_starts, m_off, rd_stride, eff_vram_blocks,
                     use_t2_i8 ? t2_idx_sc_l : nullptr,
-                    use_t2_i8 ? (idx_q_sc + static_cast<size_t>(m_off) * 4) : nullptr);
+                    use_t2_i8 ? (idx_q_sc + static_cast<size_t>(m_off) * 4) : nullptr,
+                    d_step_causal_end ? (d_step_causal_end + m_off) : nullptr);
 #endif
                 if (photon && photon->probe_blk_excess != nullptr && (m_off + m_cnt) > photon->probe_m_start) {
                     const int pm0 = std::max(0, photon->probe_m_start - m_off);
@@ -7831,7 +7881,9 @@ void launch_qsa_forward(
                     scores, sel_blks + static_cast<size_t>(m_off) * 512, sel_cnts + m_off,
                     past_len + m_off * query_stride, nullptr, m_cnt, score_stride, query_stride,
                     nullptr, 0, 0, d_span_starts, m_off,
-                    nullptr, nullptr, nullptr, (diag_hard_mask && !coarse_8x && !d_span_starts) || apply_v4_pre, eff_ksel);
+                    nullptr, nullptr, nullptr, (diag_hard_mask && !coarse_8x && !d_span_starts) || apply_v4_pre, eff_ksel,
+                    nullptr, nullptr, 0, 256, 0, 0.65f, nullptr, 0, nullptr,
+                    d_step_causal_end ? (d_step_causal_end + m_off) : nullptr);
                 static const int diag_pf_mode = []() {
                     const char* s = std::getenv("HF_DIAG_POST_FILTER");
                     return s ? std::atoi(s) : 0; // 1 = all layers, 2 = qsa[5..9] only
@@ -8053,33 +8105,39 @@ void launch_qsa_forward(
                 if (v_bits == 2) {
                     qsa_gqa8_prefill_kvarn_wmma_kernel<2, true><<<dim3(M, 2), 256, 0, stream>>>(
                         q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride,
+                        d_step_causal_end, max_end_pos);
                 } else {
                     qsa_gqa8_prefill_kvarn_wmma_kernel<4, true><<<dim3(M, 2), 256, 0, stream>>>(
                         q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride,
+                        d_step_causal_end, max_end_pos);
                 }
             } else {
                 // Baseline in-kernel Q WHT staging (Q_F16_DIRECT=false).
                 if (v_bits == 2) {
                     qsa_gqa8_prefill_kvarn_wmma_kernel<2, false><<<dim3(M, 2), 256, 0, stream>>>(
                         q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride,
+                        d_step_causal_end, max_end_pos);
                 } else {
                     qsa_gqa8_prefill_kvarn_wmma_kernel<4, false><<<dim3(M, 2), 256, 0, stream>>>(
                         q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                        sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride,
+                        d_step_causal_end, max_end_pos);
                 }
             }
 #else
             if (v_bits == 2) {
                 qsa_gqa8_prefill_kvarn_attend_kernel<2><<<dim3(M, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride,
+                    d_step_causal_end, max_end_pos);
             } else {
                 qsa_gqa8_prefill_kvarn_attend_kernel<4><<<dim3(M, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l,
-                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride);
+                    sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse, query_stride,
+                    d_step_causal_end, max_end_pos);
             }
 #endif
             launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
@@ -8157,7 +8215,7 @@ void launch_qsa_forward(
             launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
         }
     } else {
-        if (!use_sparse && d_span_starts == nullptr) {
+        if (!use_sparse && d_span_starts == nullptr && d_step_causal_end == nullptr) {
             // 8-Query-Per-CTA Dense Tensor-Core FlashAttention-2 (8x less KV DRAM/L2 & dequant!)
             qsa_gqa8_dense_fa2_8q_kernel<<<dim3((M + 7) / 8, 2), 256, 0, stream>>>(
                 q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
@@ -8225,7 +8283,7 @@ void launch_qsa_forward(
                 for (int m0 = 0; m0 < M; m0 += m_tile) {
                     const int m_cnt = std::min(m_tile, M - m0);
                     const int tile_past = past_len + m0 * query_stride;
-                    const int resolve_limit = d_span_starts
+                    const int resolve_limit = (d_span_starts || d_step_causal_end)
                         ? max_end_pos
                         : (use_ring ? prefill_ring_lo : (tile_past + m_cnt * query_stride));
                     qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
@@ -8252,9 +8310,10 @@ void launch_qsa_forward(
                         t2_b2s_l, t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l,
                         use_ring ? t2_rk_l : nullptr, use_ring ? t2_rv_l : nullptr,
                         use_ring ? t2_rks_l : nullptr, use_ring ? t2_rvs_l : nullptr,
-                        prefill_ring_lo);
+                        prefill_ring_lo,
+                        d_step_causal_end ? (d_step_causal_end + m0) : nullptr);
                 }
-            } else if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr) {
+            } else if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr && d_step_causal_end == nullptr) {
                 const int n_groups = (M + 7) / 8;
                 auto* u_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
                 auto* u_msks = sb.alloc_typed<uint8_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
@@ -8272,7 +8331,10 @@ void launch_qsa_forward(
                     q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                     sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse,
                     query_stride, kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts, qsa_vskip_eps,
-                    kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
+                    kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, 0x7fffffff,
+                    d_step_causal_end);
             }
         }
         launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);

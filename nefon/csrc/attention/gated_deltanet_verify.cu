@@ -181,7 +181,8 @@ void gdn_causal_conv1d_silu_prefill_kernel(
     int M,
     bool reset_per_64,
     bool photon_coarse_c8 = false,
-    uint32_t span_reset_mask = 0xFFFFFFFFu
+    uint32_t span_reset_mask = 0xFFFFFFFFu,
+    const uint8_t* __restrict__ step_spans = nullptr
 ) {
     constexpr int C = ModelConfig::GDN_QKV_DIM; // 8192
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -209,7 +210,8 @@ void gdn_causal_conv1d_silu_prefill_kernel(
     };
 
     float y;
-    if (photon_coarse_c8) {
+    const uint8_t eff_span = photon_coarse_c8 ? (step_spans ? step_spans[t] : 8u) : 1u;
+    if (eff_span >= 8u) {
         // Exact analytical C=8 chunk-averaged 2-tap causal convolution:
         //   (1/8) sum_{r=0..7} (w0 x_{8m+r-3} + w1 x_{8m+r-2} + w2 x_{8m+r-1} + w3 x_{8m+r})
         //   = ((3 w0 + 2 w1 + w2)/8) * x_bar_{m-1} + ((5 w0 + 6 w1 + 7 w2 + 8 w3)/8) * x_bar_m!
@@ -221,7 +223,20 @@ void gdn_causal_conv1d_silu_prefill_kernel(
         float curr_c = __half2float(__ldg(qkv_in + static_cast<size_t>(t) * C + c));
         y = ((3.0f * w0 + 2.0f * w1 + w2) * 0.125f) * prev_c
           + ((5.0f * w0 + 6.0f * w1 + 7.0f * w2 + 8.0f * w3) * 0.125f) * curr_c;
+    } else if (eff_span >= 4u) {
+        // Exact analytical C=4 chunk-averaged 2-tap causal convolution:
+        //   (1/4) sum_{r=0..3} (w0 x_{4m+r-3} + w1 x_{4m+r-2} + w2 x_{4m+r-1} + w3 x_{4m+r})
+        //   = ((3 w0 + 2 w1 + w2)/4) * x_bar_{m-1} + ((1 w0 + 2 w1 + 3 w2 + 4 w3)/4) * x_bar_m!
+        float prev_c = (t > 0)
+            ? __half2float(__ldg(qkv_in + static_cast<size_t>(t - 1) * C + c))
+            : ((__half2float(__ldg(state_in + c * 3 + 0))
+              + __half2float(__ldg(state_in + c * 3 + 1))
+              + __half2float(__ldg(state_in + c * 3 + 2))) * (1.0f / 3.0f));
+        float curr_c = __half2float(__ldg(qkv_in + static_cast<size_t>(t) * C + c));
+        y = ((3.0f * w0 + 2.0f * w1 + w2) * 0.25f) * prev_c
+          + ((1.0f * w0 + 2.0f * w1 + 3.0f * w2 + 4.0f * w3) * 0.25f) * curr_c;
     } else {
+        // Exact 1:1 4-tap causal convolution!
         y = w0 * rd(t - 3) + w1 * rd(t - 2) + w2 * rd(t - 1) + w3 * rd(t);
     }
     qkv_out[static_cast<size_t>(t) * C + c] = y / (1.0f + __expf(-y));
@@ -320,10 +335,12 @@ void gdn_compute_ab_gates_kernel(
     const float* __restrict__ c_eff,      // optional [32] PHOTON closed-form multi-step exponent
     float* __restrict__ g_out,            // [M, 32]
     float* __restrict__ beta_out,         // [M, 32]
-    int M
+    int M,
+    const uint8_t* __restrict__ step_spans = nullptr // optional [M] per-step span {1, 4, 8} (Issue #24)
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= M * 32) return;
+    int m = idx >> 5;
     int h = idx & 31;
     float a_val, b_val;
     if constexpr (std::is_same_v<InT, half>) {
@@ -333,16 +350,23 @@ void gdn_compute_ab_gates_kernel(
         a_val = a_in[idx];
         b_val = b_in[idx];
     }
+    const uint8_t sp = step_spans ? step_spans[m] : 8u;
     float av = a_val + dt_bias[h];
-    float sp = (av > 20.0f) ? av : log1pf(expf(av));
-    float g = -expf(a_log[h]) * sp;
-    if (decay_mult) g *= decay_mult[h];
+    float sp_v = (av > 20.0f) ? av : log1pf(expf(av));
+    float g = -expf(a_log[h]) * sp_v;
+    if (decay_mult && sp > 1u) {
+        const float dm = (sp <= 4u) ? (0.5f * (1.0f + decay_mult[h])) : decay_mult[h];
+        g *= dm;
+    }
     float bv = b_val;
-    if (beta_bias) bv += beta_bias[h];
+    if (beta_bias && sp > 1u) {
+        bv += (sp <= 4u) ? (0.5f * beta_bias[h]) : beta_bias[h];
+    }
     g_out[idx] = g;
     float b1 = 1.0f / (1.0f + expf(-bv));
-    if (c_eff) {
-        b1 = 1.0f - powf(fmaxf(1.0f - b1, 1e-6f), c_eff[h]);
+    if (c_eff && sp > 1u) {
+        const float ce = (sp <= 4u) ? (0.5f * (1.0f + c_eff[h])) : c_eff[h];
+        b1 = 1.0f - powf(fmaxf(1.0f - b1, 1e-6f), ce);
     }
     beta_out[idx] = b1;
 }
@@ -351,7 +375,8 @@ __global__ __launch_bounds__(256)
 void gdn_scale_v_photon_kernel(
     float* __restrict__ qkv_conv,      // [M, 8192] (V starts at col 4096 = 32 heads x 128)
     const float* __restrict__ v_scale, // [32]
-    int M
+    int M,
+    const uint8_t* __restrict__ step_spans = nullptr
 ) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t total = static_cast<size_t>(M) * 4096;
@@ -359,7 +384,13 @@ void gdn_scale_v_photon_kernel(
     const size_t t = idx >> 12;
     const size_t c = idx & 4095;
     const int vh = static_cast<int>(c >> 7);
-    qkv_conv[t * ModelConfig::GDN_QKV_DIM + 4096 + c] *= v_scale[vh];
+    float vs = v_scale[vh];
+    if (step_spans) {
+        const uint8_t sp = step_spans[t];
+        if (sp <= 1u) vs = 1.0f;
+        else if (sp <= 4u) vs = 0.5f * (1.0f + vs);
+    }
+    qkv_conv[t * ModelConfig::GDN_QKV_DIM + 4096 + c] *= vs;
 }
 
 // ============================================================================
@@ -2221,6 +2252,7 @@ static void launch_gdn_forward_impl(
             const float* d_mult = photon_gate ? photon_gate->decay_mult : nullptr;
             const float* b_bias = photon_gate ? photon_gate->beta_bias  : nullptr;
             const float* c_eff  = photon_gate ? photon_gate->c_eff      : nullptr;
+            const uint8_t* sp_arr = photon_gate ? photon_gate->step_spans : nullptr;
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
             half* a_f16 = reinterpret_cast<half*>(a_f32);
             half* b_f16 = reinterpret_cast<half*>(b_f32);
@@ -2237,7 +2269,7 @@ static void launch_gdn_forward_impl(
                          &beta, b_f16, CUDA_R_16F, 32,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             gdn_compute_ab_gates_kernel<half><<<(M * 32 + 255) / 256, 256, 0, stream>>>(
-                a_f16, b_f16, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M);
+                a_f16, b_f16, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M, sp_arr);
 #else
             cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                          32, M, ModelConfig::HIDDEN_SIZE,
@@ -2252,7 +2284,7 @@ static void launch_gdn_forward_impl(
                          &beta, b_f32, CUDA_R_32F, 32,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             gdn_compute_ab_gates_kernel<float><<<(M * 32 + 255) / 256, 256, 0, stream>>>(
-                a_f32, b_f32, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M);
+                a_f32, b_f32, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M, sp_arr);
 #endif
         }
     }
@@ -2279,7 +2311,9 @@ static void launch_gdn_forward_impl(
             // on CUDA GDN_MAX_DEC_M=8 < MAX_VERIFY_TOK=16, so speculative verify (e.g. GaaD-lite) must stay on the verify kernel.
             if (!use_fused_conv_norm) {
                 gdn_causal_conv1d_silu_prefill_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 256, M), 256, 0, stream>>>(
-                    qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64, (photon_gate != nullptr), span_reset_mask);
+                    qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64,
+                    (photon_gate != nullptr), span_reset_mask,
+                    photon_gate ? photon_gate->step_spans : nullptr);
                 if (!reset_per_64) {
                     gdn_conv1d_update_tail_kernel<<<ModelConfig::GDN_QKV_DIM / 256, 256, 0, stream>>>(
                         qkv_raw_f16, conv_in, conv_out, M);
@@ -2314,7 +2348,7 @@ static void launch_gdn_forward_impl(
     if (photon_gate && photon_gate->v_scale) {
         const size_t vn = static_cast<size_t>(M) * 4096;
         gdn_scale_v_photon_kernel<<<(vn + 255) / 256, 256, 0, stream>>>(
-            qkv_conv_f32, photon_gate->v_scale, M);
+            qkv_conv_f32, photon_gate->v_scale, M, photon_gate->step_spans);
     }
 
     const float* wy_o_chunks = nullptr;

@@ -126,6 +126,11 @@ public:
     void set_next_pinned_exact_ranges(std::vector<std::pair<int, int>> ranges) {
         next_pinned_exact_ranges_ = std::move(ranges);
     }
+    // Optional per-8-token-group structural compression floors ({1, 4, 8}) from CPU pre-classifier
+    // for Issue #24 dynamic 1:1 / 4:1 / 8:1 entropy-gated PHOTON. Cleared automatically after prefill.
+    void set_next_photon_structural_ratios(std::vector<uint8_t> ratios) {
+        next_photon_structural_ratios_ = std::move(ratios);
+    }
 
     // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
     // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
@@ -625,6 +630,7 @@ private:
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
     std::vector<std::pair<int, int>> next_pinned_exact_ranges_; // atomic exact ranges (e.g. tool schemas)
+    std::vector<uint8_t> next_photon_structural_ratios_;        // Issue #24 per-8-tok structural floors ({1,4,8})
     // LazyPHOTON memory of the live session: a turn resumed in place after a PHOTON prompt
     // reuses the compressed KV as it is, so the range, the exact tiles and the front anchor
     // survive the request (see remember_session_refinement / resume_session).

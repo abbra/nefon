@@ -362,6 +362,25 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.photon_threshold_explicit = true;
         }
         else if (a == "--photon-front-exact") opt.ecfg.photon_front_exact = std::stoi(next());
+        else if (a == "--photon-tail-exact") {
+            int te = std::stoi(next());
+            if (te < 0 || (te > 0 && te < 256)) {
+                throw std::invalid_argument("--photon-tail-exact must be 0 or >= 256");
+            }
+            opt.ecfg.photon_tail_exact = te;
+        }
+        else if (a == "--photon-entropy-gate") opt.ecfg.photon_entropy_gate = true;
+        else if (a == "--no-photon-entropy-gate") opt.ecfg.photon_entropy_gate = false;
+        else if (a == "--photon-entropy-tau-mid") {
+            float v = std::stof(next());
+            if (!(v >= 0.0f && v <= 4.0f)) throw std::invalid_argument("--photon-entropy-tau-mid must be in [0.0, 4.0]");
+            opt.ecfg.photon_entropy_tau_mid = v;
+        }
+        else if (a == "--photon-entropy-tau-high") {
+            float v = std::stof(next());
+            if (!(v >= 0.0f && v <= 4.0f)) throw std::invalid_argument("--photon-entropy-tau-high must be in [0.0, 4.0]");
+            opt.ecfg.photon_entropy_tau_high = v;
+        }
         else if (a == "--photon-lazy-bursts") {
             int lb = std::stoi(next());
             if (lb < 0) throw std::invalid_argument("--photon-lazy-bursts must be >= 0");

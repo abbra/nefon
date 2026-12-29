@@ -1,5 +1,7 @@
 #include "engine.hpp"
 #include "eval_logits.hpp"
+#include "photon_prefix_layout.hpp"
+#include "tool_schema_index.hpp"
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
 #include "http_server.hpp"
@@ -350,7 +352,9 @@ int main(int argc, char** argv) {
             if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
                 dopt.photon_min_tokens = opt.ecfg.photon_threshold;
             }
-            if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
+            if (opt.ecfg.photon_tail_exact > 0) {
+                dopt.photon_tail_tokens = opt.ecfg.photon_tail_exact;
+            } else if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
                 dopt.photon_tail_tokens = opt.ecfg.photon_front_exact;
             }
             dopt.prefix_cache_bytes = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
@@ -416,6 +420,9 @@ int main(int argc, char** argv) {
             }
             if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
                 mopt.photon_head_tokens = opt.ecfg.photon_front_exact;
+            }
+            if (opt.ecfg.photon_tail_exact > 0) {
+                mopt.photon_tail_tokens = opt.ecfg.photon_tail_exact;
             }
             const bool want_fixed_frame = (opt.ecfg.kv_cache_mode == "fixed-frame" ||
                                            opt.ecfg.kv_cache_mode == "fixed_frame" ||
@@ -652,6 +659,9 @@ int main(int argc, char** argv) {
             }
             if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
                 qopt.photon_head_tokens = opt.ecfg.photon_front_exact;
+            }
+            if (opt.ecfg.photon_tail_exact > 0) {
+                qopt.photon_tail_tokens = opt.ecfg.photon_tail_exact;
             }
             engine.init(opt.model_dir, qopt);
 
@@ -968,6 +978,8 @@ int main(int argc, char** argv) {
                 {"prefill_profile", opt.prefill_profile.empty() ? "default" : opt.prefill_profile},
                 {"photon", engine.has_photon()},
                 {"photon_mode_b", opt.ecfg.photon_mode_b},
+                {"photon_tail_exact", opt.ecfg.photon_tail_exact},
+                {"photon_entropy_gate", opt.ecfg.photon_entropy_gate && hf::photon_entropy_gate_env_enabled()},
                 {"tier2_kv", engine.has_tier2_kv()},
                 {"lora", engine.has_lora()},
                 {"topk", opt.eval_logits_topk},
@@ -1036,13 +1048,38 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> ppl_target_ids;
                 std::vector<float> ppl_lps;
 
+                auto attach_photon_hints = [&](int n_toks) {
+                    if (!engine.has_photon()) return;
+                    if (hf::atomic_tool_schema_enabled() && n_toks >= 4096) {
+                        engine.set_next_pinned_exact_ranges(
+                            hf::build_atomic_tool_pin_ranges_from_tokens(
+                                prompt_ids.data(), n_toks,
+                                [&](int64_t tid) { return tok.decode_one(tid, false); },
+                                std::max(512, engine.config().photon_front_exact)));
+                    }
+                    if (engine.config().photon_entropy_gate && hf::photon_entropy_gate_env_enabled() &&
+                        n_toks >= engine.config().photon_threshold) {
+                        engine.set_next_photon_structural_ratios(
+                            hf::photon_classify_structural_from_tokens(
+                                prompt_ids.data(), n_toks,
+                                [&](int64_t tid) { return tok.decode_one(tid, false); }));
+                    }
+                };
+
                 if (do_ppl) {
                     engine.reset_state();
                     if (ppl_start > 0) {
-                        engine.prefill_with_prefix_cache(
-                            prompt_ids.data(), ppl_start,
-                            /*compute_logits=*/true, /*save_imprints=*/use_cache,
-                            /*use_prefix_cache=*/use_cache, pinned_prefix);
+                        attach_photon_hints(ppl_start);
+                        if (!use_cache && engine.has_photon() &&
+                            ppl_start >= engine.config().photon_threshold) {
+                            engine.prefill_photon_post_l2(
+                                prompt_ids.data(), ppl_start, /*compute_logits=*/true);
+                        } else {
+                            engine.prefill_with_prefix_cache(
+                                prompt_ids.data(), ppl_start,
+                                /*compute_logits=*/true, /*save_imprints=*/use_cache,
+                                /*use_prefix_cache=*/use_cache, pinned_prefix);
+                        }
                     }
                     engine.eval_sequence_logprobs(
                         prompt_ids.data(), static_cast<int>(prompt_ids.size()),
@@ -1056,10 +1093,18 @@ int main(int argc, char** argv) {
                     if (!use_cache) {
                         engine.reset_state();
                     }
-                    engine.prefill_with_prefix_cache(
-                        prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                        /*compute_logits=*/true, /*save_imprints=*/use_cache,
-                        /*use_prefix_cache=*/use_cache, pinned_prefix);
+                    attach_photon_hints(static_cast<int>(prompt_ids.size()));
+                    if (!use_cache && engine.has_photon() &&
+                        static_cast<int>(prompt_ids.size()) >= engine.config().photon_threshold) {
+                        engine.prefill_photon_post_l2(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            /*compute_logits=*/true);
+                    } else {
+                        engine.prefill_with_prefix_cache(
+                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                            /*compute_logits=*/true, /*save_imprints=*/use_cache,
+                            /*use_prefix_cache=*/use_cache, pinned_prefix);
+                    }
                     engine.copy_last_logits_to_host(logits_buf);
                 }
 

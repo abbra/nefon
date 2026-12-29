@@ -278,6 +278,46 @@ void test_p1_3_photon_threshold_cli() {
         catch (const std::exception&) { threw_t = true; }
         check(threw_b && threw_t, "CLI invalid --photon-lazy-bursts/-tiles throws invalid_argument");
     }
+    // Issue #24: --photon-tail-exact & entropy-gate CLI defaults and overrides
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(opt.ecfg.photon_tail_exact == 0 && opt.ecfg.photon_entropy_gate == true &&
+              std::abs(opt.ecfg.photon_entropy_tau_mid - 1.22f) < 1e-5f &&
+              std::abs(opt.ecfg.photon_entropy_tau_high - 1.36f) < 1e-5f &&
+              opt.unknown_flags.empty(),
+              "CLI defaults for Issue #24 --photon-tail-exact and entropy gate");
+    }
+    {
+        const char* argv[] = {
+            "nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp",
+            "--photon-tail-exact", "3072", "--no-photon-entropy-gate",
+            "--photon-entropy-tau-mid", "0.55", "--photon-entropy-tau-high", "0.90"
+        };
+        auto opt = parse_serve_cli(12, argv);
+        check(opt.ecfg.photon_tail_exact == 3072 && opt.ecfg.photon_entropy_gate == false &&
+              std::abs(opt.ecfg.photon_entropy_tau_mid - 0.55f) < 1e-5f &&
+              std::abs(opt.ecfg.photon_entropy_tau_high - 0.90f) < 1e-5f &&
+              opt.unknown_flags.empty(),
+              "CLI --photon-tail-exact / --no-photon-entropy-gate / --photon-entropy-tau-* parsed cleanly");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--no-photon-entropy-gate", "--photon-entropy-gate"};
+        auto opt = parse_serve_cli(5, argv);
+        check(opt.ecfg.photon_entropy_gate == true && opt.unknown_flags.empty(),
+              "CLI --photon-entropy-gate re-enables entropy gate");
+    }
+    {
+        bool threw_tail = false, threw_mid = false, threw_hi = false;
+        try { const char* argv[] = {"nefon-serve", "--photon-tail-exact", "128"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_tail = true; }
+        try { const char* argv[] = {"nefon-serve", "--photon-entropy-tau-mid", "-0.1"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_mid = true; }
+        try { const char* argv[] = {"nefon-serve", "--photon-entropy-tau-high", "5.0"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_hi = true; }
+        check(threw_tail && threw_mid && threw_hi,
+              "CLI invalid --photon-tail-exact / --photon-entropy-tau-* throws invalid_argument");
+    }
 }
 
 void test_p1_5_models_context_length() {

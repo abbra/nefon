@@ -125,6 +125,139 @@ int main() {
     check(hf::photon_front_anchor_target(8192, 2559) == 0,
           "a prompt with no room for the 512-token sink anchor plus its 2,048-token margin gets no anchor");
 
+    // Issue #24: --photon-tail-exact sweep preserves all split & PrefixRing invariants
+    {
+        int tail_v = 0;
+        for (const int req_tail : {2048, 3072, 4096}) {
+            for (const int total : {8192, 10000, 16384, 32768, 65536, 137047}) {
+                for (const int start : {0, 512, 2048, 8192}) {
+                    if (total - start < PHOTON_THRESHOLD) continue;
+                    const int anchor = hf::photon_front_anchor_target(512, total);
+                    const int eff_start = std::max(start, anchor);
+                    const hf::PhotonSplit s = hf::photon_split_prefix(
+                        total - eff_start, eff_start, /*mode_b=*/false, /*ring=*/true, req_tail);
+                    if (s.n_pre <= 0) continue;
+                    if (s.n_pre % s.align_unit != 0) ++tail_v;
+                    if (s.n_tail < std::max(2304, req_tail)) ++tail_v;
+                    if (eff_start + s.n_pre + s.n_tail != total) ++tail_v;
+                    const int tail_start = eff_start + s.n_pre;
+                    const int tail_end = tail_start + s.n_tail - hf::PHOTON_TAIL_PROBE;
+                    const int leaf = hf::photon_tail_leaf_boundary(tail_start, tail_end, total, BLOCK);
+                    if (leaf <= 0 || leaf % BLOCK != 0 || leaf < tail_start || leaf > tail_end) ++tail_v;
+                }
+            }
+        }
+        check(tail_v == 0, "Issue #24: --photon-tail-exact (2048/3072/4096) preserves alignment and ring leaf invariants");
+        const hf::PhotonSplit s_big = hf::photon_split_prefix(12000, 512, false, true, 4096);
+        check(s_big.n_tail >= 4096 && s_big.n_pre > 0 && (s_big.n_pre % 48) == 0,
+              "Issue #24: --photon-tail-exact 4096 expands exact tail to >= 4096");
+        const hf::PhotonSplit s_exact = hf::photon_split_prefix(3500, 512, false, true, 4096);
+        check(s_exact.n_pre == 0,
+              "Issue #24: prompt shorter than --photon-tail-exact falls back cleanly to exact 1x");
+    }
+
+    // Issue #24: CPU structural pre-classifier (text-aware)
+    {
+        std::vector<std::string> pieces;
+        // Group 0: older boring prose -> 8:1
+        for (int i = 0; i < 8; ++i) pieces.push_back("hello ");
+        // Group 1: JSON tool schema -> 1:1
+        pieces.push_back("<tools>"); pieces.push_back("{\"name\":"); pieces.push_back("\"read\"");
+        pieces.push_back(",\"inputSchema\":"); pieces.push_back("{\"type\":"); pieces.push_back("\"object\"");
+        pieces.push_back("}}"); pieces.push_back("</tools>");
+        // Group 2: boring prose -> 8:1
+        for (int i = 0; i < 8; ++i) pieces.push_back("normal ");
+        // Group 3: fenced code block start -> 1:1
+        pieces.push_back("```python\n"); pieces.push_back("def "); pieces.push_back("solve");
+        pieces.push_back("(x):\n"); pieces.push_back("  return "); pieces.push_back("x * 2\n");
+        pieces.push_back("```"); pieces.push_back("\n");
+        // Group 4: technical prose with identifier in recent half -> 4:1
+        pieces.push_back("The "); pieces.push_back("variable "); pieces.push_back("`max_tokens` ");
+        pieces.push_back("controls "); pieces.push_back("the "); pieces.push_back("decode ");
+        pieces.push_back("budget "); pieces.push_back("today.");
+        // Group 5: stack trace / diff -> 1:1
+        pieces.push_back("@@ -10,4 +10,5 @@\n"); pieces.push_back("Traceback (");
+        pieces.push_back("most "); pieces.push_back("recent "); pieces.push_back("call ");
+        pieces.push_back("last):\n"); pieces.push_back("  line "); pieces.push_back("42\n");
+
+        std::vector<int64_t> ids(pieces.size());
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int64_t>(i);
+        const auto ratios = hf::photon_classify_structural_from_tokens(
+            ids.data(), static_cast<int>(ids.size()),
+            [&](int64_t id) -> std::string { return pieces[static_cast<size_t>(id)]; });
+        check(ratios.size() == 6, "Issue #24: structural classifier returns total_tokens/8 groups");
+        check(ratios[0] == 8u && ratios[2] == 8u, "Issue #24: boring early prose classified as 8:1");
+        check(ratios[1] == 1u, "Issue #24: JSON tool schema classified as 1:1 exact");
+        check(ratios[3] == 1u, "Issue #24: fenced code block classified as 1:1 exact");
+        check(ratios[4] == 4u, "Issue #24: technical prose with identifier classified as 4:1");
+        check(ratios[5] == 1u, "Issue #24: unified diff / traceback classified as 1:1 exact");
+
+        // Repetitive verbose access logs with timestamps/numbers/underscores stay 8:1!
+        std::vector<std::string> log_vocab = {
+            "2026-11-14T08:00:00Z ", "INFO ", "worker_01 ", "GET ", "/healthz ", "200 ", "req_id=", "ok\n"
+        };
+        std::vector<int64_t> log_ids;
+        for (int rep = 0; rep < 6; ++rep) {
+            for (int k = 0; k < 8; ++k) log_ids.push_back(k);
+        }
+        const auto log_r = hf::photon_classify_structural_from_tokens(
+            log_ids.data(), static_cast<int>(log_ids.size()),
+            [&](int64_t id) -> std::string { return log_vocab[static_cast<size_t>(id)]; });
+        check(log_r.size() == 6 && log_r[2] == 8u && log_r[3] == 8u && log_r[4] == 8u && log_r[5] == 8u,
+              "Issue #24: repetitive verbose logs with timestamps/underscores stay at 8:1");
+    }
+
+    // Issue #24: Token-ID-only fallback classifier & mixed schedule invariants + budget caps
+    {
+        std::vector<int64_t> toks(64, 100); // 8 groups
+        for (int i = 0; i < 8; ++i) toks[i] = 100;             // g=0 repetitive -> 8:1
+        toks[8] = 151644;                                      // g=1 special token -> 1:1
+        for (int i = 48; i < 56; ++i) toks[i] = 2000 + i;      // g=6 diverse recent -> 4:1
+        const auto fb = hf::photon_classify_structural_token_ids(toks.data(), 64);
+        check(fb.size() == 8 && fb[0] == 8u && fb[1] == 1u && fb[6] == 4u,
+              "Issue #24: token-ID fallback classifier distinguishes special/repetitive/diverse groups");
+
+        // Build mixed schedule with GPU surprisal spikes + max_exact_frac + max_steps caps
+        std::vector<uint8_t> cpu_r = {1u, 8u, 8u, 8u, 4u, 8u, 1u, 8u};
+        std::vector<float>   gpu_s = {0.20f, 0.92f, 0.70f, 0.10f, 0.30f, 0.95f, 0.15f, 0.05f};
+        // 4 groups want 1:1 (g=0,1,5,6); max_exact_frac=0.25 caps 1:1 to 2 groups -> structural g=0,6 beat prose spikes g=1,5!
+        const hf::PhotonMixedSchedule sc = hf::photon_build_mixed_schedule(
+            /*kv_win_start=*/512, /*win_tokens=*/64, cpu_r, gpu_s,
+            /*tau_mid=*/0.62f, /*tau_high=*/0.85f, /*max_exact_frac=*/0.25f, /*max_steps=*/64);
+        check(sc.n_exact_groups == 2, "Issue #24: max_exact_frac=0.25 caps 1:1 groups to floor(0.25*8)=2");
+        check(sc.exact_blk_flags.size() == 16 &&
+              sc.exact_blk_flags[0] == 1u && sc.exact_blk_flags[1] == 1u &&
+              sc.exact_blk_flags[12] == 1u && sc.exact_blk_flags[13] == 1u &&
+              sc.exact_blk_flags[2] == 0u,
+              "Issue #24: structural 1:1 groups outrank prose surprisal spikes under max_exact_frac cap");
+
+        // Verify monotonicity, gap-free coverage, RoPE centers, causal bounds, and tok_to_step mapping
+        bool mono_ok = (sc.num_steps == static_cast<int>(sc.steps.size())) && (sc.tok_to_step.size() == 64);
+        int cursor = 0;
+        for (int s = 0; s < sc.num_steps; ++s) {
+            const auto& st = sc.steps[static_cast<size_t>(s)];
+            if (st.tok_start != cursor) mono_ok = false;
+            if (st.abs_start != 512 + cursor) mono_ok = false;
+            if (st.causal_end != st.abs_start + static_cast<int>(st.span) - 1) mono_ok = false;
+            const float expect_rope = static_cast<float>(st.abs_start) + 0.5f * static_cast<float>(st.span - 1);
+            if (std::abs(st.rope_pos - expect_rope) > 1e-5f) mono_ok = false;
+            for (int k = 0; k < static_cast<int>(st.span); ++k) {
+                if (sc.tok_to_step[static_cast<size_t>(cursor + k)] != s) mono_ok = false;
+            }
+            cursor += static_cast<int>(st.span);
+        }
+        if (cursor != 64) mono_ok = false;
+        check(mono_ok, "Issue #24: mixed schedule is strictly monotonic, gap-free, and maps RoPE/causal bounds exactly");
+
+        // Hard static-arena max_steps cap (never overflows d_streams_)
+        std::vector<uint8_t> all_exact(16, 1u);
+        std::vector<float>   all_hi(16, 0.99f);
+        const hf::PhotonMixedSchedule capped = hf::photon_build_mixed_schedule(
+            0, 128, all_exact, all_hi, 0.62f, 0.85f, 1.0f, /*max_steps=*/32);
+        check(capped.num_steps <= 32 && capped.tok_to_step.size() == 128,
+              "Issue #24: max_steps hard cap strictly bounds num_steps <= arena MC");
+    }
+
     std::printf("== photon prefix layout: %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
