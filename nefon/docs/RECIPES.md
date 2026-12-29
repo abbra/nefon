@@ -76,6 +76,28 @@ nefon-serve --model /path/to/model --preset balanced
 nefon-serve --model /path/to/model --preset long-context
 ```
 
+### 4× 24 GB Multi-GPU `TP=4` (`DeepSeek-V4.1-Flash-1214 Antigravity v6`)
+
+For 543B MoE EXL3 v3 `2.9 bpw` across 4× 24 GB NVIDIA GPUs (with 256 GB host RAM + NVMe):
+
+```bash
+hf download catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6 \
+  --local-dir ./models/dsv41-antigravity-v6
+
+# Launch with bundled 1-command production script (loads Core v6 4-Head LoRA-MoE, Vision v6,
+# Runtime Unbound 0.59 MiB, 6,6,3,3 asymmetric Zipf pinning, 67M Engram RAM cache, FP32 AllReduce):
+NEFON_BIN=./nefon/build/nefon-serve \
+NEFON_API_KEY="local-nefon" \
+bash ./models/dsv41-antigravity-v6/scripts/launch_nefon_v6.sh
+```
+
+Verify your live deployment end-to-end (health, sidecars, EN/VI speed, Effort-Elasticity, `GaaD-lite` Constrained JSON, and Runtime Unbound ON/OFF):
+
+```bash
+python3 reports/dsv41-antigravity-v6-4x3090/verify_dsv41_v6.py \
+  --url http://127.0.0.1:8080 --api-key "local-nefon"
+```
+
 ## Prefix-Cache & Speculative Decoding Telemetry
 
 HTTP responses from `/v1/chat/completions` and `/v1/messages` include diagnostic headers:

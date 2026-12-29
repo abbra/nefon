@@ -6,7 +6,7 @@ By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://git
 
 ---
 
-## Headline Numbers (Single 24 GB GPU)
+## Headline Numbers (Single 24 GB GPU & 4× 24 GB TP=4)
 
 | Capability | Measured Result | Hardware / Engine Path |
 | :--- | :--- | :--- |
@@ -16,7 +16,7 @@ By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://git
 | **Continuous Batching (`--max-batch 8`)** | **555.2 tok/s** GPU (**403.9 tok/s** SSE) | RX 7900 XTX (`Qwen4-35B-A3B`) |
 | **Multi-Agent Warm Context Switch** | **0.31 ms** 250K restore (`122/122` VRAM skip) · **146.6 tok/s** across 4×35K agents | `PrefixRingCache` + KVarN + tail snapshots |
 | **176B MoE on One 24 GB GPU** | **10,300 tok/s** prefill (245K) · **75–123 tok/s** decode | `qwen4exp` GGUF 3-tier VRAM/RAM/NVMe offload |
-| **DeepSeek-V4.1-Flash (`TP=4`)** | **53.4–60.8 tok/s** lossless prose/think · **72.0–95.9 tok/s** code/swarm · **1,804 tok/s** prefill · **500K** 6/6 Needle | 4× RTX 3090 (CUDA), EXL3 v3, Paged FP4 KV, 4-Head LoRA-MoE + Runtime Unbound, Max-RGB Smart-OCR Vision |
+| **DeepSeek-V4.1-Flash (`TP=4`)** | **76.73 / 100** 10-Gate (`0%` loops, `5/6` Harbor Docker) · **53.4–60.8 tok/s** lossless prose/think (`+48–87%`) · **72.0–95.9 tok/s** code/swarm · **1,804 tok/s** prefill · **500K** 6/6 Needle | 4× RTX 3090 (CUDA), EXL3 v3, Paged FP4 KV (`--max-batch 16`), 4-Head LoRA-MoE + `0.59 MiB` Runtime Unbound, Max-RGB Smart-OCR Vision |
 | **Muse-Glimmer-1.5-30B (570K ctx)** | **12,591.9 tok/s** prefill (512K) · **148.6 tok/s** decode (**100–119** @ 2K–285K, **90–100** @ 570K) | RX 7900 XTX (HIP), EXL3 4bpw / GGUF `Q4K_T16`, 3-branch DFlash-2 tree, KVarN, 30/30 Needle |
 | **Native PEFT LoRA (`--lora`)** | **15.62 MiB VRAM** (rank-32) · **265.8 tok/s** · **0 overhead** when off | Graph-safe batched `uint4` + pre-rotated `o_proj` |
 | **Agent & Tool-Calling APIs** | Native OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` + Web UI | Drop-in for Claude Code, Hermes, Cursor, Cline |
@@ -30,7 +30,7 @@ By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://git
 | Model Family | Format | Key Features | Weights on Hugging Face |
 | :--- | :---: | :--- | :--- |
 | **Qwen4-35B-A3B** *(primary)* | EXL3 4.0bpw (`~30 GB`) | Hybrid GDN + QSA + 256-expert MoE + PLE, PHOTON-DSA v3, KVarN KV (`k4v2`/`k4v4`), DFly2 / DFlash-2 / Native MTP + NanoSpec, PEFT QSA + Shared-Expert LoRA, Vision/Video, `--max-batch 1..8` | [Base EXL3 4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) · [Swift-Heretic EXL3 4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw) · [PHOTON + DFly2 Adapters (~230 MiB)](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold) |
-| **DeepSeek-V4.1-Flash-1214** | EXL3 v3 `2.5/3/5bpw` (`TP=4`, CUDA) | 4-GPU TP=4 runtime, zero-copy host-mapped AllReduce (`13 µs`), Paged FP4 KV + Radix COW fork + 500K DSA, asymmetric Zipf pinning (`67M` Engram RAM cache), DSpark MTP-3 + `DsmlTrieDrafter` + `MuseDraftEcho`, zero-loss 4-Head LoRA-MoE + Vision Overlay + Runtime Unbound (`0.59 MiB`) with `<350 ms` hot-reload, `Dsv41LoopGuard`, Max-RGB Smart-OCR Vision, `GaaD-lite` Constrained JSON, Web UI, Session v2, `--max-batch 1..16` | [Antigravity v6 All-in-One (1-Download)](https://huggingface.co/catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6) · [Base EXL3 v3 2.9bpw (`Mia-AiLab`)](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) |
+| **DeepSeek-V4.1-Flash-1214** | EXL3 v3 `2.9 bpw` (`TP=4`, CUDA) | 4-GPU TP=4 runtime, zero-copy host-mapped AllReduce (`13 µs`), Paged FP4 KV + Radix COW fork + 500K DSA, asymmetric Zipf pinning (`67M` Engram RAM cache), DSpark MTP-3 + `DsmlTrieDrafter` + `MuseDraftEcho`, zero-loss 4-Head LoRA-MoE + Vision Overlay v6 + Runtime Unbound (`0.59 MiB`) with `<350 ms` hot-reload, `Dsv41LoopGuard`, Max-RGB Smart-OCR Vision, `GaaD-lite` Constrained JSON, Web UI, Session v2, `--max-batch 1..16` | [DeepSeek-V4.1-Flash-1214 Antigravity v6 (All-in-One 389 GiB)](https://huggingface.co/catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6) |
 | **Qwen3.8-Flash-Next 176B** | GGUF (`IQ3_XXS`–`Q8_0`) | 19 native GGML quant kernels, 3-tier VRAM/RAM/NVMe MoE offload (`--moe-ram-gib`), KVarN KV, PHOTON, Vision `--mmproj`, hybrid GGUF drafters (`--draft-model`), batching | Any standard Qwen3.8-Flash-Next 176B GGUF + `mmproj` |
 | **Inkling-2-Mini** | EXL3 4.0bpw / GGUF | 48-pass Looped MoE, Quest / KVarN KV, PHOTON `C=4`, D-Spark / DFlash-2 tree verify, continuous batching | [Inkling-2-Mini EXL3 4.0bpw](https://huggingface.co/catonooka/Inkling-2-Mini-Unbound-EXL3-4.0bpw-h8-Fuego-Logits) |
 | **Muse-Glimmer-1.5-30B** | EXL3 4.0bpw / GGUF (`Q4_K`) | 52-layer hybrid SWA-2080 + Global NoPE, paged `int8` / KVarN 4-bit KV (`k4v4`/`k4v2`), auto DFlash-2 + optional MTP-1 (`--mtp1-model`), PHOTON-DSA, RDNA3 WMMA + CUDA `dp4a` `q8_in`, up to 600K ctx | EXL3 4.0bpw Safetensors / GGUF Q4_K + optional DFlash-2 / MTP-1 GGUF |
@@ -73,6 +73,8 @@ cmake --build build-hip -j$(nproc)
 
 ### 3. Launch Server
 
+**Option A — Single 24 GB GPU (`Qwen4-35B-A3B`):**
+
 ```bash
 # Recommended coding-agent launch (24 GB NVIDIA GPU, PHOTON-DSA v2 + DFly2 + PrefixRing)
 CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
@@ -84,6 +86,19 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
   --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
   --prefix-ring-gib 16 \
   --host 0.0.0.0 --port 8902
+```
+
+**Option B — 4× 24 GB NVIDIA GPUs (`DeepSeek-V4.1-Flash-1214 Antigravity v6`, `TP=4`):**
+
+```bash
+# All-in-one download (includes all 41 EXL3 shards, both FP8 Engram tables, permanent L20-L39 edits,
+# 4-Head LoRA-MoE, Vision Aligner v6, and 0.59 MiB Runtime Unbound Switch):
+hf download catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6 \
+  --local-dir ./models/dsv41-antigravity-v6
+
+# Launch with bundled 1-command production script (Web UI at http://127.0.0.1:8080/ui)
+# Toggle Runtime Unbound per request via model="deepseek-v4.1-flash-unbound" or header x-nefon-unbound: on
+NEFON_BIN=./build/nefon-serve bash ./models/dsv41-antigravity-v6/scripts/launch_nefon_v6.sh
 ```
 
 Open `http://127.0.0.1:8902/` for the built-in **Web UI**, or point **Claude Code** directly at `nefon-serve` (no proxy needed):
@@ -112,6 +127,7 @@ See [nefon/README.md](nefon/README.md) for the full CLI flag reference, prefill 
 | **PHOTON-DSA v3 + BM25+MMR + LazyPHOTON** | Hierarchical `8x` prefill compression with exact front/system anchoring, shared Okapi BM25+MMR lexical selector, atomic `<tools>` schema pinning, bounded log-mass attention bias, Tri-Signal Split-L2/L3 indexer probe, and on-demand decode tile refresh. |
 | **Speculative & Constrained Decoding** | Supports **DFly2** (`.hfd`), **DFlash-2** / **D-Spark** multi-branch trees, **Native EXL3 MTP** (`--mtp`) + **NanoSpec** INT8 sub-vocab head, **GaaD-lite** XML jump-forward, lossless LZ77 suffix drafting, and native offline C++20 **JSON Schema + XML Tool Constrained Decoding** (`0.82 µs/tok`). |
 | **Native PEFT LoRA (`--lora`)** | Loads standard HF PEFT LoRA / rsLoRA (`F32`/`F16`/`BF16`, rank `1..128`, `rank_pattern`/`alpha_pattern`) across QSA attention and all 40 MoE Shared-Expert layers with graph-safe batched `uint4` kernels. |
+| **Zero-Loss Sidecars & Runtime Unbound (`dsv41`)** | Fused 4-Head Domain-Gated BF16 LoRA-MoE (`K=4, r=24`, baked into `L20–L39` CUDA Graphs), lazy-loaded BF16 Vision Aligner (`0 MiB` static VRAM) + Max-RGB Smart-OCR (`1.25M px`), `Dsv41LoopGuard`, and a `0.59 MiB` Nullspace SVD Runtime Unbound Switch (`0%` bit-exact drift when OFF, isolated via Radix `mode_salt`, `<350 ms` hot-reload). |
 | **3-Tier MoE Offload (`qwen4exp`)** | Keeps hot experts in VRAM, warm experts in RAM (`--moe-ram-gib`), and streams cold experts via barrier-free AVX2/AVX-512 CPU workers to serve 176B GGUF models on 24 GB VRAM. |
 
 ---
@@ -132,8 +148,9 @@ Verified single-GPU measurements reported across releases, PRs, and [`reports/`]
 
 ### DeepSeek-V4.1-Flash-1214 EXL3 v3 (`TP=4`, `nefon-serve`)
 
-| GPU Rig | Backend | Config / Quant | Best Cold Prefill | Long-Context Recall | Best Decode (Code / Prose / Batch) | Source |
+| GPU Rig | Backend | Config / Quant | Best Cold Prefill | Long-Context & Quality | Best Decode (Code / Prose / Think / Swarm) | Source |
 | :--- | :---: | :--- | :---: | :---: | :---: | :--- |
+| **4× NVIDIA RTX 3090** (24 GB each, `sm_86`) | CUDA (`TP=4`) | **[Antigravity v6](https://huggingface.co/catonooka/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Antigravity-v6)** (`2.9bpw` + 4-Head LoRA-MoE + Vision v6 + Unbound `0.59 MiB`), `262K`, `--max-batch 16`, `6,6,3,3` Zipf pinning, `67M` Engram RAM cache, FP32 AllReduce, `tail_skip=0` (`v0.7.0+`) | **1,116 tok/s** (25K Needle PASS, Step-0 Idx Reuse) | **76.73 / 100** 10-Gate (`185/234`, `0%` loops, `20/20` Unbound ON/OFF, `G2 72.2%` `0%` FP, `G8 75%`, `G10A Go 6/6`, **`5/6` Harbor Docker**) | **53.4 tok/s** EN/VI prose (`+48.2%`, peak `58.8`) · **60.8 tok/s** thinking (`+86.8%`) · **59.2 tok/s** Echo · **95.9 tok/s** 4×35K DSML swarm · **100%** valid `GaaD-lite` JSON | [Report](reports/dsv41-antigravity-v6-4x3090/README.md) ([PR #111](https://github.com/catonooka/nefon/pull/111)) |
 | **4× NVIDIA RTX 3090** (24 GB each, `sm_86`, PCIe Gen4) | CUDA (`TP=4`) | `EXL3 v3 2.9bpw`, `262K` (`--prefill-chunk 8192 --max-batch 4`), FP4 KV + DSpark + LZ77 + Vision LRU (`v0.5.0`) | **1,804 tok/s** (32K cool) · **1,533 tok/s** (500K standalone) · flat `O(N)` `~1.3K` @ 120K–216K | **6/6** @ 500K (`785 ms` warm) · **18/18** live @ 47K–158K (`0.23–0.38 s` warm TTFT) | **72.0 tok/s** code (**62.8–65.0** mean) · **51.1 tok/s** prose · **92.3 tok/s** `B=4` (**3.7×** Vision LRU) | [PR #65](https://github.com/catonooka/nefon/pull/65) |
 
 ### Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`, 3-Tier MoE Offload)
@@ -177,7 +194,7 @@ nefon/                       Active C++20/CUDA/HIP engine (nefon-serve, zero Pyt
     exl3_sm86/               EXL3 trellis prefill GEMM, MoE verify, fused HC RMSNorm + WHT-128
     photon/                  Post-L2 PHOTON chunker and adapter loader
     spec_decode/             Sampler (248K), Native MTP drafter, DFly2 graph runner
-    dsv41/                   Native DeepSeek-V4.1-Flash-1214 TP=4 engine, FP4 KV, Vision LRU & DSML server (CUDA)
+    dsv41/                   Native DeepSeek-V4.1-Flash-1214 TP=4 engine, Paged FP4 KV, 4-Head LoRA-MoE/Unbound sidecars, Max-RGB Vision & DSML/JSON server (CUDA)
     inkling2/                Native Inkling-2-Mini 48-pass Looped MoE engine + D-Spark/DFlash-2
     muse_glimmer/            Native Muse-Glimmer-1.5-30B engine (EXL3 + GGUF, DFlash-2, MTP-1, PHOTON-DSA, KVarN)
     qwen4exp/                Native Qwen3.8-Flash-Next 176B GGUF engine + 3-tier MoE offload
@@ -188,7 +205,7 @@ nefon/                       Active C++20/CUDA/HIP engine (nefon-serve, zero Pyt
 ROADMAP.md                   Tracked architecture & experiment roadmap (Issues #24-#38)
 CONTRIBUTING.md              PR rules & mandatory quality gates (CTest, KL, Copy-Context, Tool-Call)
 AGENTS.md                    Quick-reference invariants & commands for AI coding agents
-reports/                     Community single-GPU hardware benchmark reports
+reports/                     Hardware & quality reports (4× RTX 3090 DSV41 Antigravity v6, 1× RTX 3090 Ti Qwen4)
 docs/LEGACY_DSPINE.md        Legacy Track: original Qwen3.8-27B Python DSpine campaign (engine/, serve/, benches/)
 REPORT.md / RESEARCH.md      Deep campaign logs and sourced architecture analyses
 ```
@@ -225,7 +242,8 @@ Thank you to everyone who has contributed code, kernels, tooling, and hardware r
 
 - **[turboderp](https://github.com/turboderp) and the [exllamav3](https://github.com/turboderp/exllamav3) contributors** — EXL3 quantization format (`mul1` codebook, WHT-128 Hadamard transforms) and reference specifications implemented natively in `nefon/`.
 - **Qwen Team (Alibaba Cloud)** — Qwen4-35B-A3B, Qwen3.8-Flash-Next 176B, and Qwen3.8-27B architectures.
-- **DeepSeek AI** — DeepSeek-V4.1-Flash-1214 architecture, MLA/DSA sparse attention, and DSML tool-calling format.
+- **DeepSeek AI** — DeepSeek-V4.1-Flash-1214 architecture, base weights, FP8 Engram tables, MLA/DSA sparse attention, and DSML tool-calling format.
+- **[Mia-AiLab](https://huggingface.co/Mia-AiLab)** — Base `EXL3 v3 2.9 bpw` (`mul1`, `cal_v3.1`) quantization of DeepSeek-V4.1-Flash-1214 (`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`) upon which Antigravity v6 is built.
 - **Tencent's DSpine & [AngelSlim](https://github.com/Tencent/AngelSlim) teams** — DSpine ([arXiv:2609.36173](https://arxiv.org/abs/2609.36173)) and AngelSpec / DFly speculative decoding lineage.
 - **[z-lab](https://github.com/z-lab/dflash)** — DFlash / DFlash2 block-diffusion drafter architecture.
 - **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [nefon/README.md#credits--acknowledgments](nefon/README.md#credits--acknowledgments) for full attribution.
