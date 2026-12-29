@@ -333,6 +333,15 @@ void launch_ggml_q4k_t16_linear_bf16_in(
     __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream,
     bool kmaj = false, bool u16 = false);
 
+// Fused 4-projection Q4K T16/U16 BF16 WMMA prefill (BM=128, BN=128, BK=64) sharing X_bf16 in L2
+// across Q, Gate, K, V in a single launch (zero activation quantization loss).
+bool launch_ggml_q4k_t16_quad_bf16_in(
+    const void* W0_t16, const void* W1_t16, const void* W2_t16, const void* W3_t16,
+    const __nv_bfloat16* x_bf16_buf,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream,
+    bool kmaj = false, bool u16 = false);
+
 bool launch_ggml_q4k_t16_gate_up_silu_bf16_in(
     const void* W_gate_t16, const void* W_up_t16,
     const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
@@ -507,6 +516,25 @@ void launch_ggml_shexp_down_gated_m1(
     uint32_t down_type, const void* down_dev,
     const float* inter_f32, const float* d_shexp_logit,
     float* y_out_f32, int H, int FF, bool add_to_y, cudaStream_t stream);
+
+// Opt-in INT8 WMMA prefill kernels for KMAJ U16 format (fmt=0: Q4K_U16) with per-128 INT8 activations.
+bool launch_ggml_u16_linear_q8_prefill(
+    int fmt, const void* W_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K, cudaStream_t stream);
+
+bool launch_ggml_u16_quad_q8_prefill(
+    int fmt,
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
+bool launch_ggml_u16_gate_up_silu_q8_prefill(
+    int fmt, const void* W_gate_dev, const void* W_up_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K, cudaStream_t stream);
 
 } // namespace ggml_q
 } // namespace hf

@@ -382,7 +382,17 @@ void launch_mg_kv_store_kvarn(
     int past_len, int M, int n_kv_heads, float eps, int v_bits, cudaStream_t stream,
     const int32_t* d_past_len = nullptr,
     __half* page_keys = nullptr,
-    __half* page_vals = nullptr);
+    __half* page_vals = nullptr,
+    int max_rot_pages = 1);
+
+// One-pass dequantization + inverse-FWHT of KVarN quantized pages + unrotated FP16 tail
+// into contiguous linear FP16 [total_tokens, n_kv_heads, 128] buffers for fast prefill attention.
+void launch_mg_kvarn_dequant_to_f16(
+    const uint8_t* kvarn_tiles, size_t tile_bytes,
+    const __half* k_tail, const __half* v_tail,
+    const int32_t* d_page_table,
+    __half* k_out_f16, __half* v_out_f16,
+    int total_tokens, int n_kv_heads, int v_bits, cudaStream_t stream);
 
 void launch_mg_kv_store_batched_kvarn(
     const float* k, const float* v, const float* k_norm,

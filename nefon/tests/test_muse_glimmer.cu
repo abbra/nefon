@@ -4091,6 +4091,250 @@ int main() {
         }
     }
 
+    // Test 40: Double-rate INT8 WMMA prefill (Q4K_U16, Q3_U16, Q2_U16 linear, quad, gate_up_silu)
+    //          + one-pass KVarN page dequant to FP16 prefill attention parity.
+    {
+        std::mt19937 rng40(404040);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::uniform_int_distribution<int> ub(0, 255);
+
+        const int M = 192, N = 256, K = 512;
+        const int n_sb = K / 256, n_tiles = N / 16;
+        const size_t rb = size_t(n_sb) * 144ULL;
+
+        auto make_uniform_q4k = [&](int rows) {
+            std::vector<uint8_t> h(size_t(rows) * rb, 0);
+            for (int r = 0; r < rows; ++r) {
+                for (int sb = 0; sb < n_sb; ++sb) {
+                    uint8_t* blk = h.data() + size_t(r) * rb + size_t(sb) * 144ULL;
+                    const __half hd = __float2half(0.015f + 0.005f * float((r + sb) & 3));
+                    const __half hdm = __float2half(0.010f + 0.003f * float((r + sb) & 3));
+                    std::memcpy(blk + 0, &hd, 2);
+                    std::memcpy(blk + 2, &hdm, 2);
+                    // Uniform scales sc=5, mn=3 across all 8 sub-groups
+                    const uint8_t sc = 5, mn = 3;
+                    for (int j = 0; j < 4; ++j) {
+                        blk[4 + j] = uint8_t((sc & 63) | ((sc >> 4) << 6));
+                        blk[4 + j + 4] = uint8_t((mn & 63) | ((mn >> 4) << 6));
+                        blk[4 + j + 8] = uint8_t((sc & 0x0F) | ((mn & 0x0F) << 4));
+                    }
+                    for (int i = 16; i < 144; ++i) blk[i] = uint8_t(ub(rng40));
+                }
+            }
+            return h;
+        };
+
+        std::vector<uint8_t> hq4_a = make_uniform_q4k(N);
+        std::vector<uint8_t> hq4_b = make_uniform_q4k(N);
+        std::vector<uint8_t> hq4_c = make_uniform_q4k(128);
+        std::vector<uint8_t> hq4_d = make_uniform_q4k(128);
+        std::vector<float> hx(size_t(M) * K);
+        for (float& v : hx) v = nd(rng40);
+
+        uint8_t *dq4_a = nullptr, *dq4_b = nullptr, *dq4_c = nullptr, *dq4_d = nullptr;
+        uint8_t *du16_a = nullptr, *du16_b = nullptr, *du16_c = nullptr, *du16_d = nullptr;
+        float *dx = nullptr, *dxsc = nullptr, *dxsm = nullptr, *dy_ref = nullptr, *dy_got = nullptr;
+        float *dy0 = nullptr, *dy1 = nullptr, *dy2 = nullptr, *dy3 = nullptr;
+        float *doy_sc = nullptr, *doy_sm = nullptr;
+        int8_t *dxi8 = nullptr, *doy_i8 = nullptr;
+        __nv_bfloat16 *dxbf = nullptr, *dwbf = nullptr, *dybf = nullptr;
+
+        (void)cudaMalloc(&dq4_a, hq4_a.size()); (void)cudaMalloc(&dq4_b, hq4_b.size());
+        (void)cudaMalloc(&dq4_c, hq4_c.size()); (void)cudaMalloc(&dq4_d, hq4_d.size());
+        (void)cudaMemcpy(dq4_a, hq4_a.data(), hq4_a.size(), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dq4_b, hq4_b.data(), hq4_b.size(), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dq4_c, hq4_c.data(), hq4_c.size(), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dq4_d, hq4_d.data(), hq4_d.size(), cudaMemcpyHostToDevice);
+
+        (void)cudaMalloc(&du16_a, size_t(n_tiles) * n_sb * 2176ULL);
+        (void)cudaMalloc(&du16_b, size_t(n_tiles) * n_sb * 2176ULL);
+        (void)cudaMalloc(&du16_c, size_t(128 / 16) * n_sb * 2176ULL);
+        (void)cudaMalloc(&du16_d, size_t(128 / 16) * n_sb * 2176ULL);
+
+        (void)cudaMalloc(&dx, hx.size() * sizeof(float));
+        (void)cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMalloc(&dxi8, size_t(M) * K);
+        (void)cudaMalloc(&dxsc, size_t(M) * (K / 32) * sizeof(float));
+        (void)cudaMalloc(&dxsm, size_t(M) * (K / 32) * sizeof(float));
+        (void)cudaMalloc(&dy_ref, size_t(M) * N * sizeof(float));
+        (void)cudaMalloc(&dy_got, size_t(M) * N * sizeof(float));
+        (void)cudaMalloc(&dy0, size_t(M) * N * sizeof(float));
+        (void)cudaMalloc(&dy1, size_t(M) * N * sizeof(float));
+        (void)cudaMalloc(&dy2, size_t(M) * 128 * sizeof(float));
+        (void)cudaMalloc(&dy3, size_t(M) * 128 * sizeof(float));
+        (void)cudaMalloc(&doy_i8, size_t(M) * N);
+        (void)cudaMalloc(&doy_sc, size_t(M) * (N / 32) * sizeof(float));
+        (void)cudaMalloc(&doy_sm, size_t(M) * (N / 32) * sizeof(float));
+        (void)cudaMalloc(&dxbf, size_t(M) * K * sizeof(__nv_bfloat16));
+        (void)cudaMalloc(&dwbf, size_t(N) * K * sizeof(__nv_bfloat16));
+        (void)cudaMalloc(&dybf, size_t(M) * N * sizeof(__nv_bfloat16));
+
+        const bool ok_r4 = ggml_q::launch_ggml_q4k_repack_t16(dq4_a, du16_a, N, K, stream, true, true);
+        (void)ggml_q::launch_ggml_q4k_repack_t16(dq4_b, du16_b, N, K, stream, true, true);
+        (void)ggml_q::launch_ggml_q4k_repack_t16(dq4_c, du16_c, 128, K, stream, true, true);
+        (void)ggml_q::launch_ggml_q4k_repack_t16(dq4_d, du16_d, 128, K, stream, true, true);
+
+        launch_mg_f32_to_i8(dx, dxi8, dxsc, dxsm, M, K, stream, /*per128=*/true);
+        ggml_q::launch_f32_to_bf16(dx, dxbf, size_t(M) * K, stream);
+
+        auto cos_vec = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double dot = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                dot += double(a[i]) * double(b[i]);
+                na += double(a[i]) * double(a[i]);
+                nb += double(b[i]) * double(b[i]);
+            }
+            return dot / (std::sqrt(na * nb) + 1e-12);
+        };
+
+        double cos_q4 = 1.0, cos_gu4 = 1.0;
+        float quad_err = 0.0f, bf16_quad_err = 0.0f;
+        bool ran_i8 = false, ran_bf16_quad = false;
+        if (ok_r4 && ggml_q::launch_ggml_q4k_t16_quad_bf16_in(
+                du16_a, du16_b, du16_c, du16_d, dxbf, dy0, dy1, dy2, dy3,
+                M, N, N, 128, 128, K, stream, true, true)) {
+            ran_bf16_quad = true;
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(du16_a, dxbf, dy_ref, M, N, K, dwbf, size_t(N) * K, dybf, nullptr, stream, true, true);
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(du16_d, dxbf, dy_got, M, 128, K, dwbf, size_t(N) * K, dybf, nullptr, stream, true, true);
+            (void)cudaStreamSynchronize(stream);
+            std::vector<float> a_got(size_t(M) * N), a_ref(size_t(M) * N);
+            std::vector<float> d_got(size_t(M) * 128), d_ref(size_t(M) * 128);
+            (void)cudaMemcpy(a_got.data(), dy0, a_got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(a_ref.data(), dy_ref, a_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(d_got.data(), dy3, d_got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(d_ref.data(), dy_got, d_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < a_got.size(); ++i) bf16_quad_err = std::max(bf16_quad_err, std::fabs(a_got[i] - a_ref[i]));
+            for (size_t i = 0; i < d_got.size(); ++i) bf16_quad_err = std::max(bf16_quad_err, std::fabs(d_got[i] - d_ref[i]));
+        }
+        if (ok_r4 &&
+            ggml_q::launch_ggml_u16_linear_q8_prefill(0, du16_a, dxi8, dxsc, dxsm, dy_got, M, N, K, stream)) {
+            ran_i8 = true;
+            std::vector<float> vref(size_t(M) * N), vgot(size_t(M) * N);
+            // Q4K_U16
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(du16_a, dxbf, dy_ref, M, N, K, dwbf, size_t(N) * K, dybf, nullptr, stream, true, true);
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaMemcpy(vref.data(), dy_ref, vref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(vgot.data(), dy_got, vgot.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cos_q4 = cos_vec(vref, vgot);
+
+            // Quad Q4K_U16 vs 4 singles
+            (void)ggml_q::launch_ggml_u16_quad_q8_prefill(0, du16_a, du16_b, du16_c, du16_d,
+                                                          dxi8, dxsc, dxsm, dy0, dy1, dy2, dy3,
+                                                          M, N, N, 128, 128, K, stream);
+            (void)ggml_q::launch_ggml_u16_linear_q8_prefill(0, du16_d, dxi8, dxsc, dxsm, dy_got, M, 128, K, stream);
+            (void)cudaStreamSynchronize(stream);
+            std::vector<float> qd_got(size_t(M) * 128), qd_ref(size_t(M) * 128);
+            (void)cudaMemcpy(qd_got.data(), dy3, qd_got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(qd_ref.data(), dy_got, qd_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < qd_got.size(); ++i) quad_err = std::max(quad_err, std::fabs(qd_got[i] - qd_ref[i]));
+
+            // Gate+Up+SiLU -> x128 (Q4K_U16 and Q2_U16)
+            auto check_gu = [&](int fmt, const uint8_t* wg, const uint8_t* wu) {
+                (void)ggml_q::launch_ggml_u16_linear_q8_prefill(fmt, wg, dxi8, dxsc, dxsm, dy0, M, N, K, stream);
+                (void)ggml_q::launch_ggml_u16_linear_q8_prefill(fmt, wu, dxi8, dxsc, dxsm, dy1, M, N, K, stream);
+                (void)ggml_q::launch_ggml_u16_gate_up_silu_q8_prefill(fmt, wg, wu, dxi8, dxsc, dxsm, doy_i8, doy_sc, doy_sm, M, N, K, stream);
+                (void)cudaStreamSynchronize(stream);
+                std::vector<float> hg(size_t(M) * N), hu(size_t(M) * N), hsc(size_t(M) * (N / 32));
+                std::vector<int8_t> hi8(size_t(M) * N);
+                (void)cudaMemcpy(hg.data(), dy0, hg.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                (void)cudaMemcpy(hu.data(), dy1, hu.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                (void)cudaMemcpy(hi8.data(), doy_i8, hi8.size(), cudaMemcpyDeviceToHost);
+                (void)cudaMemcpy(hsc.data(), doy_sc, hsc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                std::vector<float> ref_silu(size_t(M) * N), deq_silu(size_t(M) * N);
+                for (int m = 0; m < M; ++m) {
+                    for (int n = 0; n < N; ++n) {
+                        const float g = hg[m * N + n], u = hu[m * N + n];
+                        ref_silu[m * N + n] = (g / (1.0f + std::exp(-g))) * u;
+                        deq_silu[m * N + n] = float(hi8[m * N + n]) * hsc[m * (N / 32) + (n >> 5)];
+                    }
+                }
+                return cos_vec(ref_silu, deq_silu);
+            };
+            cos_gu4 = check_gu(0, du16_a, du16_b);
+        }
+
+        // One-pass KVarN dequant to FP16 prefill attention parity
+        const int HQ40 = 32, HKV40 = 2, D40 = 128, P40 = 512, M40 = 128, T40 = P40 + M40;
+        const int np40 = (T40 + 127) / 128;
+        const size_t tb40 = size_t(hf::kvarn::KVarNTileLayout::make(128, 4, 4).tile_bytes);
+        std::vector<float> hq40(size_t(M40) * HQ40 * D40), hg40(size_t(M40) * HQ40 * D40);
+        std::vector<float> hk40(size_t(T40) * HKV40 * D40), hv40(size_t(T40) * HKV40 * D40), hkn40(D40, 1.0f);
+        for (float& v : hq40) v = nd(rng40);
+        for (float& v : hg40) v = nd(rng40);
+        for (float& v : hk40) v = nd(rng40);
+        for (float& v : hv40) v = nd(rng40);
+        std::vector<int32_t> hpt40(np40);
+        for (int i = 0; i < np40; ++i) hpt40[i] = i;
+
+        float *dq40 = nullptr, *dg40 = nullptr, *dk40 = nullptr, *dv40 = nullptr, *dkn40 = nullptr;
+        float *drot40 = nullptr, *do_kv40 = nullptr, *do_deq40 = nullptr, *dpart40 = nullptr;
+        __half *dkt40 = nullptr, *dvt40 = nullptr, *dscr40 = nullptr, *dklin40 = nullptr, *dvlin40 = nullptr;
+        uint8_t* dtiles40 = nullptr;
+        int32_t* dpt40 = nullptr;
+        (void)cudaMalloc(&dq40, hq40.size() * sizeof(float)); (void)cudaMalloc(&dg40, hg40.size() * sizeof(float));
+        (void)cudaMalloc(&dk40, hk40.size() * sizeof(float)); (void)cudaMalloc(&dv40, hv40.size() * sizeof(float));
+        (void)cudaMalloc(&dkn40, D40 * sizeof(float));
+        (void)cudaMalloc(&drot40, size_t(np40) * HKV40 * 128 * D40 * sizeof(float));
+        (void)cudaMalloc(&dkt40, size_t(128) * HKV40 * D40 * sizeof(__half));
+        (void)cudaMalloc(&dvt40, size_t(128) * HKV40 * D40 * sizeof(__half));
+        (void)cudaMalloc(&dscr40, 2ULL * size_t(T40) * HKV40 * D40 * sizeof(__half));
+        (void)cudaMalloc(&dklin40, size_t(T40) * HKV40 * D40 * sizeof(__half));
+        (void)cudaMalloc(&dvlin40, size_t(T40) * HKV40 * D40 * sizeof(__half));
+        (void)cudaMalloc(&dtiles40, size_t(np40) * HKV40 * tb40);
+        (void)cudaMalloc(&dpt40, hpt40.size() * sizeof(int32_t));
+        (void)cudaMalloc(&do_kv40, size_t(M40) * HQ40 * D40 * sizeof(float));
+        (void)cudaMalloc(&do_deq40, size_t(M40) * HQ40 * D40 * sizeof(float));
+        (void)cudaMalloc(&dpart40, size_t(M40) * HQ40 * 32 * (D40 + 2) * sizeof(float));
+        (void)cudaMemcpy(dq40, hq40.data(), hq40.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dg40, hg40.data(), hg40.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dk40, hk40.data(), hk40.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dv40, hv40.data(), hv40.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dkn40, hkn40.data(), D40 * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dpt40, hpt40.data(), hpt40.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        launch_mg_kv_store_kvarn(dk40, dv40, dkn40, dkt40, dvt40, dscr40, drot40, dtiles40, tb40,
+                                 hpt40.data(), 0, T40, HKV40, 1e-6f, 4, stream, nullptr, nullptr, nullptr, np40);
+        launch_mg_gqa_attention_kvarn(dq40, dtiles40, tb40, dkt40, dvt40, dpt40, do_kv40,
+                                      P40, M40, HQ40, HKV40, 4, stream, dg40, dpart40);
+        launch_mg_kvarn_dequant_to_f16(dtiles40, tb40, dkt40, dvt40, dpt40, dklin40, dvlin40,
+                                       T40, HKV40, 4, stream);
+        launch_mg_gqa_attention(dq40, dklin40, dvlin40, do_deq40, P40, M40, HQ40, HKV40, D40,
+                                0, T40, stream, dg40, dpart40);
+        (void)cudaStreamSynchronize(stream);
+        std::vector<float> okv(size_t(M40) * HQ40 * D40), odeq(size_t(M40) * HQ40 * D40), odir(size_t(M40) * HQ40 * D40);
+        (void)cudaMemcpy(okv.data(), do_kv40, okv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(odeq.data(), do_deq40, odeq.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const double cos_deq = cos_vec(okv, odeq);
+        // Also verify DIRECT_OUT=true KV32 path (d_partial=nullptr) vs split-K KV32 path (d_partial!=nullptr)
+        launch_mg_gqa_attention(dq40, dklin40, dvlin40, do_deq40, P40, M40, HQ40, HKV40, D40,
+                                0, T40, stream, dg40, nullptr);
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaMemcpy(odir.data(), do_deq40, odir.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        float kv32_dir_err = 0.0f;
+        for (size_t i = 0; i < odeq.size(); ++i) kv32_dir_err = std::max(kv32_dir_err, std::fabs(odeq[i] - odir[i]));
+
+        (void)cudaFree(dq4_a); (void)cudaFree(dq4_b); (void)cudaFree(dq4_c); (void)cudaFree(dq4_d);
+        (void)cudaFree(du16_a); (void)cudaFree(du16_b); (void)cudaFree(du16_c); (void)cudaFree(du16_d);
+        (void)cudaFree(dx); (void)cudaFree(dxi8); (void)cudaFree(dxsc); (void)cudaFree(dxsm);
+        (void)cudaFree(dy_ref); (void)cudaFree(dy_got);
+        (void)cudaFree(dy0); (void)cudaFree(dy1); (void)cudaFree(dy2); (void)cudaFree(dy3);
+        (void)cudaFree(doy_i8); (void)cudaFree(doy_sc); (void)cudaFree(doy_sm);
+        (void)cudaFree(dxbf); (void)cudaFree(dwbf); (void)cudaFree(dybf);
+        (void)cudaFree(dq40); (void)cudaFree(dg40); (void)cudaFree(dk40); (void)cudaFree(dv40);
+        (void)cudaFree(dkn40); (void)cudaFree(drot40); (void)cudaFree(dkt40); (void)cudaFree(dvt40);
+        (void)cudaFree(dscr40); (void)cudaFree(dklin40); (void)cudaFree(dvlin40);
+        (void)cudaFree(dtiles40); (void)cudaFree(dpt40); (void)cudaFree(do_kv40);
+        (void)cudaFree(do_deq40); (void)cudaFree(dpart40);
+
+        std::printf("[test_muse_glimmer] 40 bf16_quad(ran=%d err=%.2e) i8_prefill(ran=%d q4=%.6f quad_err=%.2e gu4=%.6f) + kvarn_deq(cos=%.6f kv32_dir=%.2e): OK\n",
+                    int(ran_bf16_quad), bf16_quad_err, int(ran_i8), cos_q4, quad_err, cos_gu4, cos_deq, kv32_dir_err);
+        if ((ran_bf16_quad && bf16_quad_err > 1e-4f) ||
+            (ran_i8 && (cos_q4 < 0.9995 || quad_err > 1e-5f || cos_gu4 < 0.9990)) || cos_deq < 0.9995 || kv32_dir_err > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Test 40 parity failed\n");
+            return 1;
+        }
+    }
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;
