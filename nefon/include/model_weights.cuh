@@ -13,13 +13,38 @@
 
 namespace hf {
 
+enum class Exl3Codebook : uint8_t {
+    MCG  = 1, // ExLlamaV3 cb=1 (0xCBAC1FED)
+    MUL1 = 2, // ExLlamaV3 cb=2 (0x83DCD12D)
+};
+
+// Map bits_x2 = trellis.shape[2] / 8 (2..16 -> 1.0..8.0 bpw) to internal K_ENC template ID
+// (integer 1..8; half-bit 15=1.5, 25=2.5, 35=3.5, 45=4.5, 55=5.5, 65=6.5, 75=7.5).
+inline constexpr int exl3_bits_from_x2(int bits_x2) {
+    return ((bits_x2 & 1) == 0) ? (bits_x2 >> 1) : (bits_x2 * 5);
+}
+
+inline constexpr int exl3_x2_from_bits(int bits) {
+    return (bits == 15 || bits == 25 || bits == 35 || bits == 45 ||
+            bits == 55 || bits == 65 || bits == 75)
+        ? (bits / 5)
+        : (bits * 2);
+}
+
+inline constexpr bool exl3_valid_bits_x2(int bits_x2) {
+    return bits_x2 >= 2 && bits_x2 <= 16;
+}
+
 struct Exl3Linear {
-    const uint16_t* trellis = nullptr; // [K/16, N/16, 16 * bits] uint16 (mul1 codebook, cb=2)
+    const uint16_t* trellis = nullptr; // [K/16, N/16, 8 * bits_x2] uint16
     const half* suh = nullptr;         // [K] fp16 input Hadamard sign/scale
     const half* svh = nullptr;         // [N] fp16 output Hadamard sign/scale
     int in_features = 0;
     int out_features = 0;
-    int bits = 4;                      // EXL3 bpw: 1, 2, 3, 4, 5, 6 or 8
+    int bits = 4;                      // K_ENC: 1..8 (integer) or 15,25,35,45,55,65,75 (half-bit)
+    int bits_x2 = 8;                   // 2 * bpw in [2..16] (e.g. 5=2.5, 7=3.5, 9=4.5, 11=5.5)
+    Exl3Codebook codebook = Exl3Codebook::MUL1;
+    bool is_mcg() const { return codebook == Exl3Codebook::MCG; }
 };
 
 struct GatedResidualWeights {
@@ -126,11 +151,17 @@ struct MoEWeights {
 
     static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16
 
-    // Per-projection routed-expert bit widths and packed trellis strides (u16 elements).
-    // Stride = (K/16) * (N/16) * 16 * bits = 65,536 * bits = EXPERT_TRELLIS_U16_STRIDE * bits / 4.
+    // Per-projection routed-expert bit widths (K_ENC), packed trellis strides (u16), and codebooks.
+    // Stride = (K/16) * (N/16) * 8 * bits_x2 = 32,768 * bits_x2.
     int gate_bits = 4;
     int up_bits = 4;
     int down_bits = 4;
+    int gate_bits_x2 = 8;
+    int up_bits_x2 = 8;
+    int down_bits_x2 = 8;
+    Exl3Codebook gate_codebook = Exl3Codebook::MUL1;
+    Exl3Codebook up_codebook   = Exl3Codebook::MUL1;
+    Exl3Codebook down_codebook = Exl3Codebook::MUL1;
     size_t gate_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
     size_t up_trellis_stride   = EXPERT_TRELLIS_U16_STRIDE;
     size_t down_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;

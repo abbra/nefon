@@ -93,7 +93,7 @@ struct ModelConfig {
 
 struct EngineRuntimeConfig {
     int device_id = 0;
-    size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~320 MiB driver headroom on 3090)
+    size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~448 MiB driver headroom on 3090)
     bool load_mtp = false;               // Milestone 2 temporary 432 MiB built-in MTP shard
     bool load_dfly2 = false;             // Milestone 3 130 MiB DFly2 Cross-QSA drafter
     bool ngram_draft = true;             // prompt-lookup (n-gram) speculative drafting; off = bit-reproducible greedy

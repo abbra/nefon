@@ -82,6 +82,50 @@ const half* load_f16(const SafetensorsLoader& loader, StaticGpuArena& arena,
     return d_ptr;
 }
 
+static int parse_exl3_bits_x2(int64_t last_dim, const std::string& tkey) {
+    if (last_dim <= 0 || (last_dim % 8) != 0) {
+        throw std::runtime_error("Unsupported EXL3 trellis dim2=" + std::to_string(last_dim) + " for " + tkey);
+    }
+    const int bits_x2 = static_cast<int>(last_dim / 8);
+    if (!exl3_valid_bits_x2(bits_x2)) {
+        throw std::runtime_error("Unsupported EXL3 bitrate bits_x2=" + std::to_string(bits_x2) + " for " + tkey);
+    }
+    return bits_x2;
+}
+
+static Exl3Codebook detect_exl3_codebook(const SafetensorsLoader& loader, const std::string& prefix) {
+    const std::string k_mul1 = prefix + ".mul1";
+    const std::string k_mcg  = prefix + ".mcg";
+    const bool has_mul1 = loader.has_tensor(k_mul1);
+    const bool has_mcg  = loader.has_tensor(k_mcg);
+    if (has_mul1 && has_mcg) {
+        throw std::runtime_error("Ambiguous EXL3 codebook (both .mul1 and .mcg present) for " + prefix);
+    }
+    if (has_mcg) {
+        const auto& info = loader.get_info(k_mcg);
+        if (info.nbytes >= 4) {
+            uint32_t v = 0;
+            std::memcpy(&v, loader.raw_ptr(k_mcg), sizeof(uint32_t));
+            if (v != 0xCBAC1FEDu) {
+                throw std::runtime_error("Unsupported EXL3 mcg constant for " + prefix);
+            }
+        }
+        return Exl3Codebook::MCG;
+    }
+    if (has_mul1) {
+        const auto& info = loader.get_info(k_mul1);
+        if (info.nbytes >= 4) {
+            uint32_t v = 0;
+            std::memcpy(&v, loader.raw_ptr(k_mul1), sizeof(uint32_t));
+            if (v != 0x83DCD12Du) {
+                throw std::runtime_error("Unsupported EXL3 mul1 constant for " + prefix);
+            }
+        }
+        return Exl3Codebook::MUL1;
+    }
+    return Exl3Codebook::MUL1;
+}
+
 Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& arena,
                             const std::string& prefix, int in_f, int out_f, cudaStream_t stream) {
     Exl3Linear w{};
@@ -93,11 +137,9 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
     if (tinfo.shape.size() != 3 || tinfo.shape[0] != in_f / 16 || tinfo.shape[1] != out_f / 16) {
         throw std::runtime_error("Unexpected EXL3 trellis shape for " + tkey);
     }
-    w.bits = static_cast<int>(tinfo.shape[2] / 16);
-    if ((tinfo.shape[2] % 16) != 0 ||
-        (w.bits != 1 && w.bits != 2 && w.bits != 3 && w.bits != 4 && w.bits != 5 && w.bits != 6 && w.bits != 8)) {
-        throw std::runtime_error("Unsupported EXL3 bit width " + std::to_string(w.bits) + " for " + tkey);
-    }
+    w.bits_x2  = parse_exl3_bits_x2(tinfo.shape[2], tkey);
+    w.bits     = exl3_bits_from_x2(w.bits_x2);
+    w.codebook = detect_exl3_codebook(loader, prefix);
 
     uint16_t* d_trellis = arena.alloc_typed<uint16_t>(tinfo.nbytes / 2, tkey.c_str());
     loader.copy_to_gpu(tkey, d_trellis, tinfo.nbytes, stream);
@@ -180,26 +222,27 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
 
-    auto detect_family = [&](const char* proj, size_t in_f, size_t out_f, int& bits, size_t& stride) {
-        const std::string ep0 = prefix + ".experts.0." + proj + ".trellis";
+    auto detect_family = [&](const char* proj, size_t in_f, size_t out_f,
+                             int& bits, int& bits_x2, Exl3Codebook& cb, size_t& stride) {
+        const std::string ep0_pfx = prefix + ".experts.0." + proj;
+        const std::string ep0 = ep0_pfx + ".trellis";
         const auto& info0 = loader.get_info(ep0);
         if (info0.shape.size() != 3 || info0.shape[0] != static_cast<int64_t>(in_f / 16) ||
-            info0.shape[1] != static_cast<int64_t>(out_f / 16) || (info0.shape[2] % 16) != 0) {
+            info0.shape[1] != static_cast<int64_t>(out_f / 16)) {
             throw std::runtime_error("Unexpected routed EXL3 trellis shape for " + ep0);
         }
-        bits = static_cast<int>(info0.shape[2] / 16);
-        if (bits != 1 && bits != 2 && bits != 3 && bits != 4 && bits != 5 && bits != 6 && bits != 8) {
-            throw std::runtime_error("Unsupported routed EXL3 bit width " + std::to_string(bits) + " for " + ep0);
-        }
-        stride = static_cast<size_t>(info0.nbytes / sizeof(uint16_t));
+        bits_x2 = parse_exl3_bits_x2(info0.shape[2], ep0);
+        bits    = exl3_bits_from_x2(bits_x2);
+        cb      = detect_exl3_codebook(loader, ep0_pfx);
+        stride  = static_cast<size_t>(info0.nbytes / sizeof(uint16_t));
     };
-    detect_family("gate_proj", H, I, moe.gate_bits, moe.gate_trellis_stride);
-    detect_family("up_proj",   H, I, moe.up_bits,   moe.up_trellis_stride);
-    detect_family("down_proj", I, H, moe.down_bits, moe.down_trellis_stride);
-    // The grouped gate+up kernel decodes both projections with one BITS template parameter.
-    if (moe.gate_bits != moe.up_bits) {
-        throw std::runtime_error("Routed gate/up experts must share a bit width (gate=" +
-                                 std::to_string(moe.gate_bits) + ", up=" + std::to_string(moe.up_bits) + ")");
+    detect_family("gate_proj", H, I, moe.gate_bits, moe.gate_bits_x2, moe.gate_codebook, moe.gate_trellis_stride);
+    detect_family("up_proj",   H, I, moe.up_bits,   moe.up_bits_x2,   moe.up_codebook,   moe.up_trellis_stride);
+    detect_family("down_proj", I, H, moe.down_bits, moe.down_bits_x2, moe.down_codebook, moe.down_trellis_stride);
+    // The grouped gate+up kernel decodes both projections with one BITS template parameter & codebook.
+    if (moe.gate_bits != moe.up_bits || moe.gate_codebook != moe.up_codebook) {
+        throw std::runtime_error("Routed gate/up experts must share bitrate and codebook (gate_x2=" +
+                                 std::to_string(moe.gate_bits_x2) + ", up_x2=" + std::to_string(moe.up_bits_x2) + ")");
     }
 
     uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");

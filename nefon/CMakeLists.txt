@@ -209,7 +209,7 @@ if(BUILD_TESTING)
             tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_muse_glimmer.cu tests/test_spinormind_sparse.cu
             tests/test_fixed_frame_kv.cu tests/test_mtp_idx_reuse.cu
             tests/test_mtp_graph_telemetry.cu
-            tests/test_exl3_multi_bpw.cu
+            tests/test_exl3_multi_bpw.cu tests/test_exl3_mixed_bitrate.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -371,6 +371,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_exl3_multi_bpw PRIVATE nefon_core)
     add_test(NAME exl3_multi_bpw COMMAND test_exl3_multi_bpw)
     set_tests_properties(exl3_multi_bpw PROPERTIES LABELS "gpu")
+
+    # EXL3 half-bit (2.5/3.5/4.5/5.5) + integer + mul1/mcg + mixed-bitrate MoE GPU parity (Issue #26).
+    add_executable(test_exl3_mixed_bitrate tests/test_exl3_mixed_bitrate.cu)
+    target_link_libraries(test_exl3_mixed_bitrate PRIVATE nefon_core)
+    add_test(NAME exl3_mixed_bitrate COMMAND test_exl3_mixed_bitrate)
+    set_tests_properties(exl3_mixed_bitrate PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
