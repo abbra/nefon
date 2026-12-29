@@ -12,7 +12,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#26](https://github.com/catonooka/nefon/issues/26) | **P0** | PARTIAL in `v0.4.13` | `enhancement`, `kernels`, `quantization` | feat(exl3): Support EXL3 `mul1` half-bit and per-module mixed-bitrate checkpoints |
 | [#27](https://github.com/catonooka/nefon/issues/27) | **P0** | 90% DONE in `v0.4.13` | `performance`, `rocm`, `kernels` | perf(hip): Complete RDNA3/4 `sudot4` INT8 intrinsics, `gfx1200` RDNA4 verification, and `kvarn_kv` ROCm parity |
 | [#28](https://github.com/catonooka/nefon/issues/28) | **P1** | DONE (`PR #118`) | `performance`, `kernels` | perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage |
-| [#29](https://github.com/catonooka/nefon/issues/29) | **P0** | 85% DONE in `v0.4.13` | `performance`, `cuda`, `rocm` | perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics |
+| [#29](https://github.com/catonooka/nefon/issues/29) | **P0** | DONE (`PR #119`) | `performance`, `cuda`, `rocm` | perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics |
 | [#30](https://github.com/catonooka/nefon/issues/30) | **P0** | DONE (`PR #117`) | `performance`, `memory` | perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables |
 | [#31](https://github.com/catonooka/nefon/issues/31) | **P1** | DONE (`PR #43, #44`) | `enhancement`, `memory`, `long-context` | feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context |
 | [#32](https://github.com/catonooka/nefon/issues/32) | **P2** | TODO in `v0.4.13` | `experiment`, `memory`, `prefix-cache` | feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills |
@@ -43,7 +43,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 - [x] **[#28](https://github.com/catonooka/nefon/issues/28) — [P1] perf(kernels): Fuse 4-stream HyperConnections (gated residual) with block-scaled FP8 residual storage** *(DONE via PR #118)*
   - **Labels:** `P1`, `performance`, `kernels`
   - **Target:** Achieve **+8–12%** `batch=1` decode throughput improvement from reduced global-memory activation traffic while keeping **`mean_KL < 0.001`** against the FP32-stream baseline.
-- [ ] **[#29](https://github.com/catonooka/nefon/issues/29) — [P0] perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics** *(85% DONE in `v0.4.13`)*
+- [x] **[#29](https://github.com/catonooka/nefon/issues/29) — [P0] perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics** *(DONE via PR #119)*
   - **Labels:** `P0`, `performance`, `cuda`, `rocm`
   - **Target:** Eliminate remaining eager CPU launch gaps during `--mtp` and adaptive speculative decoding, demonstrably tightening `p99 - p50` token-to-token latency jitter and improving peak `batch=1` decode `tok/s`.
 
