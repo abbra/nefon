@@ -942,6 +942,17 @@ void PrefixRingCache::note_vram_capture_(const Hash128& parent_hash, const Hash1
 }
 
 void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, kvarn::KVarNMode kv_mode, int gdn_state_int8_override) {
+    // NEFON_QSA_IDX_INT8=1 changes the compressed indexer key layout to INT8, which the
+    // FP16 packed prefix blob cannot represent. Disable prefix reuse cleanly (with a
+    // warning) instead of restoring stale/garbage indexer keys.
+    // shortcut: dual-format prefix blobs, upgrade when INT8 indexer + prefix caching must coexist.
+    if (qsa_idx_int8_enabled()) {
+        std::fprintf(stderr,
+                     "[PrefixRing] NEFON_QSA_IDX_INT8=1: prefix KV caching disabled (prefix blob stores FP16 idx_pool).\n");
+        clear(/*clear_disk=*/false);
+        enabled_ = false;
+        return;
+    }
     clear(/*clear_disk=*/false);
     kv_mode_ = kv_mode;
     gdn_state_int8_ = (gdn_state_int8_override >= 0) ? (gdn_state_int8_override != 0) : statetier_int8_enabled();

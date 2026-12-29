@@ -88,6 +88,93 @@ static inline bool qsa_kvarn_hoist_wht_enabled(int override_val = -1) {
     return enabled;
 }
 // ---------------------------------------------------------------------------
+// NEFON_QSA_IDX_INT8: symmetric per-block INT8 compressed indexer keys.
+// `idx_pool_i8[blk][128]` holds int8 keys (128 B, 128-byte aligned per block) and
+// `idx_pool_i8_scale[blk]` the per-block scale = max_abs / 127 (>= 1e-6), so one
+// key block costs 130 B instead of 256 B (-49% indexer bandwidth & VRAM).
+// ---------------------------------------------------------------------------
+
+// Four signed-byte dot products + accumulate: reuses hip_compat __dp4a on HIP
+// (RDNA2 sdot4 / RDNA3/3.5/4 sudot4 / portable fallback) and native __dp4a on CUDA.
+__device__ __forceinline__ int32_t dp4a_i8(int32_t a, int32_t b, int32_t c) {
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+    return __dp4a(a, b, c);
+#else
+    int32_t sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t ba = static_cast<int8_t>((a >> (i * 8)) & 0xFF);
+        const int32_t bb = static_cast<int8_t>((b >> (i * 8)) & 0xFF);
+        sum += ba * bb;
+    }
+    return sum;
+#endif
+}
+
+// Packs four symmetric int8 values (clamped to [-127, 127]) into one int32 word.
+__device__ __forceinline__ int32_t qsa_pack_i8x4(float x, float y, float z, float w, float inv_scale) {
+    auto q = [&](float v) -> int32_t {
+        return static_cast<int32_t>(rintf(fminf(fmaxf(v * inv_scale, -127.0f), 127.0f)));
+    };
+    const uint32_t b0 = static_cast<uint32_t>(q(x)) & 0xFFu;
+    const uint32_t b1 = static_cast<uint32_t>(q(y)) & 0xFFu;
+    const uint32_t b2 = static_cast<uint32_t>(q(z)) & 0xFFu;
+    const uint32_t b3 = static_cast<uint32_t>(q(w)) & 0xFFu;
+    return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+// Stores one pooled 128-dim indexer key block. Tier-1 VRAM blocks (< vram_blocks)
+// use symmetric INT8 + per-block scale when `idx_pool_i8 != nullptr`
+// (NEFON_QSA_IDX_INT8=1), else FP16 `idx_pool`. Tier-2 cold blocks use symmetric
+// INT8 + per-block scale when `t2_idx_i8`/`t2_idx_sc` are provided (Tier-2 INT8
+// indexer), else FP16 `t2_idx_pool`. Every thread owning one dim (0..127) must call
+// it; `s_red` needs NWARPS floats of shared scratch. The INT8 branches add one
+// CTA-wide reduction, so callers must invoke it from uniform control flow.
+template <int NWARPS>
+__device__ __forceinline__ void qsa_idx_pool_store(
+    float kn, int d, int blk_id, int vram_blocks,
+    half* __restrict__ idx_pool, int8_t* __restrict__ idx_pool_i8,
+    half* __restrict__ idx_pool_i8_scale, half* __restrict__ t2_idx_pool,
+    float* s_red,
+    int8_t* __restrict__ t2_idx_i8 = nullptr,
+    half* __restrict__ t2_idx_sc = nullptr) {
+    const bool in_vram = (blk_id < vram_blocks);
+    const bool vram_i8 = in_vram && (idx_pool_i8 != nullptr);
+    const bool t2_i8   = !in_vram && (t2_idx_i8 != nullptr && t2_idx_sc != nullptr);
+    if (!vram_i8 && !t2_i8) {
+        // 256-thread callers fold dims modulo 128; only the owning thread stores.
+        if (threadIdx.x != d) return;
+        if (in_vram) {
+            if (idx_pool != nullptr) idx_pool[static_cast<size_t>(blk_id) * 128 + d] = __float2half(kn);
+        } else if (t2_idx_pool != nullptr) {
+            t2_idx_pool[static_cast<size_t>(blk_id - vram_blocks) * 128 + d] = __float2half(kn);
+        }
+        return;
+    }
+    float amax = fabsf(kn);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    float m = s_red[0];
+    #pragma unroll
+    for (int w = 1; w < NWARPS; ++w) m = fmaxf(m, s_red[w]);
+    if (threadIdx.x != d) return; // no CTA-wide work below: folded dims must not clobber stores
+    if (vram_i8) {
+        const float scale = fmaxf(m / 127.0f, 1e-6f);
+        const int32_t q = static_cast<int32_t>(rintf(fminf(fmaxf(kn / scale, -127.0f), 127.0f)));
+        idx_pool_i8[static_cast<size_t>(blk_id) * 128 + d] = static_cast<int8_t>(q);
+        if (d == 0) idx_pool_i8_scale[blk_id] = __float2half(scale);
+    } else {
+        const float scale = (m > 1e-8f) ? (m / 127.0f) : 1.0f;
+        const int cb = blk_id - vram_blocks;
+        t2_idx_i8[static_cast<size_t>(cb) * 128 + d] =
+            static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / scale, -127.0f), 127.0f)));
+        if (d == 0) t2_idx_sc[cb] = __float2half(scale);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Interleaved-MRoPE position override (multimodal prompts)
 //
 // Text tokens advance the three MRoPE axes alike, so a token's KV slot is its
@@ -192,6 +279,10 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     kvarn_mode = mode;
     const int k_slots = std::max(1, num_batch_slots);
     kvarn_max_slots = k_slots;
+    // NEFON_QSA_IDX_INT8=1: allocate INT8 indexer keys + per-block scales instead of the FP16 pool.
+    const bool idx_i8 = qsa_idx_int8_enabled();
+    const size_t idx_key_bytes = idx_i8 ? sizeof(int8_t) : sizeof(half);
+    const size_t idx_scale_per_block_bytes = idx_i8 ? sizeof(half) : 0;
     static constexpr int MAX_LAZY_BLOCKS = 655360; // covers up to 2.62M tokens across VRAM + Tier-2!
     const size_t raw_tail_bytes = align_up(10ULL * 4 * IDX_DIM * sizeof(half), 256) * 2
                                 + align_up(10ULL * 8 * IDX_DIM * sizeof(half), 256);
@@ -213,7 +304,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
         // 1 page = 256 tokens = 2 KVarN tiles of 128 tokens across 10 layers * 2 KV heads + idx_pool
         const size_t bytes_per_page_10L =
             10ULL * (2ULL * KV_HEADS * static_cast<size_t>(kvarn_tile_bytes) +
-                     1ULL * BLOCKS_PAGE * IDX_DIM * sizeof(half));
+                     1ULL * BLOCKS_PAGE * (IDX_DIM * idx_key_bytes + idx_scale_per_block_bytes));
         num_pages       = static_cast<int>(usable / bytes_per_page_10L);
         max_tokens      = num_pages * PAGE_SIZE;
         kvarn_num_tiles = num_pages * 2;
@@ -239,7 +330,12 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
         k_kvarn_tail      = static_cast<half*>(slice(tail_elem * sizeof(half)));
         v_kvarn_tail      = static_cast<half*>(slice(tail_elem * sizeof(half)));
         kvarn_rot_scratch = static_cast<float*>(slice(16ULL * KV_HEADS * 128 * HEAD_DIM * sizeof(float)));
-        idx_pool          = static_cast<half*>(slice(idx_elem * sizeof(half)));
+        if (idx_i8) {
+            idx_pool_i8       = static_cast<int8_t*>(slice(idx_elem * sizeof(int8_t)));
+            idx_pool_i8_scale = static_cast<half*>(slice(10ULL * num_pages * BLOCKS_PAGE * sizeof(half)));
+        } else {
+            idx_pool          = static_cast<half*>(slice(idx_elem * sizeof(half)));
+        }
         idx_raw           = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
         idx_raw_saved     = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
         idx_raw_replay    = static_cast<half*>(slice(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half)));
@@ -259,7 +355,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     const size_t bytes_per_page_10L =
         10ULL * (2ULL * PAGE_SIZE * KV_HEADS * HEAD_DIM * sizeof(int8_t) +
                  2ULL * PAGE_SIZE * KV_HEADS * GROUPS_HEAD * sizeof(half) +
-                 1ULL * BLOCKS_PAGE * IDX_DIM * sizeof(half));
+                 1ULL * BLOCKS_PAGE * (IDX_DIM * idx_key_bytes + idx_scale_per_block_bytes));
 
     num_pages  = static_cast<int>(usable / bytes_per_page_10L);
     max_tokens = num_pages * PAGE_SIZE;
@@ -281,7 +377,12 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     v_int8   = static_cast<int8_t*>(slice(kv_elem * sizeof(int8_t)));
     k_scale  = static_cast<half*>(slice(sc_elem * sizeof(half)));
     v_scale  = static_cast<half*>(slice(sc_elem * sizeof(half)));
-    idx_pool       = static_cast<half*>(slice(idx_elem * sizeof(half)));
+    if (idx_i8) {
+        idx_pool_i8       = static_cast<int8_t*>(slice(idx_elem * sizeof(int8_t)));
+        idx_pool_i8_scale = static_cast<half*>(slice(10ULL * num_pages * BLOCKS_PAGE * sizeof(half)));
+    } else {
+        idx_pool       = static_cast<half*>(slice(idx_elem * sizeof(half)));
+    }
     idx_raw        = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
     idx_raw_saved  = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
     idx_raw_replay = static_cast<half*>(slice(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half)));
@@ -598,7 +699,9 @@ void qsa_indexer_update_pool_kernel(
     half* __restrict__ t2_idx_sc = nullptr,
     int ring_max_tokens = 0,
     int ring_sink = 0,
-    int ring_len = 0
+    int ring_len = 0,
+    int8_t* __restrict__ idx_pool_i8 = nullptr,   // [vram_blocks, 128] INT8 keys (NEFON_QSA_IDX_INT8=1)
+    half* __restrict__ idx_pool_i8_scale = nullptr // [vram_blocks] per-block scales
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
@@ -656,27 +759,9 @@ void qsa_indexer_update_pool_kernel(
             if (ring_max_tokens > 0) {
                 blk_id = qsa_ring_phys_slot(pos - 3, ring_max_tokens, ring_sink, ring_len) >> 2;
             }
-            if (blk_id < vram_blocks) {
-                idx_pool[static_cast<size_t>(blk_id) * D + d] = __float2half(kn);
-            } else if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
-                float amax = fabsf(kn);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
-                if ((d & 31) == 0) s_red[d >> 5] = amax;
-                __syncthreads();
-                if (d == 0) {
-                    float mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
-                    s_red[0] = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
-                }
-                __syncthreads();
-                const float sc = s_red[0];
-                const int cb = blk_id - vram_blocks;
-                t2_idx_i8[static_cast<size_t>(cb) * D + d] =
-                    static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / sc, -127.0f), 127.0f)));
-                if (d == 0) t2_idx_sc[cb] = __float2half(sc);
-            } else if (t2_idx_pool != nullptr) {
-                t2_idx_pool[static_cast<size_t>(blk_id - vram_blocks) * D + d] = __float2half(kn);
-            }
+            qsa_idx_pool_store<4>(kn, d, blk_id, vram_blocks, idx_pool, idx_pool_i8,
+                                  idx_pool_i8_scale, t2_idx_pool, s_red,
+                                  t2_idx_i8, t2_idx_sc);
             __syncthreads();
         }
     }
@@ -694,7 +779,9 @@ void qsa_indexer_update_pool_batch_kernel(
     const int32_t* __restrict__ d_batch_past_len,// [B]
     const int32_t* __restrict__ d_batch_kv_base, // [B] (multiple of 256)
     int B,
-    int vram_blocks
+    int vram_blocks,
+    int8_t* __restrict__ idx_pool_i8 = nullptr,    // [vram_blocks, 128] INT8 keys (NEFON_QSA_IDX_INT8=1)
+    half* __restrict__ idx_pool_i8_scale = nullptr // [vram_blocks] per-block scales
 ) {
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
     constexpr int R = ModelConfig::QSA_ROPE_DIM;     // 64
@@ -743,9 +830,8 @@ void qsa_indexer_update_pool_batch_kernel(
                               : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
         }
         const int blk_id = blk_base + (pos >> 2);
-        if (blk_id < vram_blocks) {
-            idx_pool[static_cast<size_t>(blk_id) * D + d] = __float2half(kn);
-        }
+        qsa_idx_pool_store<4>(kn, d, blk_id, vram_blocks, idx_pool, idx_pool_i8,
+                              idx_pool_i8_scale, nullptr, s_red);
     }
 }
 
@@ -766,7 +852,9 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
     half* __restrict__ t2_idx_sc = nullptr,
     int ring_max_tokens = 0,
     int ring_sink = 0,
-    int ring_len = 0
+    int ring_len = 0,
+    int8_t* __restrict__ idx_pool_i8 = nullptr,    // [vram_blocks, 128] INT8 keys (NEFON_QSA_IDX_INT8=1)
+    half* __restrict__ idx_pool_i8_scale = nullptr // [vram_blocks] per-block scales
 ) {
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM;
     constexpr int R = ModelConfig::QSA_ROPE_DIM;
@@ -823,27 +911,9 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
         kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
                           : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
     }
-    if (dst_blk < vram_blocks) {
-        idx_pool[static_cast<size_t>(dst_blk) * D + d] = __float2half(kn);
-    } else if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
-        float amax = fabsf(kn);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
-        if ((d & 31) == 0) s_red[d >> 5] = amax;
-        __syncthreads();
-        if (d == 0) {
-            float mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
-            s_red[0] = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
-        }
-        __syncthreads();
-        const float sc = s_red[0];
-        const int cb = dst_blk - vram_blocks;
-        t2_idx_i8[static_cast<size_t>(cb) * D + d] =
-            static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / sc, -127.0f), 127.0f)));
-        if (d == 0) t2_idx_sc[cb] = __float2half(sc);
-    } else if (t2_idx_pool != nullptr) {
-        t2_idx_pool[static_cast<size_t>(dst_blk - vram_blocks) * D + d] = __float2half(kn);
-    }
+    qsa_idx_pool_store<4>(kn, d, dst_blk, vram_blocks, idx_pool, idx_pool_i8,
+                          idx_pool_i8_scale, t2_idx_pool, s_red,
+                          t2_idx_i8, t2_idx_sc);
 }
 
 __global__ __launch_bounds__(128)
@@ -894,7 +964,9 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
     half* __restrict__ t2_idx_pool,
     int8_t* __restrict__ t2_ring_k = nullptr, int8_t* __restrict__ t2_ring_v = nullptr,
     half* __restrict__ t2_ring_ks = nullptr, half* __restrict__ t2_ring_vs = nullptr,
-    int8_t* __restrict__ t2_idx_i8 = nullptr, half* __restrict__ t2_idx_sc = nullptr
+    int8_t* __restrict__ t2_idx_i8 = nullptr, half* __restrict__ t2_idx_sc = nullptr,
+    int8_t* __restrict__ idx_pool_i8 = nullptr,    // [vram_blocks, 128] INT8 keys (NEFON_QSA_IDX_INT8=1)
+    half* __restrict__ idx_pool_i8_scale = nullptr // [vram_blocks] per-block scales
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM;     // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;     // 64
@@ -1057,31 +1129,14 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             kn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }
-        const int blk_id = past_len >> 2;
-        if (blk_id < vram_blocks) {
-            if (d < ID) idx_pool[static_cast<size_t>(blk_id) * ID + d] = __float2half(kn);
-        } else if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
-            if (d < ID) {
-                float amax = fabsf(kn);
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
-                if ((d & 31) == 0) s_red[d >> 5] = amax;
-            }
-            __syncthreads();
-            if (d == 0) {
-                float mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
-                s_red[0] = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
-            }
-            __syncthreads();
-            if (d < ID) {
-                const float sc = s_red[0];
-                const int cb = blk_id - vram_blocks;
-                t2_idx_i8[static_cast<size_t>(cb) * ID + d] =
-                    static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / sc, -127.0f), 127.0f)));
-                if (d == 0) t2_idx_sc[cb] = __float2half(sc);
-            }
-        } else if (t2_idx_pool != nullptr) {
-            if (d < ID) t2_idx_pool[static_cast<size_t>(blk_id - vram_blocks) * ID + d] = __float2half(kn);
+        {
+            // 256-thread CTA: dims are folded modulo 128 so the INT8 max reduction sees all
+            // 128 values once per warp pair (max is idempotent, stores are identical).
+            const float knv = (d < ID) ? kn : 0.0f;
+            const int   dd  = d & (ID - 1);
+            qsa_idx_pool_store<8>(knv, dd, past_len >> 2, vram_blocks, idx_pool, idx_pool_i8,
+                                  idx_pool_i8_scale, t2_idx_pool, s_red,
+                                  t2_idx_i8, t2_idx_sc);
         }
     }
 }
@@ -1376,6 +1431,294 @@ void qsa_indexer_score_blocks_batch_warp_kernel(
         }
     }
 }
+// ============================================================================
+// NEFON_QSA_IDX_INT8 indexer scorers: INT8 keys x INT8 queries via v_dot4/__dp4a
+// ============================================================================
+constexpr float QSA_INV_SQRT128 = 0.08838834764831845f;
+
+__device__ __forceinline__ float qsa_idx_relu_head_sum(float s0, float s1, float s2, float s3) {
+    return (fmaxf(s0, 0.0f) + fmaxf(s1, 0.0f) + fmaxf(s2, 0.0f) + fmaxf(s3, 0.0f)) * QSA_INV_SQRT128;
+}
+
+// Symmetric per-block INT8 quantization of FP16 pooled indexer keys:
+//   scale = max_abs / 127 (clamped >= 1e-6), q = clamp(rint(v / scale), -127, 127)
+__global__ __launch_bounds__(128)
+void qsa_idx_compress_store_i8_kernel(
+    const half* __restrict__ keys_f16,   // [num_blocks, 128]
+    int8_t* __restrict__ keys_i8,        // [num_blocks, 128]
+    half* __restrict__ scales,           // [num_blocks]
+    int num_blocks
+) {
+    const int b = blockIdx.x;
+    if (b >= num_blocks) return;
+    const int d = threadIdx.x; // 0..127
+    __shared__ float s_red[4];
+    const float v = __half2float(keys_f16[static_cast<size_t>(b) * 128 + d]);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    if ((d & 31) == 0) s_red[d >> 5] = amax;
+    __syncthreads();
+    const float scale = fmaxf(fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3])) / 127.0f, 1e-6f);
+    const int32_t q = static_cast<int32_t>(rintf(fminf(fmaxf(v / scale, -127.0f), 127.0f)));
+    keys_i8[static_cast<size_t>(b) * 128 + d] = static_cast<int8_t>(q);
+    if (d == 0) scales[b] = __float2half(scale);
+}
+
+// Dequantizes INT8 pooled keys back to FP16 for the Tensor-Core / cuBLAS prefill indexer path.
+__global__ __launch_bounds__(128)
+void qsa_idx_dequant_pool_kernel(
+    const int8_t* __restrict__ src_i8,     // [vram_blocks, 128]
+    const half* __restrict__ src_scale,    // [vram_blocks]
+    half* __restrict__ dst_f16,            // [nblocks, 128]
+    int nblocks, int vram_blocks,
+    const half* __restrict__ t2_f16       // optional [t2_blocks, 128]
+) {
+    const int b = blockIdx.x;
+    if (b >= nblocks) return;
+    const int d = threadIdx.x;
+    if (b < vram_blocks) {
+        const float s = __half2float(src_scale[b]);
+        dst_f16[static_cast<size_t>(b) * 128 + d] =
+            __float2half(s * static_cast<float>(src_i8[static_cast<size_t>(b) * 128 + d]));
+    } else if (t2_f16 != nullptr) {
+        dst_f16[static_cast<size_t>(b) * 128 + d] = t2_f16[static_cast<size_t>(b - vram_blocks) * 128 + d];
+    } else {
+        dst_f16[static_cast<size_t>(b) * 128 + d] = __float2half(0.0f);
+    }
+}
+
+// 1-warp-per-block INT8 scorer (MF = 1..8 queries share one INT8 key read):
+// each lane loads 4 INT8 dims as one int32 and runs dp4a against the per-head
+// INT8 query, then a warp sum is rescaled by q_scale * k_scale.
+template <int MF>
+__global__ __launch_bounds__(256)
+void qsa_indexer_score_blocks_i8_kernel(
+    const float* __restrict__ idx_q,        // [MF, 4, 128]
+    const int8_t* __restrict__ idx_pool_i8, // [vram_blocks, 128]
+    const half* __restrict__ idx_scale,     // [vram_blocks]
+    float* __restrict__ scores,             // [MF, score_stride]
+    int past_len_arg, const int32_t* __restrict__ d_past_len, int score_stride,
+    int vram_blocks, const half* __restrict__ t2_idx_pool,
+    const int8_t* __restrict__ t2_idx_i8 = nullptr,
+    const half* __restrict__ t2_idx_sc = nullptr
+) {
+    static_assert(MF >= 1 && MF <= 8, "MF out of range");
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int total_blks = (past_len + MF) >> 2;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0   = lane * 4;
+
+    // Symmetric INT8 query quantization once per (m, head): register-resident.
+    int32_t q_i8[MF][4];
+    float   q_scale[MF][4];
+    #pragma unroll
+    for (int m = 0; m < MF; ++m) {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4 qf = __ldg(reinterpret_cast<const float4*>(
+                idx_q + (static_cast<size_t>(m) * 4 + h) * 128 + d0));
+            float amax = fmaxf(fmaxf(fabsf(qf.x), fabsf(qf.y)), fmaxf(fabsf(qf.z), fabsf(qf.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const float sc = fmaxf(amax / 127.0f, 1e-6f);
+            q_i8[m][h]    = qsa_pack_i8x4(qf.x, qf.y, qf.z, qf.w, 1.0f / sc);
+            q_scale[m][h] = sc;
+        }
+    }
+
+    const int step = gridDim.x * 8;
+    for (int blk = blockIdx.x * 8 + warp; blk < total_blks; blk += step) {
+        if (blk < vram_blocks) {
+            const int32_t k4 = __ldg(reinterpret_cast<const int32_t*>(
+                idx_pool_i8 + static_cast<size_t>(blk) * 128 + d0));
+            const float ks = __half2float(__ldg(idx_scale + blk));
+            #pragma unroll
+            for (int m = 0; m < MF; ++m) {
+                const int nb_q = (past_len + m + 1) >> 2;
+                if (blk >= nb_q) {
+                    if (lane == 0) scores[static_cast<size_t>(m) * score_stride + blk] = -1e30f;
+                    continue;
+                }
+                float acc = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    int32_t isum = dp4a_i8(q_i8[m][h], k4, 0);
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) isum += __shfl_down_sync(0xFFFFFFFFu, isum, off);
+                    acc += fmaxf(static_cast<float>(isum) * q_scale[m][h] * ks, 0.0f);
+                }
+                if (lane == 0) scores[static_cast<size_t>(m) * score_stride + blk] = acc * QSA_INV_SQRT128;
+            }
+        } else {
+            // Tier-2 cold blocks: use INT8+scale when the Tier-2 INT8 indexer is
+            // active (converted back to float keys, matching the FP16-query path),
+            // else FP16 t2_idx_pool.
+            float2 f0 = make_float2(0.0f, 0.0f), f1 = make_float2(0.0f, 0.0f);
+            bool has_t2 = false;
+            if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
+                const int cb = blk - vram_blocks;
+                const uint32_t raw4 = __ldg(reinterpret_cast<const uint32_t*>(
+                    t2_idx_i8 + static_cast<size_t>(cb) * 128 + d0));
+                const float ks = __half2float(__ldg(t2_idx_sc + cb));
+                const int8_t* pb = reinterpret_cast<const int8_t*>(&raw4);
+                f0 = make_float2(float(pb[0]) * ks, float(pb[1]) * ks);
+                f1 = make_float2(float(pb[2]) * ks, float(pb[3]) * ks);
+                has_t2 = true;
+            } else if (t2_idx_pool != nullptr) {
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+                    t2_idx_pool + static_cast<size_t>(blk - vram_blocks) * 128 + d0));
+                f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                has_t2 = true;
+            }
+            if (has_t2) {
+                #pragma unroll
+                for (int m = 0; m < MF; ++m) {
+                    const int nb_q = (past_len + m + 1) >> 2;
+                    if (blk >= nb_q) {
+                        if (lane == 0) scores[static_cast<size_t>(m) * score_stride + blk] = -1e30f;
+                        continue;
+                    }
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const float4 qf = __ldg(reinterpret_cast<const float4*>(
+                            idx_q + (static_cast<size_t>(m) * 4 + h) * 128 + d0));
+                        float s = qf.x * f0.x + qf.y * f0.y + qf.z * f1.x + qf.w * f1.y;
+                        #pragma unroll
+                        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xFFFFFFFFu, s, off);
+                        acc += fmaxf(s, 0.0f);
+                    }
+                    if (lane == 0) scores[static_cast<size_t>(m) * score_stride + blk] = acc * QSA_INV_SQRT128;
+                }
+            }
+        }
+    }
+}
+
+// Generic (any M) INT8 scorer: one CTA row per query, FP32 queries x INT8 keys.
+__global__ __launch_bounds__(256)
+void qsa_indexer_score_blocks_i8_generic_kernel(
+    const float* __restrict__ idx_q,        // [M, 4, 128]
+    const int8_t* __restrict__ idx_pool_i8, // [vram_blocks, 128]
+    const half* __restrict__ idx_scale,     // [vram_blocks]
+    float* __restrict__ scores,             // [M, score_stride]
+    int past_len_arg, const int32_t* __restrict__ d_past_len, int M, int score_stride,
+    int vram_blocks, const half* __restrict__ t2_idx_pool,
+    const int8_t* __restrict__ t2_idx_i8 = nullptr,
+    const half* __restrict__ t2_idx_sc = nullptr
+) {
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int nb_q = (past_len + m + 1) >> 2;
+    const int total_blks = (past_len + M) >> 2;
+    const int step = gridDim.x * blockDim.x;
+
+    const float* q0 = idx_q + (static_cast<size_t>(m) * 4 + 0) * 128;
+    const float* q1 = idx_q + (static_cast<size_t>(m) * 4 + 1) * 128;
+    const float* q2 = idx_q + (static_cast<size_t>(m) * 4 + 2) * 128;
+    const float* q3 = idx_q + (static_cast<size_t>(m) * 4 + 3) * 128;
+
+    for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < total_blks; blk += step) {
+        if (blk >= nb_q) {
+            scores[static_cast<size_t>(m) * score_stride + blk] = -1e30f;
+            continue;
+        }
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        if (blk < vram_blocks) {
+            const int8_t* pk = idx_pool_i8 + static_cast<size_t>(blk) * 128;
+            for (int d = 0; d < 128; ++d) {
+                const float kv = static_cast<float>(pk[d]);
+                s0 += q0[d] * kv;
+                s1 += q1[d] * kv;
+                s2 += q2[d] * kv;
+                s3 += q3[d] * kv;
+            }
+            const float ks = __half2float(idx_scale[blk]);
+            s0 *= ks; s1 *= ks; s2 *= ks; s3 *= ks;
+        } else if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
+            const int cb = blk - vram_blocks;
+            const int8_t* pk = t2_idx_i8 + static_cast<size_t>(cb) * 128;
+            const float ks = __half2float(t2_idx_sc[cb]);
+            for (int d = 0; d < 128; ++d) {
+                const float kv = static_cast<float>(pk[d]) * ks;
+                s0 += q0[d] * kv;
+                s1 += q1[d] * kv;
+                s2 += q2[d] * kv;
+                s3 += q3[d] * kv;
+            }
+        } else if (t2_idx_pool != nullptr) {
+            const half* pk = t2_idx_pool + static_cast<size_t>(blk - vram_blocks) * 128;
+            for (int d = 0; d < 128; ++d) {
+                const float kv = __half2float(pk[d]);
+                s0 += q0[d] * kv;
+                s1 += q1[d] * kv;
+                s2 += q2[d] * kv;
+                s3 += q3[d] * kv;
+            }
+        }
+        scores[static_cast<size_t>(m) * score_stride + blk] = qsa_idx_relu_head_sum(s0, s1, s2, s3);
+    }
+}
+
+// Continuous-batching INT8 scorer: 1 warp per block, INT8 q staged in LDS.
+__global__ __launch_bounds__(256)
+void qsa_indexer_score_blocks_batch_i8_kernel(
+    const float* __restrict__ idx_q,        // [B, 4, 128]
+    const int8_t* __restrict__ idx_pool_i8, // [vram_blocks, 128]
+    const half* __restrict__ idx_scale,     // [vram_blocks]
+    float* __restrict__ scores,             // [B, score_stride]
+    const int32_t* __restrict__ d_batch_past_len,
+    const int32_t* __restrict__ d_batch_kv_base,
+    int B, int score_stride
+) {
+    const int m = blockIdx.y;
+    if (m >= B) return;
+    const int abs_pos = d_batch_past_len[m];
+    const int nb_q = min((abs_pos + 1) >> 2, score_stride);
+    if (nb_q <= ModelConfig::QSA_IDX_TOPK_BLOCKS) return; // top-512 selector bypasses scores when nb_q <= 512!
+    const int blk_base = d_batch_kv_base[m] >> 2;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0   = lane * 4;
+
+    __shared__ int32_t s_q_i8[4][128];
+    __shared__ float   s_q_sc[4];
+    const float* q_src = idx_q + static_cast<size_t>(m) * 4 * 128;
+    for (int h = 0; h < 4; ++h) {
+        const float4 qf = __ldg(reinterpret_cast<const float4*>(q_src + h * 128 + d0));
+        float amax = fmaxf(fmaxf(fabsf(qf.x), fabsf(qf.y)), fmaxf(fabsf(qf.z), fabsf(qf.w)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float sc = fmaxf(amax / 127.0f, 1e-6f);
+        reinterpret_cast<int32_t*>(&s_q_i8[h][d0])[0] = qsa_pack_i8x4(qf.x, qf.y, qf.z, qf.w, 1.0f / sc);
+        if (lane == 0) s_q_sc[h] = sc;
+    }
+    __syncthreads();
+
+    const int step = gridDim.x * 8;
+    float* dst_row = scores + static_cast<size_t>(m) * score_stride;
+    for (int blk = blockIdx.x * 8 + warp; blk < nb_q; blk += step) {
+        const int32_t k4 = __ldg(reinterpret_cast<const int32_t*>(
+            idx_pool_i8 + static_cast<size_t>(blk_base + blk) * 128 + d0));
+        const float ks = __half2float(__ldg(idx_scale + blk_base + blk));
+        float acc = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            int32_t isum = dp4a_i8(s_q_i8[h][d0], k4, 0);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) isum += __shfl_down_sync(0xFFFFFFFFu, isum, off);
+            acc += fmaxf(static_cast<float>(isum) * s_q_sc[h] * ks, 0.0f);
+        }
+        if (lane == 0) dst_row[blk] = acc * QSA_INV_SQRT128;
+    }
+}
+
 
 // Dedicated Compressed-Subspace Stage 3a Prober: evaluates Top-64 excess STRICTLY inside
 // [probe_blk_start .. probe_blk_end), immune to crowding-out by Exact Sink or Exact Tail blocks!
@@ -4439,6 +4782,8 @@ void qsa_compact_branch_b_kernel(
     half* __restrict__ k_scale,
     half* __restrict__ v_scale,
     half* __restrict__ idx_pool,
+    int8_t* __restrict__ idx_pool_i8,        // [vram_blocks, 128] for this layer, or nullptr
+    half* __restrict__ idx_pool_i8_scale,    // [vram_blocks] for this layer, or nullptr
     const half* __restrict__ idx_saved_all,  // [10, 4, 128]
     half* __restrict__ idx_replay_all,       // [10, MAX_VERIFY_TOK, 128]
     QsaIdxNormPtrs idx_k_norms,
@@ -4453,6 +4798,8 @@ void qsa_compact_branch_b_kernel(
     half* __restrict__ t2_ks,
     half* __restrict__ t2_vs,
     half* __restrict__ t2_idx,
+    int8_t* __restrict__ t2_idx_i8,
+    half* __restrict__ t2_idx_sc,
     int t2_cap,
     int t2_blocks,
     half* __restrict__ k_kvarn_tail = nullptr,
@@ -4471,6 +4818,9 @@ void qsa_compact_branch_b_kernel(
     const size_t t2_sc_stride = static_cast<size_t>(t2_cap) * 2 * 8;
     half* rep = idx_replay_all + static_cast<size_t>(l) * DualSlotRecurrentState::MAX_VERIFY_TOK * ID;
     const half* sav = idx_saved_all + static_cast<size_t>(l) * 4 * ID;
+    half* idx_pool_l = idx_pool ? (idx_pool + static_cast<size_t>(l) * vram_blocks * ID) : nullptr;
+    int8_t* t2_i8_l = t2_idx_i8 ? (t2_idx_i8 + static_cast<size_t>(l) * t2_blocks * ID) : nullptr;
+    half*   t2_sc_l = t2_idx_sc ? (t2_idx_sc + static_cast<size_t>(l) * t2_blocks) : nullptr;
 
     for (int k = 0; k < count; ++k) {
         const int src_slot = branch_b_idx + k;
@@ -4525,7 +4875,7 @@ void qsa_compact_branch_b_kernel(
         __syncthreads();
 
         if ((dst_pos & 3) == 3) {
-            __shared__ float s_red[4];
+            __shared__ float s_red[8];
             __shared__ float s_k[R];
             float avg = 0.0f;
             if (d < ID) {
@@ -4552,22 +4902,28 @@ void qsa_compact_branch_b_kernel(
                 if (d < R) s_k[d] = kn;
             }
             __syncthreads();
-            if (d < ID) {
-                if (d < R) {
-                    const int pair = (d < HALF_R) ? d : (d - HALF_R);
-                    const float start_pos = qsa_rope_pos(pair, dst_pos - 3);
-                    const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
-                    float cs, sn;
-                    sincosf(start_pos * inv_freq, &sn, &cs);
-                    kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
-                                      : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
+            {
+                // 256-thread CTA: fold dims modulo 128 for the INT8 max reduction / store
+                // (warps 4..7 only contribute zeros, stores are identical duplicates).
+                float knv = 0.0f;
+                if (d < ID) {
+                    if (d < R) {
+                        const int pair = (d < HALF_R) ? d : (d - HALF_R);
+                        const float start_pos = qsa_rope_pos(pair, dst_pos - 3);
+                        const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
+                        float cs, sn;
+                        sincosf(start_pos * inv_freq, &sn, &cs);
+                        kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
+                                          : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
+                    }
+                    knv = kn;
                 }
-                const int blk_id = dst_pos >> 2;
-                if (blk_id < vram_blocks) {
-                    idx_pool[(static_cast<size_t>(l) * vram_blocks + blk_id) * ID + d] = __float2half(kn);
-                } else if (t2_idx != nullptr) {
-                    t2_idx[(static_cast<size_t>(l) * t2_blocks + (blk_id - vram_blocks)) * ID + d] = __float2half(kn);
-                }
+                int8_t* i8_l  = idx_pool_i8 ? (idx_pool_i8 + static_cast<size_t>(l) * vram_blocks * ID) : nullptr;
+                half*   i8s_l = idx_pool_i8_scale ? (idx_pool_i8_scale + static_cast<size_t>(l) * vram_blocks) : nullptr;
+                qsa_idx_pool_store<8>(knv, d & (ID - 1), dst_pos >> 2, vram_blocks, idx_pool_l,
+                                      i8_l, i8s_l,
+                                      t2_idx ? (t2_idx + static_cast<size_t>(l) * t2_blocks * ID) : nullptr,
+                                      s_red, t2_i8_l, t2_sc_l);
             }
             __syncthreads();
         }
@@ -4594,8 +4950,11 @@ void launch_compact_qsa_branch_b(
     const int vram_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     const bool has_t2 = (tier2 && tier2->enabled);
     const bool is_kvarn = (kv.kvarn_mode != kvarn::KVarNMode::OFF);
+    const bool has_t2_i8 = has_t2 && tier2->has_vram_idx_i8 &&
+                           tier2->d_idx_i8 != nullptr && tier2->d_idx_sc != nullptr;
     qsa_compact_branch_b_kernel<<<ModelConfig::NUM_QSA_LAYERS, 256, 0, stream>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        kv.idx_pool_i8, kv.idx_pool_i8_scale,
         kv.idx_raw_saved, kv.idx_raw_replay, ptrs,
         past_len_before, branch_b_idx, fork_depth, count, kv.max_tokens, vram_blocks,
         has_t2 ? tier2->d_k_int8 : nullptr,
@@ -4603,6 +4962,8 @@ void launch_compact_qsa_branch_b(
         has_t2 ? tier2->d_k_scale : nullptr,
         has_t2 ? tier2->d_v_scale : nullptr,
         has_t2 ? tier2->d_idx_pool : nullptr,
+        has_t2_i8 ? tier2->d_idx_i8 : nullptr,
+        has_t2_i8 ? tier2->d_idx_sc : nullptr,
         has_t2 ? tier2->cold_max_tokens : 0,
         has_t2 ? (tier2->cold_max_tokens / 4) : 0,
         is_kvarn ? kv.k_kvarn_tail : nullptr,
@@ -6680,7 +7041,14 @@ void launch_qsa_forward(
     int8_t* v_cache_l = kv.v_int8   + qsa_ord * l_kv_stride  + static_cast<size_t>(kv_base_offset) * 2 * 256;
     half*   k_sc_l    = kv.k_scale  + qsa_ord * l_sc_stride  + static_cast<size_t>(kv_base_offset) * 2 * 8;
     half*   v_sc_l    = kv.v_scale  + qsa_ord * l_sc_stride  + static_cast<size_t>(kv_base_offset) * 2 * 8;
-    half*   idx_pool_l= kv.idx_pool + qsa_ord * l_idx_stride + static_cast<size_t>(kv_base_offset >> 2) * 128;
+    // NEFON_QSA_IDX_INT8=1: INT8 key pool + per-block scales replace the FP16 idx_pool.
+    const bool    idx_i8      = (kv.idx_pool_i8 != nullptr);
+    int8_t*       idx_i8_l    = idx_i8 ? (kv.idx_pool_i8 + qsa_ord * l_idx_stride
+                                         + static_cast<size_t>(kv_base_offset >> 2) * 128) : nullptr;
+    half*         idx_scale_l = idx_i8 ? (kv.idx_pool_i8_scale + qsa_ord * static_cast<size_t>(vram_blocks)
+                                         + static_cast<size_t>(kv_base_offset >> 2)) : nullptr;
+    half*   idx_pool_l= idx_i8 ? nullptr
+                               : (kv.idx_pool + qsa_ord * l_idx_stride + static_cast<size_t>(kv_base_offset >> 2) * 128);
     half*   idx_raw_l = (idx_raw_override ? idx_raw_override : kv.idx_raw) + static_cast<size_t>(qsa_ord) * 4 * 128;
     half*   idx_sav_l = speculative_verify ? (kv.idx_raw_saved  + static_cast<size_t>(qsa_ord) * 4 * 128) : nullptr;
     half*   idx_rep_l = speculative_verify ? (kv.idx_raw_replay + static_cast<size_t>(qsa_ord) * DualSlotRecurrentState::MAX_VERIFY_TOK * 128) : nullptr;
@@ -6773,7 +7141,8 @@ void launch_qsa_forward(
             batch_desc->d_past_len, batch_desc->d_kv_base);
         qsa_indexer_update_pool_batch_kernel<<<M, 128, 0, stream>>>(
             idx_qk_f32, qsa.idx_k_norm_p1, batch_desc->d_idx_raw_ptrs, qsa_ord, idx_pool_l,
-            batch_desc->d_past_len, batch_desc->d_kv_base, M, vram_blocks);
+            batch_desc->d_past_len, batch_desc->d_kv_base, M, vram_blocks,
+            idx_i8_l, idx_scale_l);
 
         if (force_sparse_graph) {
             const int score_stride = std::max(1, batch_desc->slot_kv_cap >> 2);
@@ -6782,8 +7151,13 @@ void launch_qsa_forward(
             auto* sel_blks_b = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
             auto* sel_cnts_b = sb.alloc_typed<int32_t>(M);
             auto* scores_b   = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
-            qsa_indexer_score_blocks_batch_warp_kernel<<<dim3(32, M), 256, 0, stream>>>(
-                idx_q_f32, idx_pool_l, scores_b, batch_desc->d_past_len, batch_desc->d_kv_base, M, score_stride);
+            if (idx_i8) {
+                qsa_indexer_score_blocks_batch_i8_kernel<<<dim3(32, M), 256, 0, stream>>>(
+                    idx_q_f32, idx_i8_l, idx_scale_l, scores_b, batch_desc->d_past_len, batch_desc->d_kv_base, M, score_stride);
+            } else {
+                qsa_indexer_score_blocks_batch_warp_kernel<<<dim3(32, M), 256, 0, stream>>>(
+                    idx_q_f32, idx_pool_l, scores_b, batch_desc->d_past_len, batch_desc->d_kv_base, M, score_stride);
+            }
             qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
                 scores_b, sel_blks_b, sel_cnts_b, 0, nullptr, M, score_stride, 1,
                 nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
@@ -6920,7 +7294,8 @@ void launch_qsa_forward(
                 if (num_blks > 0) {
                     qsa_indexer_update_pool_parallel_f32_kernel<<<num_blks, 128, 0, stream>>>(
                         idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l,
-                        past_len, first_blk, vram_blocks, nullptr);
+                        past_len, first_blk, vram_blocks, nullptr,
+                        nullptr, 0, 0xFFFFFFFFu, t2_idx_i8_l, t2_idx_sc_l, 0, 0, 0, idx_i8_l, idx_scale_l);
                 }
                 if (((past_len + M) & 3) != 0) {
                     qsa_indexer_update_tail_only_kernel<<<1, 128, 0, stream>>>(
@@ -6929,7 +7304,7 @@ void launch_qsa_forward(
             } else {
                 qsa_indexer_update_pool_kernel<<<1, 128, 0, stream>>>(
                     idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l, idx_sav_l, idx_rep_l, past_len, d_past_len, M,
-                    vram_blocks, nullptr);
+                    vram_blocks, nullptr, t2_idx_i8_l, t2_idx_sc_l, 0, 0, 0, idx_i8_l, idx_scale_l);
             }
         }
     } else if (photon_mode_a) {
@@ -6951,7 +7326,8 @@ void launch_qsa_forward(
             q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
             idx_raw_l, idx_pool_l, past_len, d_past_len,
             eff_vram_cap, eff_vram_blocks, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, t2_idx_l,
-            t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l, t2_idx_i8_l, t2_idx_sc_l);
+            t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l, t2_idx_i8_l, t2_idx_sc_l,
+            idx_i8_l, idx_scale_l);
     } else {
         const int span_halo_toks = (photon != nullptr && d_span_starts != nullptr) ? photon->span_halo_tokens : 0;
         const uint32_t span_rmask = (photon != nullptr && d_span_starts != nullptr) ? photon->span_reset_mask : 0xFFFFFFFFu;
@@ -6974,7 +7350,7 @@ void launch_qsa_forward(
                 qsa_indexer_update_pool_parallel_f32_kernel<<<num_blks, 128, 0, stream>>>(
                     idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l,
                     0, 0, eff_vram_blocks, t2_idx_l, d_span_starts, span_halo_toks >> 2, span_rmask,
-                    t2_idx_i8_l, t2_idx_sc_l);
+                    t2_idx_i8_l, t2_idx_sc_l, 0, 0, 0, idx_i8_l, idx_scale_l);
             }
         } else if (M >= 16 && d_past_len == nullptr && !speculative_verify) {
             const int first_blk = past_len >> 2;
@@ -6984,7 +7360,8 @@ void launch_qsa_forward(
                     idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l,
                     past_len, first_blk, eff_vram_blocks, t2_idx_l, nullptr, 0, 0xFFFFFFFFu,
                     t2_idx_i8_l, t2_idx_sc_l,
-                    ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0);
+                    ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0,
+                    idx_i8_l, idx_scale_l);
             }
             if (((past_len + M) & 3) != 0) {
                 qsa_indexer_update_tail_only_kernel<<<1, 128, 0, stream>>>(
@@ -6994,7 +7371,8 @@ void launch_qsa_forward(
             qsa_indexer_update_pool_kernel<<<1, 128, 0, stream>>>(
                 idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l, idx_sav_l, idx_rep_l, past_len, d_past_len, M,
                 eff_vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l,
-                ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0);
+                ring_mode ? kv.max_tokens : 0, ring_mode ? kv.ring_sink : 0, ring_mode ? kv.ring_len : 0,
+                idx_i8_l, idx_scale_l);
         }
     }
 
@@ -7038,6 +7416,19 @@ void launch_qsa_forward(
             qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
                 idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
 
+            // NEFON_QSA_IDX_INT8=1: the Tensor-Core / cuBLAS prefill scorers read FP16 keys, so
+            // dequantize the INT8 pool into scratch once per layer here; the decode path below
+            // keeps using the native INT8 kernels. Tier-2 cold blocks use their own INT8/FP16
+            // paths below (t2_idx_i8_l / t2_idx_l) and are untouched by this Tier-1 dequant.
+            if (idx_i8 && (M > QSA_MAX_DEC_M || coarse_8x) && score_stride > 0) {
+                const int deq_blocks = std::min(score_stride, eff_vram_blocks);
+                if (deq_blocks > 0) {
+                    half* idx_pool_deq = sb.alloc_typed<half>(static_cast<size_t>(deq_blocks) * 128);
+                    qsa_idx_dequant_pool_kernel<<<deq_blocks, 128, 0, stream>>>(
+                        idx_i8_l, idx_scale_l, idx_pool_deq, deq_blocks, deq_blocks, nullptr);
+                    idx_pool_l = idx_pool_deq;
+                }
+            }
             sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
             sel_cnts = sb.alloc_typed<int32_t>(M);
 
@@ -7299,7 +7690,12 @@ void launch_qsa_forward(
             auto* scores = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
             if (M <= 8) {
                 auto launch_warp_score = [&]<int MF>() {
-                    if (qsa_idx_reg_f16_enabled() && t2_idx_i8_l == nullptr) {
+                    if (idx_i8) {
+                        const int reg_ctas = (d_past_len != nullptr || past_len >= 8192 || score_stride >= 8192) ? 256 : 128;
+                        qsa_indexer_score_blocks_i8_kernel<MF><<<reg_ctas, 256, 0, stream>>>(
+                            idx_q_f32, idx_i8_l, idx_scale_l, scores, past_len, d_past_len, score_stride,
+                            vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l);
+                    } else if (qsa_idx_reg_f16_enabled() && t2_idx_i8_l == nullptr) {
                         const int reg_ctas = (d_past_len != nullptr || past_len >= 8192 || score_stride >= 8192) ? 256 : 128;
                         qsa_indexer_score_blocks_warp_reg_f16_kernel<MF><<<reg_ctas, 256, 0, stream>>>(
                             idx_q_f32, idx_pool_l, scores, past_len, d_past_len, score_stride, vram_blocks, t2_idx_l);
@@ -7322,9 +7718,15 @@ void launch_qsa_forward(
             } else {
                 const int score_ctas = (d_past_len != nullptr) ? 256 : std::max(1, (score_stride + 255) / 256);
                 dim3 grid_sc(score_ctas, M);
-                qsa_indexer_score_blocks_kernel<<<grid_sc, 256, 0, stream>>>(
-                    idx_q_f32, idx_pool_l, scores, past_len, d_past_len, M, score_stride, vram_blocks, t2_idx_l,
-                    t2_idx_i8_l, t2_idx_sc_l);
+                if (idx_i8) {
+                    qsa_indexer_score_blocks_i8_generic_kernel<<<grid_sc, 256, 0, stream>>>(
+                        idx_q_f32, idx_i8_l, idx_scale_l, scores, past_len, d_past_len, M, score_stride,
+                        vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l);
+                } else {
+                    qsa_indexer_score_blocks_kernel<<<grid_sc, 256, 0, stream>>>(
+                        idx_q_f32, idx_pool_l, scores, past_len, d_past_len, M, score_stride, vram_blocks, t2_idx_l,
+                        t2_idx_i8_l, t2_idx_sc_l);
+                }
             }
             static const bool v4_mask_dec = (std::getenv("HF_PHOTON_V4_MASK") != nullptr && std::atoi(std::getenv("HF_PHOTON_V4_MASK")) != 0);
             static const float diag_pen_dec = []() {
@@ -7930,11 +8332,15 @@ void launch_qsa_write_kv_from_x(
     int8_t* v_cache_l = kv.v_int8   + qsa_ord * l_kv_stride;
     half*   k_sc_l    = kv.k_scale  + qsa_ord * l_sc_stride;
     half*   v_sc_l    = kv.v_scale  + qsa_ord * l_sc_stride;
-    half*   idx_pool_l= kv.idx_pool + qsa_ord * l_idx_stride;
+    const bool idx_i8 = (kv.idx_pool_i8 != nullptr);
+    int8_t* idx_i8_l    = idx_i8 ? (kv.idx_pool_i8 + qsa_ord * l_idx_stride) : nullptr;
+    half*   idx_scale_l = idx_i8 ? (kv.idx_pool_i8_scale + qsa_ord * static_cast<size_t>(vram_blocks)) : nullptr;
+    half*   idx_pool_l= idx_i8 ? nullptr : (kv.idx_pool + qsa_ord * l_idx_stride);
     half*   idx_raw_l = kv.idx_raw  + static_cast<size_t>(qsa_ord) * 4 * 128;
 
     int8_t* t2_k_l = nullptr; int8_t* t2_v_l = nullptr;
     half* t2_ks_l = nullptr; half* t2_vs_l = nullptr; half* t2_idx_l = nullptr;
+    int8_t* t2_idx_i8_l = nullptr; half* t2_idx_sc_l = nullptr;
     if (tier2 && tier2->enabled) {
         const size_t t2_kv_stride  = static_cast<size_t>(tier2->cold_max_tokens) * 2 * 256;
         const size_t t2_sc_stride  = static_cast<size_t>(tier2->cold_max_tokens) * 2 * 8;
@@ -7944,6 +8350,11 @@ void launch_qsa_write_kv_from_x(
         t2_ks_l  = tier2->d_k_scale  + qsa_ord * t2_sc_stride;
         t2_vs_l  = tier2->d_v_scale  + qsa_ord * t2_sc_stride;
         t2_idx_l = tier2->d_idx_pool + qsa_ord * t2_idx_stride;
+        if (tier2->has_vram_idx_i8 && tier2->d_idx_i8 != nullptr && tier2->d_idx_sc != nullptr) {
+            const int t2_cold_blks = tier2->cold_max_tokens / 4;
+            t2_idx_i8_l = tier2->d_idx_i8 + static_cast<size_t>(qsa_ord) * t2_idx_stride;
+            t2_idx_sc_l = tier2->d_idx_sc + static_cast<size_t>(qsa_ord) * t2_cold_blks;
+        }
     }
 
     qsa_kv_norm_rope_quant_store_kernel<<<dim3(M, 2), 256, 0, stream>>>(
@@ -7955,7 +8366,52 @@ void launch_qsa_write_kv_from_x(
     if (num_blks > 0) {
         qsa_indexer_update_pool_parallel_f32_kernel<<<num_blks, 128, 0, stream>>>(
             idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l,
-            base_pos, first_blk, vram_blocks, t2_idx_l);
+            base_pos, first_blk, vram_blocks, t2_idx_l,
+            nullptr, 0, 0xFFFFFFFFu, t2_idx_i8_l, t2_idx_sc_l, 0, 0, 0, idx_i8_l, idx_scale_l);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+
+// ============================================================================
+// NEFON_QSA_IDX_INT8 test hooks (declared in kernel_contract.cuh)
+// ============================================================================
+void test_qsa_idx_quantize_i8(const half* d_keys_f16, int8_t* d_keys_i8, half* d_scales,
+                              int num_blocks, cudaStream_t stream) {
+    if (num_blocks <= 0) return;
+    qsa_idx_compress_store_i8_kernel<<<num_blocks, 128, 0, stream>>>(
+        d_keys_f16, d_keys_i8, d_scales, num_blocks);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void test_qsa_idx_score_i8(const float* d_q, const int8_t* d_keys_i8, const half* d_k_scale,
+                           float* d_scores, int M, int num_blocks, int score_stride,
+                           int past_len, cudaStream_t stream) {
+    if (M <= 0 || num_blocks <= 0 || score_stride <= 0) return;
+    switch (M) {
+        case 1: qsa_indexer_score_blocks_i8_kernel<1><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 2: qsa_indexer_score_blocks_i8_kernel<2><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 3: qsa_indexer_score_blocks_i8_kernel<3><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 4: qsa_indexer_score_blocks_i8_kernel<4><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 5: qsa_indexer_score_blocks_i8_kernel<5><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 6: qsa_indexer_score_blocks_i8_kernel<6><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 7: qsa_indexer_score_blocks_i8_kernel<7><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        case 8: qsa_indexer_score_blocks_i8_kernel<8><<<256, 256, 0, stream>>>(
+                    d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, score_stride, num_blocks, nullptr, nullptr, nullptr); break;
+        default: {
+            const int score_ctas = std::max(1, (score_stride + 255) / 256);
+            dim3 grid_sc(score_ctas, M);
+            qsa_indexer_score_blocks_i8_generic_kernel<<<grid_sc, 256, 0, stream>>>(
+                d_q, d_keys_i8, d_k_scale, d_scores, past_len, nullptr, M, score_stride, num_blocks, nullptr, nullptr, nullptr);
+            break;
+        }
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

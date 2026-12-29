@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cstdint>
+#include <cstdlib>
 
 #include "hyperfold_config.hpp"
 #include "kvarn_kv.cuh"
@@ -56,7 +57,21 @@ struct DualSlotRecurrentState {
 };
 
 // ============================================================================
-// Dedicated Paged INT8 QSA KV Cache + FP16 Block Indexer Arena (~5,225 MiB)
+// Compressed indexer key storage mode: NEFON_QSA_IDX_INT8=1 opts into symmetric
+// per-block INT8 keys (128 B + 2 B scale) scored with v_dot4 / __dp4a, halving
+// indexer bandwidth & VRAM at long context. Default 0 keeps the FP16 idx_pool
+// path bit-identical.
+// ============================================================================
+inline bool qsa_idx_int8_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_QSA_IDX_INT8");
+        return s != nullptr && *s != '\0' && std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// ============================================================================
+// Dedicated Paged INT8 QSA KV Cache + Block Indexer Arena (~5,225 MiB)
 // ============================================================================
 struct QsaPagedKvCache {
     static constexpr int PAGE_SIZE    = ModelConfig::KV_PAGE_SIZE;   // 256 tokens/page
@@ -75,6 +90,9 @@ struct QsaPagedKvCache {
     half*   idx_raw_saved  = nullptr; // [10][4][128] committed backup for exact speculative rollback
     half*   idx_raw_replay = nullptr; // [10][8][128] raw indexer keys captured during verify for replay
     half*   idx_pool = nullptr; // [10][num_pages][64][128] fp16 pooled+normed+roped block keys
+    // NEFON_QSA_IDX_INT8=1 alternative to `idx_pool` (allocated instead of it, ~49% smaller):
+    int8_t* idx_pool_i8       = nullptr; // [10][num_pages][64][128] symmetric INT8 block keys, 128 B aligned/block
+    half*   idx_pool_i8_scale = nullptr; // [10][num_pages][64] per-block scale = max_abs / 127 (clamped >= 1e-6)
 
     // LazyPHOTON On-Demand Decode-Time Exact KV Materialization telemetry (~0.35% of KV pool):
     uint8_t*  d_exact_blk_mask   = nullptr; // [max_blocks] 1 = exact 1x KV, 0 = coarse PHOTON Skip-KV
@@ -630,6 +648,25 @@ void launch_qsa_forward(
     int hoist_wht_override = -1,                  // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
     int kv_slot_id = 0,                           // optional slot index 0..max_batch_slots-1 for single-slot prefill KVarN sink/tail
     int idx_reuse_mode = 0                        // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
+);
+
+// ---------------------------------------------------------------------------
+// NEFON_QSA_IDX_INT8 test hooks (defined in csrc/attention/qsa_paged_int8.cu).
+// They expose the INT8 indexer quantizer/scorer so tests link nefon_core
+// without including the kernel translation unit (zero duplicate symbols).
+// ---------------------------------------------------------------------------
+// Symmetric per-block quantization of FP16 pooled keys [num_blocks][128] ->
+// INT8 keys + per-block half scale = max_abs / 127 (clamped >= 1e-6).
+void test_qsa_idx_quantize_i8(
+    const half* d_keys_f16, int8_t* d_keys_i8, half* d_scales,
+    int num_blocks, cudaStream_t stream
+);
+// INT8 indexer scoring with the production dispatch (MF warp kernel for M <= 8,
+// generic kernel otherwise): scores[M][score_stride], exact causal -1e30 mask.
+void test_qsa_idx_score_i8(
+    const float* d_q, const int8_t* d_keys_i8, const half* d_k_scale,
+    float* d_scores, int M, int num_blocks, int score_stride, int past_len,
+    cudaStream_t stream
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->

@@ -778,7 +778,9 @@ void photon_skip_idx_pool_store_kernel(
     int tile_token_offset,
     int num_tile_blocks,
     int8_t* __restrict__ t2_idx_i8 = nullptr,
-    half* __restrict__ t2_idx_sc = nullptr
+    half* __restrict__ t2_idx_sc = nullptr,
+    int8_t* __restrict__ vram_idx_i8 = nullptr,   // [vram_blocks, 128] INT8 keys (NEFON_QSA_IDX_INT8=1)
+    half* __restrict__ vram_idx_scale = nullptr   // [vram_blocks] per-block scales
 ) {
     constexpr int D = 128;
     constexpr int R = 64;
@@ -835,28 +837,33 @@ void photon_skip_idx_pool_store_kernel(
                           : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
     }
 
-    if (blk < vram_blocks) {
-        vram_idx_pool[static_cast<size_t>(blk) * D + d] = __float2half(kn);
-    } else if ((blk - vram_blocks) < t2_blocks) {
-        const int cb = blk - vram_blocks;
-        if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
-            float amax = fabsf(kn);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
-            if ((d & 31) == 0) s_red[d >> 5] = amax;
-            __syncthreads();
-            if (d == 0) {
-                float mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
-                s_red[0] = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
-            }
-            __syncthreads();
-            const float sc = s_red[0];
+    const int cb = blk - vram_blocks;
+    const bool in_vram = (blk < vram_blocks);
+    const bool use_vram_i8 = in_vram && (vram_idx_i8 != nullptr);
+    const bool use_t2_i8 = !in_vram && (cb >= 0 && cb < t2_blocks) &&
+                           (t2_idx_i8 != nullptr && t2_idx_sc != nullptr);
+    if (use_vram_i8 || use_t2_i8) {
+        float amax = fabsf(kn);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        if ((d & 31) == 0) s_red[d >> 5] = amax;
+        __syncthreads();
+        const float mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+        if (use_vram_i8) {
+            const float scale = fmaxf(mx / 127.0f, 1e-6f);
+            vram_idx_i8[static_cast<size_t>(blk) * D + d] =
+                static_cast<int8_t>(rintf(fminf(fmaxf(kn / scale, -127.0f), 127.0f)));
+            if (d == 0) vram_idx_scale[blk] = __float2half(scale);
+        } else {
+            const float scale = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
             t2_idx_i8[static_cast<size_t>(cb) * D + d] =
-                static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / sc, -127.0f), 127.0f)));
-            if (d == 0) t2_idx_sc[cb] = __float2half(sc);
-        } else if (t2_idx_pool != nullptr) {
-            t2_idx_pool[static_cast<size_t>(cb) * D + d] = __float2half(kn);
+                static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / scale, -127.0f), 127.0f)));
+            if (d == 0) t2_idx_sc[cb] = __float2half(scale);
         }
+    } else if (in_vram) {
+        if (vram_idx_pool != nullptr) vram_idx_pool[static_cast<size_t>(blk) * D + d] = __float2half(kn);
+    } else if (cb >= 0 && cb < t2_blocks && t2_idx_pool != nullptr) {
+        t2_idx_pool[static_cast<size_t>(cb) * D + d] = __float2half(kn);
     }
 }
 
@@ -935,6 +942,41 @@ void photon_mode_b_compact_idx_safe_kernel(
         #pragma unroll
         for (int r = 0; r < 8; ++r) avg += __half2float(pl[static_cast<size_t>(b * 8 + r) * D + d]);
         pl[static_cast<size_t>(b) * D + d] = __float2half(avg * 0.125f);
+    }
+}
+
+// NEFON_QSA_IDX_INT8=1 Mode B compaction: dequantize 8 INT8 blocks, mean-pool, requantize.
+__global__ __launch_bounds__(128)
+void photon_mode_b_compact_idx_i8_safe_kernel(
+    int8_t* __restrict__ idx_pool_i8,
+    half* __restrict__ idx_pool_i8_scale,
+    int max_blocks,
+    int num_out_blocks
+) {
+    constexpr int D = 128;
+    const int layer = blockIdx.x; // 0..9
+    const int d     = threadIdx.x; // 0..127
+    int8_t* pl = idx_pool_i8 + static_cast<size_t>(layer) * max_blocks * D;
+    half*   sl = idx_pool_i8_scale + static_cast<size_t>(layer) * max_blocks;
+    __shared__ float s_red[4];
+
+    for (int b = 0; b < num_out_blocks; ++b) {
+        float avg = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            avg += static_cast<float>(pl[static_cast<size_t>(b * 8 + r) * D + d]) * __half2float(sl[b * 8 + r]);
+        }
+        avg *= 0.125f;
+        float amax = fabsf(avg);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        if ((d & 31) == 0) s_red[d >> 5] = amax;
+        __syncthreads();
+        const float scale = fmaxf(fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3])) / 127.0f, 1e-6f);
+        pl[static_cast<size_t>(b) * D + d] =
+            static_cast<int8_t>(rintf(fminf(fmaxf(avg / scale, -127.0f), 127.0f)));
+        if (d == 0) sl[b] = __float2half(scale);
+        __syncthreads();
     }
 }
 
@@ -1097,7 +1139,10 @@ void launch_photon_skip_kv_write_mode_a(
     int8_t* vram_v   = kv.v_int8   + qsa_ord * l_kv_stride;
     half*   vram_ks  = kv.k_scale  + qsa_ord * l_sc_stride;
     half*   vram_vs  = kv.v_scale  + qsa_ord * l_sc_stride;
-    half*   vram_idx = kv.idx_pool + qsa_ord * l_idx_stride;
+    const bool idx_i8 = (kv.idx_pool_i8 != nullptr);
+    int8_t* vram_idx_i8    = idx_i8 ? (kv.idx_pool_i8 + qsa_ord * l_idx_stride) : nullptr;
+    half*   vram_idx_scale = idx_i8 ? (kv.idx_pool_i8_scale + qsa_ord * static_cast<size_t>(vram_blocks)) : nullptr;
+    half*   vram_idx       = idx_i8 ? nullptr : (kv.idx_pool + qsa_ord * l_idx_stride);
 
     int8_t* t2_k   = nullptr;
     int8_t* t2_v   = nullptr;
@@ -1191,7 +1236,7 @@ void launch_photon_skip_kv_write_mode_a(
         photon_skip_idx_pool_store_kernel<half><<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,
             vram_idx, vram_blocks, t2_idx, t2_blocks,
-            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc);
+            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc, vram_idx_i8, vram_idx_scale);
 #else
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      1152, cur, SH,
@@ -1229,7 +1274,7 @@ void launch_photon_skip_kv_write_mode_a(
         photon_skip_idx_pool_store_kernel<float><<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,
             vram_idx, vram_blocks, t2_idx, t2_blocks,
-            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc);
+            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc, vram_idx_i8, vram_idx_scale);
 #endif
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -1245,8 +1290,13 @@ void launch_photon_mode_b_compact(
     photon_mode_b_compact_kv_safe_kernel<<<dim3(ModelConfig::NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.max_tokens, num_chunks);
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
-    photon_mode_b_compact_idx_safe_kernel<<<ModelConfig::NUM_QSA_LAYERS, 128, 0, stream>>>(
-        kv.idx_pool, max_blocks, num_chunks / 4);
+    if (kv.idx_pool_i8 != nullptr) {
+        photon_mode_b_compact_idx_i8_safe_kernel<<<ModelConfig::NUM_QSA_LAYERS, 128, 0, stream>>>(
+            kv.idx_pool_i8, kv.idx_pool_i8_scale, max_blocks, num_chunks / 4);
+    } else {
+        photon_mode_b_compact_idx_safe_kernel<<<ModelConfig::NUM_QSA_LAYERS, 128, 0, stream>>>(
+            kv.idx_pool, max_blocks, num_chunks / 4);
+    }
     kv.seq_len = num_chunks;
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

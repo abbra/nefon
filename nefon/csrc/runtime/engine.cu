@@ -4211,7 +4211,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 HF_CUDA_CHECK(cudaMemcpyAsync(diag_exact_v.data()   + q * n_tok * 512, kv_.v_int8  + kv_src,  n_tok * 512 * sizeof(int8_t), cudaMemcpyDeviceToHost, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(diag_exact_ks.data()  + q * n_tok * 16,  kv_.k_scale + sc_src,  n_tok * 16  * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(diag_exact_vs.data()  + q * n_tok * 16,  kv_.v_scale + sc_src,  n_tok * 16  * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
-                HF_CUDA_CHECK(cudaMemcpyAsync(diag_exact_idx.data() + q * n_blk * 128, kv_.idx_pool+ idx_src, n_blk * 128 * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
+                if (kv_.idx_pool != nullptr) { // NEFON_QSA_IDX_INT8=1 has no FP16 idx_pool to compare
+                    HF_CUDA_CHECK(cudaMemcpyAsync(diag_exact_idx.data() + q * n_blk * 128, kv_.idx_pool+ idx_src, n_blk * 128 * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
+                }
             }
         }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
@@ -4609,7 +4611,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 HF_CUDA_CHECK(cudaMemcpyAsync(ph_v.data(),   kv_.v_int8  + kv_src,  n_tok * 512 * sizeof(int8_t), cudaMemcpyDeviceToHost, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(ph_ks.data(),  kv_.k_scale + sc_src,  n_tok * 16  * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
                 HF_CUDA_CHECK(cudaMemcpyAsync(ph_vs.data(),  kv_.v_scale + sc_src,  n_tok * 16  * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
-                HF_CUDA_CHECK(cudaMemcpyAsync(ph_idx.data(), kv_.idx_pool+ idx_src, n_blk * 128 * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
+                if (kv_.idx_pool != nullptr) { // NEFON_QSA_IDX_INT8=1 has no FP16 idx_pool to compare
+                    HF_CUDA_CHECK(cudaMemcpyAsync(ph_idx.data(), kv_.idx_pool+ idx_src, n_blk * 128 * sizeof(half),   cudaMemcpyDeviceToHost, stream_compute_));
+                }
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
                 double ie=0, ip=0, idot=0;
                 const half* ei = diag_exact_idx.data() + q * n_blk * 128;
@@ -4665,14 +4669,14 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     HF_CUDA_CHECK(cudaMemcpyAsync(kv_.v_int8  + kv_dst,  diag_exact_v.data()   + q * n_tok * 512, n_tok * 512 * sizeof(int8_t), cudaMemcpyHostToDevice, stream_compute_));
                     HF_CUDA_CHECK(cudaMemcpyAsync(kv_.v_scale + sc_dst,  diag_exact_vs.data()  + q * n_tok * 16,  n_tok * 16  * sizeof(half),   cudaMemcpyHostToDevice, stream_compute_));
                 }
-                if (do_idx) {
+                if (do_idx && kv_.idx_pool != nullptr) { // NEFON_QSA_IDX_INT8=1: no FP16 idx_pool to inject
                     HF_CUDA_CHECK(cudaMemcpyAsync(kv_.idx_pool+ idx_dst, diag_exact_idx.data() + q * n_blk * 128, n_blk * 128 * sizeof(half),   cudaMemcpyHostToDevice, stream_compute_));
                 }
             }
             std::fprintf(stderr, "[DIAG] Injected EXACT QSA (K=%d V=%d IDX=%d mask=0x%x) over [%d..%d)\n",
                          do_k?1:0, do_v?1:0, do_idx?1:0, diag_qsa_mask, eff_start, eff_start + N_pre);
         }
-        if (diag_scale_idx >= 0.0f) {
+        if (diag_scale_idx >= 0.0f && kv_.idx_pool != nullptr) { // NEFON_QSA_IDX_INT8=1: no FP16 idx_pool to scale
             const size_t n_blk = static_cast<size_t>(N_pre) / 4;
             const size_t b0    = static_cast<size_t>(eff_start) / 4;
             const int vram_blocks = kv_.num_pages * QsaPagedKvCache::BLOCKS_PAGE;

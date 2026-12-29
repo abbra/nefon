@@ -221,7 +221,12 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     mtp_kv.v_int8         = arena.alloc_typed<int8_t>(kv_elem, "mtp_kv_v");
     mtp_kv.k_scale        = arena.alloc_typed<half>(sc_elem, "mtp_kv_ks");
     mtp_kv.v_scale        = arena.alloc_typed<half>(sc_elem, "mtp_kv_vs");
-    mtp_kv.idx_pool       = arena.alloc_typed<half>(idx_elem, "mtp_kv_idx");
+    if (qsa_idx_int8_enabled()) {
+        mtp_kv.idx_pool_i8       = arena.alloc_typed<int8_t>(idx_elem, "mtp_kv_idx_i8");
+        mtp_kv.idx_pool_i8_scale = arena.alloc_typed<half>(static_cast<size_t>(pages) * QsaPagedKvCache::BLOCKS_PAGE, "mtp_kv_idx_i8s");
+    } else {
+        mtp_kv.idx_pool       = arena.alloc_typed<half>(idx_elem, "mtp_kv_idx");
+    }
     mtp_kv.idx_raw        = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw");
     mtp_kv.idx_raw_saved  = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw_sav");
     mtp_kv.idx_raw_replay = arena.alloc_typed<half>(DualSlotRecurrentState::MAX_VERIFY_TOK * 128, "mtp_kv_raw_rep");
