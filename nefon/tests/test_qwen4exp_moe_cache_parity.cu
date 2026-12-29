@@ -25,15 +25,45 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 using namespace hf;
 using namespace hf::qwen4exp;
 
 namespace {
+
+void set_env_var(const char* key, const char* val) {
+#ifdef _WIN32
+    _putenv_s(key, val ? val : "");
+#else
+    if (val) setenv(key, val, 1);
+    else unsetenv(key);
+#endif
+}
+
+void unset_env_var(const char* key) {
+#ifdef _WIN32
+    _putenv_s(key, "");
+#else
+    unsetenv(key);
+#endif
+}
+
+int current_pid() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return static_cast<int>(getpid());
+#endif
+}
 
 int g_failures = 0;
 
@@ -332,17 +362,17 @@ void test_m1_engine_parity(const std::string& gguf_path) {
     // Deliberately tight VRAM (~2.6 MiB -> ~22 global slots < L*E=48 experts -> forces evictions!)
     const size_t vram_budget = 3ULL << 20;
 
-    setenv("NEFON_QWEN4EXP_INGRAPH_CACHE", "0", 1);
+    set_env_var("NEFON_QWEN4EXP_INGRAPH_CACHE", "0");
     PoolFixture leg;
     leg.setup(gguf_path, vram_budget, /*enable_ingraph=*/true);  // env=0 must override!
     CHECK(!leg.pool.ingraph_enabled(), "NEFON_QWEN4EXP_INGRAPH_CACHE=0 forces legacy path");
 
-    setenv("NEFON_QWEN4EXP_INGRAPH_CACHE", "1", 1);
+    set_env_var("NEFON_QWEN4EXP_INGRAPH_CACHE", "1");
     PoolFixture ig;
     ig.setup(gguf_path, vram_budget, /*enable_ingraph=*/false);  // env=1 must enable!
     CHECK(ig.pool.ingraph_enabled() && ig.pool.ingraph_zero_copy(),
           "NEFON_QWEN4EXP_INGRAPH_CACHE=1 enables zero-copy InGraphMoeCache");
-    unsetenv("NEFON_QWEN4EXP_INGRAPH_CACHE");
+    unset_env_var("NEFON_QWEN4EXP_INGRAPH_CACHE");
 
     // Verify heterogeneous compact slab is strictly smaller than uniform max-stride slab.
     const auto st = ig.pool.stats();
@@ -385,7 +415,7 @@ void test_multi_m_and_prefill_to_decode(const std::string& gguf_path) {
     // Test with 12 MiB (exercises chunked InGraphMoeCache promotion path for M>1).
     const size_t vram_budget = 12ULL << 20;
 
-    unsetenv("NEFON_QWEN4EXP_INGRAPH_CACHE");
+    unset_env_var("NEFON_QWEN4EXP_INGRAPH_CACHE");
     PoolFixture leg, ig;
     leg.setup(gguf_path, vram_budget, /*enable_ingraph=*/false);
     ig.setup(gguf_path, vram_budget, /*enable_ingraph=*/true);
@@ -441,7 +471,7 @@ void test_single_graph_replay_parity(const std::string& gguf_path) {
     std::printf("test_single_graph_replay_parity (15 steps, 2 heterogeneous layers, 1 graph):\n");
     const size_t vram_budget = 3ULL << 20;
 
-    unsetenv("NEFON_QWEN4EXP_INGRAPH_CACHE");
+    unset_env_var("NEFON_QWEN4EXP_INGRAPH_CACHE");
     PoolFixture leg, ig;
     leg.setup(gguf_path, vram_budget, /*enable_ingraph=*/false);
     ig.setup(gguf_path, vram_budget, /*enable_ingraph=*/true);
@@ -494,7 +524,8 @@ void test_single_graph_replay_parity(const std::string& gguf_path) {
 int main() {
     std::printf("== test_qwen4exp_moe_cache_parity ==\n");
     const std::string gguf_path =
-        "/tmp/nefon_test_qwen4exp_ingraph_" + std::to_string(getpid()) + ".gguf";
+        (std::filesystem::temp_directory_path() /
+         ("nefon_test_qwen4exp_ingraph_" + std::to_string(current_pid()) + ".gguf")).string();
     write_heterogeneous_moe_gguf(gguf_path);
 
     test_m1_engine_parity(gguf_path);

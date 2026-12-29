@@ -302,13 +302,26 @@ bool MappedHostExpertStore::init(int device_id, const MappedExpertLayout& layout
         return false;
     }
 
-    // Obtain and verify the device-visible base pointer. Never blindly assume
-    // raw host pointers are device-accessible if the query fails.
+    // Obtain and verify the device-visible base pointer and check that EVERY
+    // registered chunk maps contiguously at d_ptr + off. Never blindly assume
+    // UVA contiguity across multi-chunk (> 2 GiB) registrations on IOMMU/HIP.
     void* d_ptr = nullptr;
     cudaError_t dp = cudaHostGetDevicePointer(&d_ptr, region_.ptr, 0);
     if (dp != cudaSuccess || d_ptr == nullptr) {
         rollback_reg();
         return false;
+    }
+    const auto* d_base_u8 = static_cast<const uint8_t*>(d_ptr);
+    for (const auto& [off, len] : chunks) {
+        (void)len;
+        void* d_chunk = nullptr;
+        cudaError_t cdp = cudaHostGetDevicePointer(&d_chunk, slab_u8 + off, 0);
+        if (cdp != cudaSuccess || d_chunk == nullptr ||
+            static_cast<const uint8_t*>(d_chunk) != d_base_u8 + off) {
+            cudaGetLastError();
+            rollback_reg();
+            return false;
+        }
     }
 #if !defined(__HIP_PLATFORM_AMD__)
     cudaPointerAttributes attr{};
@@ -320,7 +333,7 @@ bool MappedHostExpertStore::init(int device_id, const MappedExpertLayout& layout
     }
 #endif
 
-    d_slab_ = static_cast<const uint8_t*>(d_ptr);
+    d_slab_ = d_base_u8;
     zero_copy_mapped_ = true;
 
     // Pre-build the [num_layers] device pointer tables for Gate/Up/Down inside

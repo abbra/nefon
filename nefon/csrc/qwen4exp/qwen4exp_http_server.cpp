@@ -1040,16 +1040,24 @@ void Qwen4ExpHttpServer::run() {
         };
         if (engine_.ingraph_moe_cache_enabled()) {
             MoeCacheHealthInfo info{};
-            info.enabled = true;
-            info.zero_copy = engine_.ingraph_moe_cache_zero_copy();
             std::unique_lock<std::mutex> glk(gen_mtx_, std::try_to_lock);
             if (glk.owns_lock()) {
                 const auto ms = engine_.moe_stats();
+                info.enabled = true;
+                info.zero_copy = engine_.ingraph_moe_cache_zero_copy();
                 info.slots = ms.vram_slots;
                 info.vram_mib = double(ms.vram_bytes) / 1048576.0;
                 info.total_hits = ms.vram_hits;
                 info.total_misses = ms.ram_misses + ms.nvme_misses;
                 info.total_fill_bytes = ms.dma_bytes;
+                info.total_tokens = total_output_tokens_.load();
+                std::lock_guard<std::mutex> hlk(moe_health_mtx_);
+                last_moe_health_ = info;
+            } else {
+                std::lock_guard<std::mutex> hlk(moe_health_mtx_);
+                info = last_moe_health_;
+                info.enabled = true;
+                info.zero_copy = engine_.ingraph_moe_cache_zero_copy();
                 info.total_tokens = total_output_tokens_.load();
             }
             append_moe_cache_health_json(j, info);

@@ -19,6 +19,23 @@
 
 namespace {
 
+void set_env_var(const char* key, const char* val) {
+#ifdef _WIN32
+    _putenv_s(key, val ? val : "");
+#else
+    if (val) setenv(key, val, 1);
+    else unsetenv(key);
+#endif
+}
+
+void unset_env_var(const char* key) {
+#ifdef _WIN32
+    _putenv_s(key, "");
+#else
+    unsetenv(key);
+#endif
+}
+
 int g_failures = 0;
 
 #define CHECK(cond, msg)                                                  \
@@ -97,7 +114,14 @@ void test_budget_planner_explicit_cap() {
 
 void test_cli_parse_moe_cache_flags() {
     std::printf("[test_cli_parse_moe_cache_flags]\n");
-    unsetenv("NEFON_MOE_CACHE_FIT");
+    unset_env_var("NEFON_MOE_CACHE_FIT");
+    // Default-OFF contract: omitting both --moe-cache-fit and --moe-cache-mib keeps both disabled.
+    {
+        const char* argv_def[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt_def = hf::parse_serve_cli(3, argv_def);
+        CHECK(opt_def.ecfg.moe_cache_fit == false, "default moe_cache_fit is false");
+        CHECK(opt_def.ecfg.moe_cache_mib == 0, "default moe_cache_mib is 0");
+    }
     const char* argv[] = {
         "nefon-serve", "--model", "/tmp/m",
         "--moe-cache-fit",
@@ -113,11 +137,12 @@ void test_cli_parse_moe_cache_flags() {
     CHECK(opt.ecfg.kv_min_tokens == 32768, "--kv-min-tokens 32768 sets kv_min_tokens");
     CHECK(opt.ecfg.moe_fill_ctas == 4, "--moe-fill-ctas 4 sets moe_fill_ctas");
 
-    // Env kill-switch: NEFON_MOE_CACHE_FIT=0 overrides --moe-cache-fit.
-    setenv("NEFON_MOE_CACHE_FIT", "0", 1);
+    // Env kill-switch: NEFON_MOE_CACHE_FIT=0 overrides both --moe-cache-fit and --moe-cache-mib.
+    set_env_var("NEFON_MOE_CACHE_FIT", "0");
     auto opt_off = hf::parse_serve_cli(argc, argv);
     CHECK(opt_off.ecfg.moe_cache_fit == false, "NEFON_MOE_CACHE_FIT=0 overrides --moe-cache-fit");
-    unsetenv("NEFON_MOE_CACHE_FIT");
+    CHECK(opt_off.ecfg.moe_cache_mib == 0, "NEFON_MOE_CACHE_FIT=0 also clears --moe-cache-mib");
+    unset_env_var("NEFON_MOE_CACHE_FIT");
 }
 
 // Synthetic 1-layer EXL3 MoE matching HyperFoldEngine's split layout:

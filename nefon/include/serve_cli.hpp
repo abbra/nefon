@@ -578,9 +578,13 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 
     // Env override: NEFON_MOE_CACHE_FIT=0 forces off; NEFON_MOE_CACHE_FIT=1 forces on
     if (const char* env_fit = std::getenv("NEFON_MOE_CACHE_FIT")) {
-        opt.ecfg.moe_cache_fit = (std::strcmp(env_fit, "0") != 0 &&
-                                  std::strcmp(env_fit, "false") != 0 &&
-                                  std::strcmp(env_fit, "OFF") != 0);
+        const bool enable = (std::strcmp(env_fit, "0") != 0 &&
+                             std::strcmp(env_fit, "false") != 0 &&
+                             std::strcmp(env_fit, "OFF") != 0);
+        opt.ecfg.moe_cache_fit = enable;
+        if (!enable) {
+            opt.ecfg.moe_cache_mib = 0;
+        }
     }
 
     if (!opt.eval_logits_path.empty() && opt.eval_logits_out.empty())

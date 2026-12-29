@@ -460,8 +460,7 @@ __global__ void moe_cache_assign_kernel(
         MoeCacheFill* d_fills, int32_t* d_n_fills,
         MoeCacheStats* d_stats,
         int num_experts, int num_slots, size_t bytes_per_expert_fill) {
-    // Fresh step: clear per-step dispatch lists and pin flags.
-    for (int s = 0; s < num_slots; ++s) d_pinned[s] = 0;
+    // Fresh step: clear per-step dispatch lists (d_pinned is kept 0 at exit in O(U)).
     d_hit_list->num_unique  = 0;
     d_hit_list->num_pairs   = 0;
     d_miss_list->num_unique = 0;
@@ -590,6 +589,12 @@ __global__ void moe_cache_assign_kernel(
 
         if (hit) ++d_stats->total_hits;
         else ++d_stats->total_misses;
+    }
+
+    // Release per-step pin flags in O(U) so the next step enters with all d_pinned == 0.
+    for (int32_t u = 0; u < uniq; ++u) {
+        const int32_t s = d_touch_slot[u];
+        if (s >= 0 && s < num_slots) d_pinned[s] = 0;
     }
 
     d_n_fills[0]             = n_fills;
@@ -993,8 +998,9 @@ void InGraphMoeCache::begin_prefill_borrow(int borrow_slots, cudaStream_t stream
 }
 
 void InGraphMoeCache::end_prefill_borrow(cudaStream_t stream) {
+    if (borrow_slots_ <= 0) return;
     const int N = cfg_.num_slots;
-    const int borrow = borrow_slots_ > 0 ? borrow_slots_ : (N / 3);
+    const int borrow = borrow_slots_;
     const int begin = N - borrow;
     moe_cache_restore_range_kernel<<<1, 1, 0, stream>>>(
         d_in_use_, d_owner_layer_, d_owner_expert_, d_pinned_,
@@ -1011,8 +1017,12 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
     if (!store_ || !d_bank_gate_ || n_unique <= 0 || !cb.run_wave) return;
     const int N = cfg_.num_slots;
     const int E = cfg_.num_experts;
-    const int borrow = borrow_slots_ > 0 ? borrow_slots_ : (N / 3);
+    const int borrow = (borrow_slots_ > 0) ? borrow_slots_ : std::min(N, std::max(1, N / 3));
+    if (borrow <= 0) {
+        throw std::runtime_error("InGraphMoeCache::stream_prefill_layer: requires at least 1 borrowed slot");
+    }
     const int head_slots = N - borrow;          // resident head region [0, head_slots)
+    const int num_banks = (borrow >= 2) ? 2 : 1;
     const int ping_pong_bank_size = (borrow >= 2) ? (borrow / 2) : borrow;
     const hf::MappedExpertLayout& lay = store_->layout();
     const size_t gs = lay.gate_stride, us = lay.up_stride, ds = lay.down_stride;
@@ -1067,7 +1077,7 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
     //    and [head_slots + bank_size, head_slots + 2 * bank_size).
     int wave_idx = 0;
     for (size_t i = 0; i < cold_misses.size(); ) {
-        const int bank_idx = wave_idx % 2;
+        const int bank_idx = wave_idx % num_banks;
         const int bank_slot_base = head_slots + bank_idx * ping_pong_bank_size;
         const int wave_count = static_cast<int>(std::min<size_t>(
             std::min<size_t>(cold_misses.size() - i, static_cast<size_t>(ping_pong_bank_size)),

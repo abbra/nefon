@@ -398,10 +398,80 @@ void test_cold_prefill_head_slots_gt_E() {
     if (g_failures == 0) std::printf("  ALL CHECKS PASSED\n");
 }
 
+// Regression test for PR #66 review:
+//   - borrow == 1 must stay within slot [N-1] (single bank, never out-of-bounds into d_bank_up_).
+//   - end_prefill_borrow() when borrow_slots_ == 0 must be a safe no-op (idempotent).
+void test_borrow_one_and_idempotent_end() {
+    std::printf("== InGraphMoeCache: borrow==1 & idempotent end_prefill_borrow ==\n");
+    constexpr int CL = 1, CE = 6, CSLOTS = 4, CBORROW = 1;
+    hf::MappedExpertLayout lay = hf::MappedExpertLayout::make(CL, CE, BLOB, BLOB, BLOB);
+    hf::MappedHostExpertStore store;
+    if (!store.init(0, lay)) { std::printf("SKIP: store.init failed\n"); return; }
+    for (int e = 0; e < CE; ++e) {
+        fill_kind(store.host_expert_ptr(0, e, hf::MoeTensorKind::Gate), BLOB, 0, e, hf::MoeTensorKind::Gate);
+        fill_kind(store.host_expert_ptr(0, e, hf::MoeTensorKind::Up),   BLOB, 0, e, hf::MoeTensorKind::Up);
+        fill_kind(store.host_expert_ptr(0, e, hf::MoeTensorKind::Down), BLOB, 0, e, hf::MoeTensorKind::Down);
+    }
+    const size_t bank_bytes = static_cast<size_t>(CSLOTS) * (lay.gate_stride + lay.up_stride + lay.down_stride);
+    void* d_bank = nullptr;
+    CUDA_OK(cudaMalloc(&d_bank, bank_bytes));
+    hf::MoeCacheConfig cfg;
+    cfg.num_layers = CL; cfg.num_experts = CE; cfg.num_slots = CSLOTS;
+    hf::InGraphMoeCache cache;
+    cache.init(cfg, store, d_bank, bank_bytes, 0);
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+
+    // Idempotency guard: calling end_prefill_borrow() when inactive must be a no-op.
+    cache.end_prefill_borrow(stream);
+    CHECK(!cache.prefill_borrow_active(), "end_prefill_borrow when inactive keeps borrow inactive");
+
+    cache.begin_prefill_borrow(CBORROW, stream);
+    CHECK(cache.prefill_borrow_active(), "borrow==1 active");
+    std::vector<int32_t> uniq = {0, 1, 2, 3, 4, 5};
+    const size_t gs = lay.gate_stride;
+    uint8_t* d_gate = cache.bank_ptr(hf::MoeTensorKind::Gate);
+    int seen = 0, waves = 0;
+    hf::PrefillWaveCallback cb;
+    cb.run_wave = [&](const int32_t* eids, const uint8_t* const* gptrs,
+                      const uint8_t* const*, const uint8_t* const*,
+                      int count, cudaEvent_t ev, cudaStream_t s) {
+        if (ev) CUDA_OK(cudaStreamWaitEvent(s, ev, 0));
+        ++waves;
+        CHECK(count == 1, "borrow==1 dispatches 1 expert per wave");
+        for (int i = 0; i < count; ++i) {
+            ++seen;
+            const ptrdiff_t off = gptrs[i] - d_gate;
+            CHECK(off == static_cast<ptrdiff_t>((CSLOTS - 1) * gs),
+                  "borrow==1 must always stay in slot N-1 (never OOB into slot N)");
+            std::vector<uint8_t> got(BLOB);
+            CUDA_OK(cudaMemcpyAsync(got.data(), gptrs[i], BLOB, cudaMemcpyDeviceToHost, s));
+            CUDA_OK(cudaStreamSynchronize(s));
+            const uint8_t* hp = store.host_expert_ptr(0, eids[i], hf::MoeTensorKind::Gate);
+            CHECK(std::memcmp(got.data(), hp, BLOB) == 0,
+                  "borrow==1 wave bytes must be bit-exact vs host store");
+        }
+    };
+    cache.stream_prefill_layer(0, uniq.data(), CE, cb, stream);
+    cache.end_prefill_borrow(stream);
+    // Second call must also be an idempotent no-op.
+    cache.end_prefill_borrow(stream);
+    CUDA_OK(cudaStreamSynchronize(stream));
+    CHECK(seen == CE && waves == CE, "borrow==1 must stream all CE experts across CE single-slot waves");
+    CHECK(!cache.prefill_borrow_active(), "borrow inactive after double end_prefill_borrow");
+
+    cudaStreamDestroy(stream);
+    cache.release();
+    store.release();
+    cudaFree(d_bank);
+    if (g_failures == 0) std::printf("  ALL CHECKS PASSED\n");
+}
+
 }  // namespace
 
 int main() {
     test_prefill_borrow_roundtrip();
     test_cold_prefill_head_slots_gt_E();
+    test_borrow_one_and_idempotent_end();
     return g_failures == 0 ? 0 : 1;
 }

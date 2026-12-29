@@ -879,7 +879,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         : (cfg_.min_vram ? (432ULL << 20) : (480ULL << 20));
     if (cfg_.min_vram && !cfg_.vram_arena_explicit) {
         // Compute tight minimal VRAM arena: fixed weights/dfly2/photon/state/scratch + Tier-2 hot tier + exact vram_kv_cap!
-        const size_t fixed_weights_bytes = cfg_.moe_cache_fit
+        const bool moe_cache_requested = cfg_.moe_cache_fit || (cfg_.moe_cache_mib > 0);
+        const size_t fixed_weights_bytes = moe_cache_requested
             ? ((2280ULL << 20) + ((cfg_.moe_cache_mib > 0 ? cfg_.moe_cache_mib : 4096ULL) << 20))
             : (17636ULL << 20); // Qwen4-35B-A3B EXL3 4bpw (~17,634.95 MiB; ~2,276 MiB without routed trellis)
         const size_t dfly2_bytes   = (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) ? (117ULL << 20) : 0ULL;
@@ -931,8 +932,9 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         host_dma_.embed_table_ptr(), 0));
 
     // 2b. Task 8: Plan In-Graph MoE Cache budget BEFORE loading routed trellis weights.
-    //     When the full model + KV floor fits in VRAM and --moe-cache-fit is OFF,
-    //     use_moe_cache_ stays false (100% untouched legacy full-VRAM path, zero overhead).
+    //     Strictly opt-in: gated on --moe-cache-fit or --moe-cache-mib > 0 so omitting
+    //     both flags (or setting NEFON_MOE_CACHE_FIT=0) keeps the legacy full-VRAM path
+    //     100% untouched even under --min-vram or tight VRAM arenas.
     constexpr size_t kTrellisBytesPerExpert = MoEWeights::EXPERT_TRELLIS_U16_STRIDE * sizeof(uint16_t);
     const MappedExpertLayout moe_layout = MappedExpertLayout::make(
         ModelConfig::NUM_LAYERS, ModelConfig::NUM_EXPERTS,
@@ -945,7 +947,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         QsaPagedKvCache::PAGE_SIZE;
     const size_t kv_min_bytes = kv_min_pages * 2949120ULL + (10ULL << 20);
     const size_t explicit_moe_bytes = (cfg_.moe_cache_mib > 0) ? (cfg_.moe_cache_mib << 20) : 0ULL;
-    {
+    if (cfg_.moe_cache_fit || cfg_.moe_cache_mib > 0) {
         const size_t non_routed_est =
             (2560ULL << 20) + (130ULL << 20) + desired_scratch_bytes +
             (cfg_.load_mtp ? (450ULL << 20) : 0ULL) +
@@ -955,8 +957,11 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         const size_t rem_est = (arena_.remaining() > non_routed_est) ? (arena_.remaining() - non_routed_est) : 0ULL;
         moe_vram_plan_ = compute_moe_cache_budget(
             rem_est, all_routed_bytes, moe_slot_bytes, kv_min_bytes,
-            explicit_moe_bytes, cfg_.moe_cache_fit);
+            explicit_moe_bytes, /*force_enable=*/true);
         use_moe_cache_ = moe_vram_plan_.use_moe_cache;
+    } else {
+        moe_vram_plan_ = {};
+        use_moe_cache_ = false;
     }
     if (use_moe_cache_) {
         if (!moe_host_store_.init(cfg_.device_id, moe_layout)) {

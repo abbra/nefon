@@ -3446,11 +3446,22 @@ void launch_moe_prefill_impl(
             if (h_counts[e] > 0) h_unique[n_unique++] = e;
         }
         const bool auto_borrow = !cache->prefill_borrow_active();
+        struct AutoBorrowGuard {
+            InGraphMoeCache* cache = nullptr;
+            cudaStream_t stream = nullptr;
+            ~AutoBorrowGuard() {
+                if (cache) {
+                    try { cache->end_prefill_borrow(stream); } catch (...) {}
+                }
+            }
+        } borrow_guard;
         if (auto_borrow) {
             const int n_slots = cache->config().num_slots;
             int borrow = std::min(std::max(n_slots / 2, 16), n_slots - 1);
             if (borrow < 2) borrow = std::max(1, n_slots);
             cache->begin_prefill_borrow(borrow, stream);
+            borrow_guard.cache = cache;
+            borrow_guard.stream = stream;
         }
         const MappedExpertLayout& lay = cache->store()->layout();
         const uint8_t* bank_gate = cache->bank_ptr(MoeTensorKind::Gate);
@@ -3504,6 +3515,7 @@ void launch_moe_prefill_impl(
         };
         cache->stream_prefill_layer(layer_id, h_unique, n_unique, cb, stream);
         if (auto_borrow) {
+            borrow_guard.cache = nullptr;
             cache->end_prefill_borrow(stream);
         }
     } else if (eff_tile_m == 64) {
