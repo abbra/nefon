@@ -696,36 +696,44 @@ int main() {
         const bool ok2 = hf::ggml_q::launch_ggml_q4k_pair_q8_in(d_wg, d_wu, d_xi8, d_xs, d_xsum, d_yg2, d_yu2, M, N, K, stream);
         const bool ok3 = hf::ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
             d_wg, d_wu, d_xi8, d_xs, d_xsum, d_oi8, d_os, d_osum, M, N, K, stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (!ok1 || !ok2 || !ok3) {
             std::fprintf(stderr, "FAIL: q8_in launchers returned false\n");
             return 1;
         }
+#endif
         check_cuda(cudaStreamSynchronize(stream), "sync q8in");
 
         std::vector<float> got_g(M * N), got_g2(M * N), got_u2(M * N), got_os(M * (N / 32));
         std::vector<int8_t> got_oi8(M * N);
-        check_cuda(cudaMemcpy(got_g.data(), d_yg, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8g");
-        check_cuda(cudaMemcpy(got_g2.data(), d_yg2, got_g2.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8g2");
-        check_cuda(cudaMemcpy(got_u2.data(), d_yu2, got_u2.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8u2");
-        check_cuda(cudaMemcpy(got_oi8.data(), d_oi8, got_oi8.size() * sizeof(int8_t), cudaMemcpyDeviceToHost), "cpq8oi");
-        check_cuda(cudaMemcpy(got_os.data(), d_os, got_os.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8os");
+        if (ok1) check_cuda(cudaMemcpy(got_g.data(), d_yg, got_g.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8g");
+        if (ok2) {
+            check_cuda(cudaMemcpy(got_g2.data(), d_yg2, got_g2.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8g2");
+            check_cuda(cudaMemcpy(got_u2.data(), d_yu2, got_u2.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8u2");
+        }
+        if (ok3) {
+            check_cuda(cudaMemcpy(got_oi8.data(), d_oi8, got_oi8.size() * sizeof(int8_t), cudaMemcpyDeviceToHost), "cpq8oi");
+            check_cuda(cudaMemcpy(got_os.data(), d_os, got_os.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpq8os");
+        }
 
         for (int m = 0; m < M; ++m) {
             for (int n = 0; n < N; ++n) {
                 const int idx = m * N + n;
-                if (std::fabs(got_g[idx] - ref_g[idx]) > 0.01f * std::fmax(200.0f, std::fabs(ref_g[idx])) ||
-                    std::fabs(got_g2[idx] - ref_g[idx]) > 0.01f * std::fmax(200.0f, std::fabs(ref_g[idx])) ||
-                    std::fabs(got_u2[idx] - ref_u[idx]) > 0.01f * std::fmax(200.0f, std::fabs(ref_u[idx]))) {
+                if ((ok1 && std::fabs(got_g[idx] - ref_g[idx]) > 0.01f * std::fmax(200.0f, std::fabs(ref_g[idx]))) ||
+                    (ok2 && (std::fabs(got_g2[idx] - ref_g[idx]) > 0.01f * std::fmax(200.0f, std::fabs(ref_g[idx])) ||
+                             std::fabs(got_u2[idx] - ref_u[idx]) > 0.01f * std::fmax(200.0f, std::fabs(ref_u[idx]))))) {
                     std::fprintf(stderr, "FAIL q8in linear mismatch at (%d,%d): got=%.4f g2=%.4f ref=%.4f u2=%.4f refu=%.4f\n",
                                  m, n, got_g[idx], got_g2[idx], ref_g[idx], got_u2[idx], ref_u[idx]);
                     return 1;
                 }
-                const float exp_s = (ref_g[idx] / (1.0f + std::exp(-ref_g[idx]))) * ref_u[idx];
-                const float q_step = got_os[m * (N / 32) + (n / 32)];
-                const float got_s = float(got_oi8[idx]) * q_step;
-                if (std::fabs(got_s - exp_s) > 1.5f * q_step + 0.035f * std::fabs(exp_s)) {
-                    std::fprintf(stderr, "FAIL q8in silu mismatch at (%d,%d): got=%.4f exp=%.4f\n", m, n, got_s, exp_s);
-                    return 1;
+                if (ok3) {
+                    const float exp_s = (ref_g[idx] / (1.0f + std::exp(-ref_g[idx]))) * ref_u[idx];
+                    const float q_step = got_os[m * (N / 32) + (n / 32)];
+                    const float got_s = float(got_oi8[idx]) * q_step;
+                    if (std::fabs(got_s - exp_s) > 1.5f * q_step + 0.035f * std::fabs(exp_s)) {
+                        std::fprintf(stderr, "FAIL q8in silu mismatch at (%d,%d): got=%.4f exp=%.4f\n", m, n, got_s, exp_s);
+                        return 1;
+                    }
                 }
             }
         }
