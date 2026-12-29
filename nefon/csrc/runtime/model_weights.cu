@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include <unordered_set>
 #include <fstream>
@@ -319,7 +320,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                              StaticGpuArena& arena,
                              HostHugePageDma& host_dma,
                              bool load_mtp,
-                             cudaStream_t stream) {
+                             cudaStream_t stream,
+                             const std::string& mtp_model_path) {
     auto t0 = std::chrono::steady_clock::now();
     SafetensorsLoader loader;
     loader.open_directory(model_dir);
@@ -390,21 +392,42 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, d_hc_stage, stream);
     lm_head = load_exl3_linear(loader, arena, "lm_head", ModelConfig::HIDDEN_SIZE, ModelConfig::VOCAB_SIZE, stream);
 
-    // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB)
+    // 5. Optional EXL3 MTP drafter (~432 MiB): bundled in base checkpoint OR standalone --mtp-model sidecar
     mtp.loaded = false;
-    if (load_mtp && loader.has_tensor("mtp.fc_hidden.trellis")) {
-        mtp.pre_fc_norm_hidden_p1 = load_norm_f32(loader, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
-        mtp.pre_fc_norm_embed_p1  = load_norm_f32(loader, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
-        mtp.fc_hidden    = load_exl3_linear(loader, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
-        mtp.fc_embedding = load_exl3_linear(loader, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
-        mtp.layer0.layer_idx = 0;
-        mtp.layer0.is_qsa = true;
-        mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
-        mtp.layer0.mlp_hc  = load_gated_residual(loader, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
-        load_qsa_block(loader, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
-        load_moe_block(loader, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
-        mtp.final_mixer = load_gated_residual(loader, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
-        mtp.loaded = true;
+    bool mtp_from_sidecar = false;
+    if (load_mtp) {
+        SafetensorsLoader sidecar_loader;
+        SafetensorsLoader* mtp_src = &loader;
+        if (!mtp_model_path.empty()) {
+            namespace fs = std::filesystem;
+            if (!fs::exists(mtp_model_path)) {
+                throw std::runtime_error("MTP sidecar path does not exist: " + mtp_model_path);
+            }
+            if (fs::is_directory(mtp_model_path)) {
+                sidecar_loader.open_directory(mtp_model_path);
+            } else {
+                sidecar_loader.open_files({mtp_model_path});
+            }
+            if (!sidecar_loader.has_tensor("mtp.fc_hidden.trellis")) {
+                throw std::runtime_error("MTP sidecar missing required EXL3 tensor 'mtp.fc_hidden.trellis': " + mtp_model_path);
+            }
+            mtp_src = &sidecar_loader;
+            mtp_from_sidecar = true;
+        }
+        if (mtp_src->has_tensor("mtp.fc_hidden.trellis")) {
+            mtp.pre_fc_norm_hidden_p1 = load_norm_f32(*mtp_src, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
+            mtp.pre_fc_norm_embed_p1  = load_norm_f32(*mtp_src, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
+            mtp.fc_hidden    = load_exl3_linear(*mtp_src, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+            mtp.fc_embedding = load_exl3_linear(*mtp_src, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+            mtp.layer0.layer_idx = 0;
+            mtp.layer0.is_qsa = true;
+            mtp.layer0.attn_hc = load_gated_residual(*mtp_src, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
+            mtp.layer0.mlp_hc  = load_gated_residual(*mtp_src, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
+            load_qsa_block(*mtp_src, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
+            load_moe_block(*mtp_src, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
+            mtp.final_mixer = load_gated_residual(*mtp_src, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
+            mtp.loaded = true;
+        }
     }
     if (d_hc_stage != nullptr) {
         (void)cudaFree(d_hc_stage);
@@ -420,7 +443,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
                  "[Weights] Loaded Qwen4-35B-A3B (mtp=%s) into static GPU arena: %.2f MiB in %.2fs\n",
-                 mtp.loaded ? "ON" : "OFF",
+                 mtp.loaded ? (mtp_from_sidecar ? "ON[sidecar]" : "ON[bundled]") : "OFF",
                  double(total_gpu_weight_bytes) / (1024.0 * 1024.0), secs);
 }
 

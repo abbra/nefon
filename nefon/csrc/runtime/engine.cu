@@ -929,7 +929,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         host_dma_.embed_table_ptr(), 0));
 
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
-    weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_);
+    weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_, cfg_.mtp_model_path);
 
     // 3a. Optional PEFT LoRA adapter (QSA + Shared-Expert FP16)
     if (!cfg_.lora_dir.empty()) {
@@ -962,10 +962,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
     has_photon_gdn_anchor_ = false;
 
-    // 4. Allocate Dual-Slot Recurrent States (Arena Partition 4: ~124 MiB) + optional M2 MTP KV (18 MiB)
+    // 4. Allocate Dual-Slot Recurrent States (Arena Partition 4: ~124 MiB) + optional MTP KV (~7.8-18 MiB)
     state_.alloc(arena_);
     if (weights_.mtp.loaded) {
-        init_mtp_kv_cache(mtp_kv_, arena_, 16384);
+        init_mtp_kv_cache(mtp_kv_, arena_, 16384, mtp_kvarn_env_mode());
     }
 
     // 4b. Continuous Batching Extra Slots (123.1 MiB each for slots 1..max_batch_slots_-1)
@@ -4037,6 +4037,16 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         if (restored <= 0) reset_state();
     } else {
         reset_state();
+    }
+    // Issue #33 PrefixRing / post-guest MTP Catch-Up: align MTP KV logical position to
+    // `restored` in sliding-ring mode (unpopulated prefix slots stay -1 and are skipped by
+    // qsa_ring_slot_valid) so the new turn's suffix populates MTP KV at exact RoPE positions
+    // [restored .. M-1] with 0 ms extra prefill overhead!
+    if (restored > 0 && weights_.mtp.loaded && mtp_catchup_enabled() &&
+        mtp_kv_.ring_enabled() && mtp_kv_.seq_len == 0) {
+        mtp_kv_.seq_len = restored;
+        mtp_kv_.ring_wrapped_flag = 1;
+        HF_CUDA_CHECK(cudaMemsetAsync(mtp_kv_.idx_raw, 0, 4 * 128 * sizeof(half), stream_compute_));
     }
     if (restored == 0 && tenant_salt.is_zero()) {
         seed_live_cursor(Hash128{}, 0, nullptr, 0);

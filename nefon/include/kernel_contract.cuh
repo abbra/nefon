@@ -790,8 +790,12 @@ void launch_commit_qsa_indexer_state(
     cudaStream_t stream
 );
 
-// Temporary Milestone 2 Built-In MTP Drafter Helpers (unloaded in Milestone 3 for DFly2)
-void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens);
+// Built-in / Sidecar EXL3 MTP Drafter Helpers (Issue #33)
+bool mtp_catchup_enabled();
+kvarn::KVarNMode mtp_kvarn_env_mode();
+int test_mtp_ring_catchup_gpu_parity();
+void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens,
+                       kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF);
 void launch_mtp_single_step(
     const float* d_in_streams,
     int64_t token_id,

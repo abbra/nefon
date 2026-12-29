@@ -94,7 +94,8 @@ struct ModelConfig {
 struct EngineRuntimeConfig {
     int device_id = 0;
     size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~448 MiB driver headroom on 3090)
-    bool load_mtp = false;               // Milestone 2 temporary 432 MiB built-in MTP shard
+    bool load_mtp = false;               // Milestone 2 432 MiB EXL3 MTP drafter (bundled or --mtp-model sidecar)
+    std::string mtp_model_path;          // Optional standalone EXL3 MTP sidecar .safetensors file or dir (--mtp-model)
     bool load_dfly2 = false;             // Milestone 3 130 MiB DFly2 Cross-QSA drafter
     bool ngram_draft = true;             // prompt-lookup (n-gram) speculative drafting; off = bit-reproducible greedy
     std::string dfly2_path;              // Path to quantized .hfd file

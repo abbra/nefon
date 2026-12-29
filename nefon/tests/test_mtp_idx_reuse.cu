@@ -464,7 +464,8 @@ int main() {
                 /*d_past_len=*/nullptr, /*force_sparse_graph=*/false, cublas,
                 /*speculative_verify=*/false, /*photon=*/nullptr, /*tier2=*/nullptr,
                 /*d_branch_b_idx=*/nullptr, /*batch_desc=*/nullptr,
-                /*kv_base_offset=*/0, /*idx_raw_override=*/nullptr, mode);
+                /*kv_base_offset=*/0, /*idx_raw_override=*/nullptr,
+                /*hoist_wht_override=*/-1, /*kv_slot_id=*/0, mode);
             HF_CUDA_CHECK(cudaStreamSynchronize(stream));
             return read_f32(d_out, kHidden);
         };

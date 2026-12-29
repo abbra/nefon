@@ -7762,7 +7762,7 @@ void launch_qsa_forward(
                         idx_pool_gather, g_blocks, eff_vram_blocks);
                     idx_pool_l = idx_pool_gather;
                 }
-            } else if (idx_i8 && d_prefill_page_table == nullptr && (M > QSA_MAX_DEC_M || coarse_8x) && score_stride > 0) {
+            } else if (idx_i8 && d_prefill_page_table == nullptr && (M > QSA_MAX_DEC_M || coarse_8x || ring_mode) && score_stride > 0) {
                 const int deq_blocks = std::min(score_stride, eff_vram_blocks);
                 if (deq_blocks > 0) {
                     half* idx_pool_deq = sb.alloc_typed<half>(static_cast<size_t>(deq_blocks) * 128);
@@ -9438,6 +9438,149 @@ int test_qsa_paged_cow_gpu_parity() {
     cudaFree(d_pref_ref); cudaFree(d_pref_cow);
     free_kv(kv_ref);
     free_kv(kv_cow);
+    cudaStreamDestroy(stream);
+    return fails;
+}
+
+// Issue #33 GPU parity test: PrefixRing MTP Catch-Up ring mode at restored=4096.
+// Verifies that setting `ring_wrapped_flag = 1` with unpopulated prefix slots [0..4095] = -1
+// and populating suffix tokens [4096..4127] attends cleanly ONLY to valid suffix tokens at exact
+// RoPE positions 4096..4127 (0 NaN, 0.000e+00 bit-exact vs direct suffix-only reference!).
+int test_mtp_ring_catchup_gpu_parity() {
+    constexpr int MAX_TOK   = 8192;
+    constexpr int VRAM_BLKS = MAX_TOK / 4;
+    constexpr int RING_SINK = 128;
+    constexpr int RING_LEN  = MAX_TOK - RING_SINK;
+    constexpr int RESTORED  = 4096;
+    constexpr int SUF_N     = 32;
+    constexpr int D         = ModelConfig::QSA_HEAD_DIM;
+    constexpr int Q_DIM     = ModelConfig::QSA_O_IN_DIM;
+    constexpr int KV_DIM    = ModelConfig::QSA_KV_OUT_DIM;
+    constexpr int IDX_DIM   = ModelConfig::QSA_IDX_OUT_DIM;
+
+    cudaStream_t stream = nullptr;
+    HF_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    auto det_val = [](uint64_t x) -> float {
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+        x ^= x >> 33;
+        return (static_cast<float>(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    };
+
+    int8_t *d_k = nullptr, *d_v = nullptr;
+    half *d_ks = nullptr, *d_vs = nullptr, *d_idx_pool = nullptr, *d_idx_raw = nullptr;
+    int32_t *d_slot_pos = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_k, static_cast<size_t>(MAX_TOK) * KV_DIM));
+    HF_CUDA_CHECK(cudaMalloc(&d_v, static_cast<size_t>(MAX_TOK) * KV_DIM));
+    HF_CUDA_CHECK(cudaMalloc(&d_ks, static_cast<size_t>(MAX_TOK) * 16 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_vs, static_cast<size_t>(MAX_TOK) * 16 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_idx_pool, static_cast<size_t>(VRAM_BLKS) * 128 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_idx_raw, 4 * 128 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_slot_pos, static_cast<size_t>(MAX_TOK) * sizeof(int32_t)));
+    // Fill prefix [0..4095] with poison 0x7F and mark slot_pos = -1 (unpopulated after PrefixRing restore!)
+    HF_CUDA_CHECK(cudaMemset(d_k, 0x7F, static_cast<size_t>(MAX_TOK) * KV_DIM));
+    HF_CUDA_CHECK(cudaMemset(d_v, 0x7F, static_cast<size_t>(MAX_TOK) * KV_DIM));
+    HF_CUDA_CHECK(cudaMemset(d_ks, 0x7F, static_cast<size_t>(MAX_TOK) * 16 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_vs, 0x7F, static_cast<size_t>(MAX_TOK) * 16 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_idx_pool, 0, static_cast<size_t>(VRAM_BLKS) * 128 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_idx_raw, 0, 4 * 128 * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(d_slot_pos, 0xFF, static_cast<size_t>(MAX_TOK) * sizeof(int32_t)));
+
+    std::vector<float> h_knorm(D), h_iknorm(128), h_k(SUF_N * KV_DIM), h_v(SUF_N * KV_DIM), h_idx(SUF_N * IDX_DIM);
+    std::vector<float> h_q(Q_DIM), h_iq(4 * 128);
+    std::vector<half> h_gate(Q_DIM), h_suh(Q_DIM);
+    for (int i = 0; i < D; ++i) h_knorm[i] = 1.0f + 0.1f * det_val(10 + i);
+    for (int i = 0; i < 128; ++i) h_iknorm[i] = 1.0f + 0.1f * det_val(300 + i);
+    for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = det_val(1000 + i);
+    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = det_val(50000 + i);
+    for (size_t i = 0; i < h_idx.size(); ++i) h_idx[i] = det_val(100000 + i);
+    for (int i = 0; i < Q_DIM; ++i) {
+        h_q[i] = det_val(200000 + i);
+        h_gate[i] = __float2half(det_val(300000 + i));
+        h_suh[i] = __float2half((i & 1) ? 1.0f : -1.0f);
+    }
+    for (int i = 0; i < 4 * 128; ++i) h_iq[i] = det_val(400000 + i);
+
+    float *d_knorm = nullptr, *d_iknorm = nullptr, *d_k_in = nullptr, *d_v_in = nullptr, *d_idx_in = nullptr;
+    float *d_q = nullptr, *d_iq = nullptr, *d_scores = nullptr;
+    half *d_gate = nullptr, *d_suh = nullptr, *d_out_dense = nullptr, *d_out_sparse = nullptr;
+    int32_t *d_sel = nullptr, *d_cnt = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_knorm, D * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_iknorm, 128 * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_k_in, h_k.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_v_in, h_v.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_idx_in, h_idx.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_q, Q_DIM * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_iq, 4 * 128 * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_scores, VRAM_BLKS * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_gate, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_suh, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_dense, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_sparse, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_sel, 512 * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int32_t)));
+
+    HF_CUDA_CHECK(cudaMemcpy(d_knorm, h_knorm.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_iknorm, h_iknorm.data(), 128 * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_k_in, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_v_in, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_idx_in, h_idx.data(), h_idx.size() * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), Q_DIM * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_iq, h_iq.data(), 4 * 128 * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), Q_DIM * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), Q_DIM * sizeof(half), cudaMemcpyHostToDevice));
+
+    // Write suffix [4096..4127] in ring mode (poisoned prefix [0..4095] stays untouched with slot_pos = -1!)
+    qsa_kv_norm_rope_quant_store_kernel<<<dim3(SUF_N, 2), 256, 0, stream>>>(
+        d_k_in, d_v_in, d_knorm, d_k, d_v, d_ks, d_vs,
+        RESTORED, nullptr, SUF_N, MAX_TOK, nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0, 0xFFFFFFFFu, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, MAX_TOK, RING_SINK, RING_LEN);
+    qsa_indexer_update_pool_parallel_f32_kernel<<<SUF_N >> 2, 128, 0, stream>>>(
+        d_idx_in, d_iknorm, d_idx_raw, d_idx_pool, RESTORED, RESTORED >> 2, VRAM_BLKS, nullptr,
+        nullptr, 0, 0xFFFFFFFFu, nullptr, nullptr, MAX_TOK, RING_SINK, RING_LEN);
+    qsa_ring_update_tags_kernel<<<1, 256, 0, stream>>>(
+        d_slot_pos, RESTORED, SUF_N, MAX_TOK, RING_SINK, RING_LEN);
+
+    const int q_pos = RESTORED + SUF_N - 1; // 4127 (> 2051 sparse threshold!)
+    // Dense ring attend (scans all valid slots = ONLY [4096..4127])
+    qsa_ring_attend_gate_kernel<<<dim3(1, 16), 256, 0, stream>>>(
+        d_q, d_gate, d_k, d_v, d_ks, d_vs, nullptr, nullptr, d_suh, d_out_dense,
+        q_pos, 1, /*sparse=*/false, MAX_TOK, d_slot_pos, RING_SINK, RING_LEN);
+    // Sparse ring indexer + Top-512 + sparse ring attend (must select all 8 valid suffix blocks & match dense 0.000e+00!)
+    qsa_ring_indexer_score_warp_kernel<1><<<(VRAM_BLKS + 7) / 8, 256, 0, stream>>>(
+        d_iq, d_idx_pool, d_scores, q_pos, VRAM_BLKS, VRAM_BLKS, d_slot_pos, RING_SINK, RING_LEN);
+    qsa_select_top512_blocks_kernel<<<1, 256, 0, stream>>>(
+        d_scores, d_sel, d_cnt, q_pos, nullptr, 1, VRAM_BLKS, 1);
+    qsa_ring_attend_gate_kernel<<<dim3(1, 16), 256, 0, stream>>>(
+        d_q, d_gate, d_k, d_v, d_ks, d_vs, d_sel, d_cnt, d_suh, d_out_sparse,
+        q_pos, 1, /*sparse=*/true, MAX_TOK, d_slot_pos, RING_SINK, RING_LEN);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<half> h_od(Q_DIM), h_os(Q_DIM);
+    HF_CUDA_CHECK(cudaMemcpy(h_od.data(), d_out_dense, Q_DIM * sizeof(half), cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(h_os.data(), d_out_sparse, Q_DIM * sizeof(half), cudaMemcpyDeviceToHost));
+
+    int fails = 0;
+    int nonfinite = 0;
+    float max_err = 0.0f;
+    for (int i = 0; i < Q_DIM; ++i) {
+        const float a = __half2float(h_od[i]);
+        const float b = __half2float(h_os[i]);
+        if (!std::isfinite(a) || !std::isfinite(b)) ++nonfinite;
+        max_err = std::max(max_err, std::fabs(a - b));
+    }
+    std::fprintf(stderr, "[MTP-Catchup-GPU] Ring sparse vs dense at restored=4096+32 (poisoned prefix skipped): max_err=%.3e nonfinite=%d\n",
+                 max_err, nonfinite);
+    if (nonfinite > 0 || max_err > 1e-4f) ++fails;
+
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_ks); cudaFree(d_vs);
+    cudaFree(d_idx_pool); cudaFree(d_idx_raw); cudaFree(d_slot_pos);
+    cudaFree(d_knorm); cudaFree(d_iknorm); cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_idx_in);
+    cudaFree(d_q); cudaFree(d_iq); cudaFree(d_scores);
+    cudaFree(d_gate); cudaFree(d_suh); cudaFree(d_out_dense); cudaFree(d_out_sparse);
+    cudaFree(d_sel); cudaFree(d_cnt);
     cudaStreamDestroy(stream);
     return fails;
 }

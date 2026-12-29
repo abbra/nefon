@@ -312,22 +312,43 @@ static void launch_mtp_argmax_vocab(
 
 } // namespace
 
-// Allocate a compact 1-layer QSA KV cache for the temporary M2 MTP drafter (16,384 tokens = ~18 MiB)
-void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens) {
+// Allocate a compact 1-layer QSA KV cache for the EXL3 MTP drafter:
+//   - INT8 (default, ~18 MiB @ 16K) with sliding sink+ring (`NEFON_MTP_RING=1`) & PrefixRing catch-up
+//   - Optional KVarN K4V4 (~9.6 MiB) / K4V2 (~7.8 MiB) via `NEFON_MTP_KVARN=k4v4|k4v2`
+void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens,
+                       kvarn::KVarNMode kv_mode) {
     const int pages = (max_tokens + QsaPagedKvCache::PAGE_SIZE - 1) / QsaPagedKvCache::PAGE_SIZE;
+    mtp_kv = {};
     mtp_kv.num_pages = pages;
     mtp_kv.max_tokens = pages * QsaPagedKvCache::PAGE_SIZE;
     mtp_kv.seq_len = 0;
+    mtp_kv.kvarn_mode = kv_mode;
 
     // 1 single QSA layer (qsa_ord = 0)
-    const size_t kv_elem  = static_cast<size_t>(mtp_kv.max_tokens) * 2 * 256;
-    const size_t sc_elem  = static_cast<size_t>(mtp_kv.max_tokens) * 2 * 8;
     const size_t idx_elem = static_cast<size_t>(pages) * QsaPagedKvCache::BLOCKS_PAGE * 128;
 
-    mtp_kv.k_int8         = arena.alloc_typed<int8_t>(kv_elem, "mtp_kv_k");
-    mtp_kv.v_int8         = arena.alloc_typed<int8_t>(kv_elem, "mtp_kv_v");
-    mtp_kv.k_scale        = arena.alloc_typed<half>(sc_elem, "mtp_kv_ks");
-    mtp_kv.v_scale        = arena.alloc_typed<half>(sc_elem, "mtp_kv_vs");
+    if (kv_mode != kvarn::KVarNMode::OFF) {
+        const int v_bits = (kv_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+        const kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(QsaPagedKvCache::HEAD_DIM, 4, v_bits);
+        mtp_kv.kvarn_num_tiles  = pages * 2;
+        mtp_kv.kvarn_tile_bytes = L.tile_bytes;
+        mtp_kv.kvarn_max_slots  = 1;
+        mtp_kv.kvarn_tiles      = arena.alloc_typed<uint8_t>(
+            static_cast<size_t>(mtp_kv.kvarn_num_tiles) * 2ULL * static_cast<size_t>(L.tile_bytes),
+            "mtp_kv_kvarn_tiles");
+        mtp_kv.k_kvarn_sink     = arena.alloc_typed<half>(128ULL * 2ULL * 256ULL, "mtp_kv_k_sink");
+        mtp_kv.v_kvarn_sink     = arena.alloc_typed<half>(128ULL * 2ULL * 256ULL, "mtp_kv_v_sink");
+        mtp_kv.k_kvarn_tail     = arena.alloc_typed<half>(256ULL * 2ULL * 256ULL, "mtp_kv_k_tail");
+        mtp_kv.v_kvarn_tail     = arena.alloc_typed<half>(256ULL * 2ULL * 256ULL, "mtp_kv_v_tail");
+        mtp_kv.kvarn_rot_scratch = arena.alloc_typed<float>(16ULL * 2ULL * 128ULL * 256ULL, "mtp_kv_kvarn_rot");
+    } else {
+        const size_t kv_elem  = static_cast<size_t>(mtp_kv.max_tokens) * 2 * 256;
+        const size_t sc_elem  = static_cast<size_t>(mtp_kv.max_tokens) * 2 * 8;
+        mtp_kv.k_int8         = arena.alloc_typed<int8_t>(kv_elem, "mtp_kv_k");
+        mtp_kv.v_int8         = arena.alloc_typed<int8_t>(kv_elem, "mtp_kv_v");
+        mtp_kv.k_scale        = arena.alloc_typed<half>(sc_elem, "mtp_kv_ks");
+        mtp_kv.v_scale        = arena.alloc_typed<half>(sc_elem, "mtp_kv_vs");
+    }
     if (qsa_idx_int8_enabled()) {
         mtp_kv.idx_pool_i8       = arena.alloc_typed<int8_t>(idx_elem, "mtp_kv_idx_i8");
         mtp_kv.idx_pool_i8_scale = arena.alloc_typed<half>(static_cast<size_t>(pages) * QsaPagedKvCache::BLOCKS_PAGE, "mtp_kv_idx_i8s");
@@ -344,11 +365,13 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     HF_CUDA_CHECK(cudaMemset(mtp_kv.idx_reuse_cnt, 0, sizeof(int32_t)));
     mtp_kv.idx_reuse_base_pos = -1;
     mtp_kv.idx_reuse_num_blks = 0;
-    // Windowed-MTP sliding sink+ring inside the same persistent allocation.
+    // Windowed-MTP sliding sink+ring inside the same persistent allocation (INT8 mode).
     // NEFON_MTP_RING=0 restores the strict linear baseline with no wrapping.
-    bool ring_on = true;
-    if (const char* s = std::getenv("NEFON_MTP_RING")) {
-        if (*s) ring_on = (std::atoi(s) != 0);
+    bool ring_on = (kv_mode == kvarn::KVarNMode::OFF);
+    if (ring_on) {
+        if (const char* s = std::getenv("NEFON_MTP_RING")) {
+            if (*s) ring_on = (std::atoi(s) != 0);
+        }
     }
     mtp_kv.ring_wrapped_flag = 0;
     mtp_kv.slot_logical_pos = nullptr;
@@ -443,7 +466,7 @@ void launch_mtp_single_step(
         d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, mtp_pos, d_sub_y, work, 1, stream,
         /*d_past_len=*/nullptr, /*force_sparse_graph=*/false, /*cublas=*/nullptr, /*speculative_verify=*/false,
         /*photon=*/nullptr, /*tier2=*/nullptr, /*d_branch_b_idx=*/nullptr, /*batch_desc=*/nullptr,
-        /*kv_base_offset=*/0, /*idx_raw_override=*/nullptr, idx_reuse_mode);
+        /*kv_base_offset=*/0, /*idx_raw_override=*/nullptr, /*hoist_wht_override=*/-1, /*kv_slot_id=*/0, idx_reuse_mode);
     launch_gated_residual_mix(
         d_out_streams, l0.mlp_hc, d_sub_y, d_post_a, d_mixed, d_post_b, work, cublas, 1, stream);
     launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
@@ -527,7 +550,7 @@ void launch_mtp_single_step_graphable(
         /*d_past_len=*/d_mtp_pos, /*force_sparse_graph=*/force_sparse_graph, /*cublas=*/nullptr,
         /*speculative_verify=*/false, /*photon=*/nullptr, /*tier2=*/nullptr,
         /*d_branch_b_idx=*/nullptr, /*batch_desc=*/nullptr, /*kv_base_offset=*/0,
-        /*idx_raw_override=*/nullptr, /*idx_reuse_mode=*/0);
+        /*idx_raw_override=*/nullptr, /*hoist_wht_override=*/-1, /*kv_slot_id=*/0, /*idx_reuse_mode=*/0);
     if (mtp_kv.slot_logical_pos != nullptr) {
         mtp_ring_tag_slot_kernel<<<1, 1, 0, stream>>>(
             mtp_kv.slot_logical_pos, d_mtp_pos, mtp_kv.max_tokens);
@@ -682,6 +705,22 @@ bool mtp_graph_enabled() {
         return s ? (std::atoi(s) != 0) : true;
     }();
     return enabled;
+}
+
+bool mtp_catchup_enabled() {
+    const char* s = std::getenv("NEFON_MTP_CATCHUP");
+    if (!s || !*s) return true;
+    return std::atoi(s) != 0;
+}
+
+kvarn::KVarNMode mtp_kvarn_env_mode() {
+    const char* s = std::getenv("NEFON_MTP_KVARN");
+    if (!s || !*s) return kvarn::KVarNMode::OFF;
+    std::string v(s);
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (v == "k4v2" || v == "kvarn-k4v2") return kvarn::KVarNMode::K4V2;
+    if (v == "k4v4" || v == "kvarn-k4v4" || v == "1") return kvarn::KVarNMode::K4V4;
+    return kvarn::KVarNMode::OFF;
 }
 
 } // namespace hf

@@ -203,7 +203,8 @@ struct Qwen4ModelWeights {
               StaticGpuArena& arena,
               HostHugePageDma& host_dma,
               bool load_mtp = false,
-              cudaStream_t stream = nullptr);
+              cudaStream_t stream = nullptr,
+              const std::string& mtp_model_path = "");
 
     // Load optional PEFT LoRA adapter (QSA + Shared-Expert; adapter_config.json + adapter_model.safetensors) into `arena`.
     void load_peft_lora(const std::string& lora_dir,
