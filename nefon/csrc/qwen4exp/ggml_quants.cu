@@ -2853,21 +2853,27 @@ void ggml_gemm_small_m_kernel(
     for (int g = lane; g < ng; g += 16) {
         const int xoff = g << 5;
         dequant_group32<TYPE>(w_row, g, w);
-        for (int m = 0; m < M; ++m) {
-            if constexpr (sizeof(X_T) == 4) {
-                acc[m] += dot32_w_x_f4(w, X + size_t(m) * size_t(K) + xoff);
-            } else {
-                acc[m] += dot32_w_x_bf16(w, X + size_t(m) * size_t(K) + xoff);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                if constexpr (sizeof(X_T) == 4) {
+                    acc[m] += dot32_w_x_f4(w, X + size_t(m) * size_t(K) + xoff);
+                } else {
+                    acc[m] += dot32_w_x_bf16(w, X + size_t(m) * size_t(K) + xoff);
+                }
             }
         }
     }
-    for (int m = 0; m < M; ++m) {
-        float a = acc[m];
-        a += __shfl_down_sync(0xFFFFFFFFu, a, 8);
-        a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
-        a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
-        a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
-        if (lane == 0) Y[size_t(m) * size_t(N) + size_t(row)] = a;
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float a = acc[m];
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 8);
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
+            a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
+            if (lane == 0) Y[size_t(m) * size_t(N) + size_t(row)] = a;
+        }
     }
 }
 
@@ -2891,22 +2897,28 @@ void ggml_gemm_small_m_splitk_kernel(
     for (int g = tid; g < ng; g += 128) {
         const int xoff = g << 5;
         dequant_group32<TYPE>(w_row, g, w);
-        for (int m = 0; m < M; ++m) {
-            if constexpr (sizeof(X_T) == 4) {
-                acc[m] += dot32_w_x_f4(w, X + size_t(m) * size_t(K) + xoff);
-            } else {
-                acc[m] += dot32_w_x_bf16(w, X + size_t(m) * size_t(K) + xoff);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                if constexpr (sizeof(X_T) == 4) {
+                    acc[m] += dot32_w_x_f4(w, X + size_t(m) * size_t(K) + xoff);
+                } else {
+                    acc[m] += dot32_w_x_bf16(w, X + size_t(m) * size_t(K) + xoff);
+                }
             }
         }
     }
     __shared__ float s_w[4][MAX_M];
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    for (int m = 0; m < M; ++m) {
-        float a = acc[m];
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
-        if (lane == 0) s_w[warp][m] = a;
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float a = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            if (lane == 0) s_w[warp][m] = a;
+        }
     }
     __syncthreads();
     if (tid < M) {
@@ -2930,7 +2942,15 @@ void launch_gemm_small_m_impl(const void* W, const float* X, float* Y, int M, in
         }
     }
     const size_t rb = row_bytes(TYPE, K);
-    if (M <= 8) {
+    if (M <= 4) {
+        if (N <= 512 && K >= 1024) {
+            ggml_gemm_small_m_splitk_kernel<TYPE, float, 4><<<N, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(W), X, Y, M, N, K, rb);
+        } else {
+            ggml_gemm_small_m_kernel<TYPE, float, 4><<<(N + 7) / 8, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(W), X, Y, M, N, K, rb);
+        }
+    } else if (M <= 8) {
         if (N <= 512 && K >= 1024) {
             ggml_gemm_small_m_splitk_kernel<TYPE, float, 8><<<N, 128, 0, stream>>>(
                 static_cast<const uint8_t*>(W), X, Y, M, N, K, rb);
@@ -2953,7 +2973,15 @@ void launch_gemm_small_m_impl(const void* W, const float* X, float* Y, int M, in
 template <uint32_t TYPE>
 void launch_gemm_small_m_bf16_in_impl(const void* W, const __nv_bfloat16* X, float* Y, int M, int N, int K, cudaStream_t stream) {
     const size_t rb = row_bytes(TYPE, K);
-    if (M <= 8) {
+    if (M <= 4) {
+        if (N <= 512 && K >= 1024) {
+            ggml_gemm_small_m_splitk_kernel<TYPE, __nv_bfloat16, 4><<<N, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(W), X, Y, M, N, K, rb);
+        } else {
+            ggml_gemm_small_m_kernel<TYPE, __nv_bfloat16, 4><<<(N + 7) / 8, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(W), X, Y, M, N, K, rb);
+        }
+    } else if (M <= 8) {
         if (N <= 512 && K >= 1024) {
             ggml_gemm_small_m_splitk_kernel<TYPE, __nv_bfloat16, 8><<<N, 128, 0, stream>>>(
                 static_cast<const uint8_t*>(W), X, Y, M, N, K, rb);
@@ -16634,7 +16662,7 @@ bool launch_ggml_q4k_check_uniform(
 }
 
 #if !defined(__HIP_PLATFORM_AMD__)
-template <bool FUSED_SILU>
+template <bool IS_PAIR, int MAX_M>
 __global__ __launch_bounds__(128)
 void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
     const uint8_t* __restrict__ W0_dev,
@@ -16644,15 +16672,11 @@ void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
     const float* __restrict__ X_sum,
     float* __restrict__ Y0_f32,
     float* __restrict__ Y1_f32,
-    int8_t* __restrict__ out_i8,
-    float* __restrict__ out_scale,
-    float* __restrict__ out_sum,
-    int M, int N, int K, size_t rbytes, bool is_pair)
+    int M, int N, int K, size_t rbytes)
 {
-    __shared__ int8_t s_A[16][256];
-    __shared__ float  s_xs[16][8];
-    __shared__ float  s_xsum[16][8];
-    __shared__ float  s_out[16][32];
+    __shared__ alignas(16) int8_t s_A[MAX_M][256];
+    __shared__ float  s_xs[MAX_M][8];
+    __shared__ float  s_xsum[MAX_M][8];
 
     const int tid  = int(threadIdx.x);
     const int warp = tid >> 5;
@@ -16660,7 +16684,7 @@ void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
     const int n0   = int(blockIdx.x) * 4 + warp;
     const int n_clamped = min(n0, N - 1);
     const uint8_t* w0_ptr = W0_dev + size_t(n_clamped) * rbytes;
-    const uint8_t* w1_ptr = is_pair ? (W1_dev + size_t(n_clamped) * rbytes) : nullptr;
+    const uint8_t* w1_ptr = IS_PAIR ? (W1_dev + size_t(n_clamped) * rbytes) : nullptr;
 
     const int gp = lane >> 3;
     const int k4 = lane & 7;
@@ -16669,23 +16693,33 @@ void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
 
     const int a_r = tid >> 3;
     const int a_g = tid & 7;
-    const int m_clamped = min(a_r, M - 1);
     const int ng_tot = K >> 5;
-    const int8_t* x_row = X_i8 + size_t(m_clamped) * size_t(K);
-    const float* xs_row = X_scale + size_t(m_clamped) * size_t(ng_tot);
-    const float* xsum_row = X_sum + size_t(m_clamped) * size_t(ng_tot);
+    const int m_valid = (a_r < MAX_M && a_r < M);
+    const int8_t* x_row = m_valid ? (X_i8 + size_t(a_r) * size_t(K)) : nullptr;
+    const float* xs_row = m_valid ? (X_scale + size_t(a_r) * size_t(ng_tot)) : nullptr;
+    const float* xsum_row = m_valid ? (X_sum + size_t(a_r) * size_t(ng_tot)) : nullptr;
 
-    float acc0[16] = {}, acc1[16] = {};
+    float acc0[MAX_M];
+    float acc1[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc0[m] = 0.0f;
+    if constexpr (IS_PAIR) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc1[m] = 0.0f;
+    }
+
     const int n_sb = K >> 8;
     for (int sb = 0; sb < n_sb; ++sb) {
-        *reinterpret_cast<uint4*>(&s_A[a_r][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 0);
-        *reinterpret_cast<uint4*>(&s_A[a_r][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 16);
-        s_xs[a_r][a_g] = xs_row[sb * 8 + a_g];
-        s_xsum[a_r][a_g] = xsum_row[sb * 8 + a_g];
+        if (m_valid) {
+            *reinterpret_cast<uint4*>(&s_A[a_r][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 0);
+            *reinterpret_cast<uint4*>(&s_A[a_r][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 16);
+            s_xs[a_r][a_g] = xs_row[sb * 8 + a_g];
+            s_xsum[a_r][a_g] = xsum_row[sb * 8 + a_g];
+        }
         __syncthreads();
 
         if (n0 < N) {
-            auto run_w = [&](const uint8_t* w_ptr, float* acc) {
+            auto run_w = [&](const uint8_t* w_ptr, float (&acc)[MAX_M]) {
                 const uint8_t* blk = w_ptr + size_t(sb) * 144;
                 uint4 hdr = make_uint4(0, 0, 0, 0);
                 if (lane == 0) hdr = *reinterpret_cast<const uint4*>(blk);
@@ -16706,43 +16740,67 @@ void ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel(
                 const int32_t w_lo = int32_t(q & 0x0F0F0F0Fu);
                 const int32_t w_hi = int32_t((q >> 4) & 0x0F0F0F0Fu);
                 const int g0 = gp * 2 + 0, g1 = gp * 2 + 1;
-                for (int m = 0; m < M; ++m) {
-                    const int32_t a_lo = *reinterpret_cast<const int32_t*>(&s_A[m][off_lo]);
-                    const int32_t a_hi = *reinterpret_cast<const int32_t*>(&s_A[m][off_hi]);
-                    const int32_t d0 = __dp4a(w_lo, a_lo, 0);
-                    const int32_t d1 = __dp4a(w_hi, a_hi, 0);
-                    acc[m] += (s_xs[m][g0] * ds0) * float(d0) + (s_xs[m][g1] * ds1) * float(d1);
-                    if (k4 == 0) {
-                        acc[m] -= dm0 * s_xsum[m][g0] + dm1 * s_xsum[m][g1];
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < M) {
+                        const int32_t a_lo = *reinterpret_cast<const int32_t*>(&s_A[m][off_lo]);
+                        const int32_t a_hi = *reinterpret_cast<const int32_t*>(&s_A[m][off_hi]);
+                        const int32_t d0 = __dp4a(w_lo, a_lo, 0);
+                        const int32_t d1 = __dp4a(w_hi, a_hi, 0);
+                        acc[m] += (s_xs[m][g0] * ds0) * float(d0) + (s_xs[m][g1] * ds1) * float(d1);
+                        if (k4 == 0) {
+                            acc[m] -= dm0 * s_xsum[m][g0] + dm1 * s_xsum[m][g1];
+                        }
                     }
                 }
             };
             run_w(w0_ptr, acc0);
-            if (is_pair) run_w(w1_ptr, acc1);
+            if constexpr (IS_PAIR) run_w(w1_ptr, acc1);
         }
         __syncthreads();
     }
 
-    for (int m = 0; m < M; ++m) {
-        float v0 = acc0[m], v1 = is_pair ? acc1[m] : 0.0f;
-        for (int off = 16; off >= 1; off >>= 1) {
-            v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, off);
-            if (is_pair) v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, off);
-        }
-        if (lane == 0 && n0 < N) {
-            if constexpr (FUSED_SILU) {
-                const int local_n = (int(blockIdx.x) & 7) * 4 + warp;
-                s_out[m][local_n] = (v0 / (1.0f + __expf(-v0))) * v1;
-            } else {
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v0 = acc0[m];
+            float v1 = IS_PAIR ? acc1[m] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, off);
+                if constexpr (IS_PAIR) v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, off);
+            }
+            if (lane == 0 && n0 < N) {
                 const size_t off = size_t(m) * size_t(N) + size_t(n0);
                 Y0_f32[off] = v0;
-                if (is_pair) Y1_f32[off] = v1;
+                if constexpr (IS_PAIR) Y1_f32[off] = v1;
             }
         }
     }
-    if constexpr (FUSED_SILU) {
-        (void)out_i8; (void)out_scale; (void)out_sum; (void)s_out;
+}
+
+template <bool IS_PAIR>
+static inline void launch_q4k_dp4a_cuda_dispatch(
+    const void* W0_dev, const void* W1_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32,
+    int M, int N, int K, size_t rb, cudaStream_t stream)
+{
+    dim3 grid((N + 3) / 4);
+    if (M <= 4) {
+        ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel<IS_PAIR, 4><<<grid, 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W0_dev), static_cast<const uint8_t*>(W1_dev),
+            x_i8, x_scale, x_sum, y0_f32, y1_f32, M, N, K, rb);
+    } else if (M <= 8) {
+        ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel<IS_PAIR, 8><<<grid, 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W0_dev), static_cast<const uint8_t*>(W1_dev),
+            x_i8, x_scale, x_sum, y0_f32, y1_f32, M, N, K, rb);
+    } else {
+        ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel<IS_PAIR, 16><<<grid, 128, 0, stream>>>(
+            static_cast<const uint8_t*>(W0_dev), static_cast<const uint8_t*>(W1_dev),
+            x_i8, x_scale, x_sum, y0_f32, y1_f32, M, N, K, rb);
     }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 #endif
 
@@ -16753,11 +16811,7 @@ bool launch_ggml_q4k_linear_q8_in(
     if (M <= 0 || M > 16 || (K & 255) != 0 || (std::getenv("NEFON_NO_Q8IN") != nullptr)) return false;
     const size_t rb = row_bytes(uint32_t(GgmlType::Q4_K), K);
     if (((reinterpret_cast<uintptr_t>(W_dev) & 15u) != 0) || ((rb & 15u) != 0)) return false;
-    dim3 grid((N + 3) / 4);
-    ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel<false><<<grid, 128, 0, stream>>>(
-        static_cast<const uint8_t*>(W_dev), nullptr, x_i8, x_scale, x_sum,
-        y_f32, nullptr, nullptr, nullptr, nullptr, M, N, K, rb, false);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
+    launch_q4k_dp4a_cuda_dispatch<false>(W_dev, nullptr, x_i8, x_scale, x_sum, y_f32, nullptr, M, N, K, rb, stream);
     return true;
 }
 bool launch_ggml_q4k_pair_q8_in(
@@ -16767,11 +16821,7 @@ bool launch_ggml_q4k_pair_q8_in(
     const size_t rb = row_bytes(uint32_t(GgmlType::Q4_K), K);
     if (((reinterpret_cast<uintptr_t>(W0_dev) & 15u) != 0) ||
         ((reinterpret_cast<uintptr_t>(W1_dev) & 15u) != 0) || ((rb & 15u) != 0)) return false;
-    dim3 grid((N + 3) / 4);
-    ggml_linear_q4k_pair_q8in_dp4a_cuda_kernel<false><<<grid, 128, 0, stream>>>(
-        static_cast<const uint8_t*>(W0_dev), static_cast<const uint8_t*>(W1_dev),
-        x_i8, x_scale, x_sum, y0_f32, y1_f32, nullptr, nullptr, nullptr, M, N, K, rb, true);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
+    launch_q4k_dp4a_cuda_dispatch<true>(W0_dev, W1_dev, x_i8, x_scale, x_sum, y0_f32, y1_f32, M, N, K, rb, stream);
     return true;
 }
 bool launch_ggml_q4k_gate_up_silu_q8_in(

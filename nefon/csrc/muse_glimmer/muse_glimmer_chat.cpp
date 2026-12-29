@@ -197,18 +197,20 @@ std::string render_valid_recipients(const nlohmann::json& tools) {
     return out;
 }
 
-int map_reasoning_effort(const std::string& effort) {
-    if (effort == "low") return 8;
-    if (effort == "medium") return 32;
-    if (effort == "high") return 256;
-    return 512; // xhigh (default)
-}
-
 std::string to_lower_ascii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     }
     return s;
+}
+
+int map_reasoning_effort(const std::string& effort) {
+    const std::string e = to_lower_ascii(effort);
+    if (e == "none" || e == "off" || e == "0" || e == "disabled") return 0;
+    if (e == "low") return 8;
+    if (e == "medium") return 32;
+    if (e == "high") return 256;
+    return 512; // xhigh (default)
 }
 
 void build_byte_level_tables(std::string byte_to_utf8[256], std::unordered_map<std::string, uint8_t>& utf8_to_byte) {

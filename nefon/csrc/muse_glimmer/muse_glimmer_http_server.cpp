@@ -364,6 +364,14 @@ uint64_t xorshift64(uint64_t& state) {
     return x;
 }
 
+bool is_no_thinking_effort(const std::string& effort) {
+    std::string e = effort;
+    for (char& c : e) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return (e == "none" || e == "off" || e == "0" || e == "disabled");
+}
+
 std::string resolve_reasoning_effort(const nlohmann::json& j) {
     if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
         return j["reasoning_effort"].get<std::string>();
@@ -374,13 +382,34 @@ std::string resolve_reasoning_effort(const nlohmann::json& j) {
             return kw["reasoning_effort"].get<std::string>();
         }
         if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean() && !kw["enable_thinking"].get<bool>()) {
-            return "low";
+            return "none";
         }
     }
     if (j.contains("enable_thinking") && j["enable_thinking"].is_boolean() && !j["enable_thinking"].get<bool>()) {
-        return "low";
+        return "none";
+    }
+    if (j.contains("thinking") && j["thinking"].is_object() &&
+        j["thinking"].value("type", "") == "disabled") {
+        return "none";
     }
     return "xhigh";
+}
+
+bool resolve_disable_thinking(const nlohmann::json& j, const std::string& effort) {
+    if (j.contains("enable_thinking") && j["enable_thinking"].is_boolean() && !j["enable_thinking"].get<bool>()) {
+        return true;
+    }
+    if (j.contains("chat_template_kwargs") && j["chat_template_kwargs"].is_object()) {
+        const auto& kw = j["chat_template_kwargs"];
+        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean() && !kw["enable_thinking"].get<bool>()) {
+            return true;
+        }
+    }
+    if (j.contains("thinking") && j["thinking"].is_object() &&
+        j["thinking"].value("type", "") == "disabled") {
+        return true;
+    }
+    return is_no_thinking_effort(effort);
 }
 
 std::vector<std::string> parse_stop_sequences(const nlohmann::json& j, const char* key) {
@@ -5022,8 +5051,7 @@ void MuseGlimmerHttpServer::run() {
         parse_gen_params_common(body, params);
         params.stop_sequences = parse_stop_sequences(body, "stop");
 
-        const bool disable_thinking =
-            (body.contains("enable_thinking") && body["enable_thinking"].is_boolean() && !body["enable_thinking"].get<bool>());
+        const bool disable_thinking = resolve_disable_thinking(body, effort);
         std::string prompt_text = format_muse_glimmer_chat_prompt(messages, tools, effort, true);
         prompt_text = apply_response_format_hint(std::move(prompt_text), params);
         if (disable_thinking) {
@@ -5323,7 +5351,11 @@ void MuseGlimmerHttpServer::run() {
         params.top_k = body.value("top_k", 64);
         params.stop_sequences = parse_stop_sequences(body, "stop_sequences");
 
-        const std::string prompt_text = format_muse_glimmer_chat_prompt(oai_msgs, tools, effort, true);
+        const bool disable_thinking = resolve_disable_thinking(body, effort);
+        std::string prompt_text = format_muse_glimmer_chat_prompt(oai_msgs, tools, effort, true);
+        if (disable_thinking) {
+            prompt_text += " to=user<|message|>";
+        }
         std::vector<int64_t> prompt_ids = tok_.encode(prompt_text, true);
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
@@ -5365,7 +5397,10 @@ void MuseGlimmerHttpServer::run() {
             }
             const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
                                           [&req]() { return req.is_connection_closed && req.is_connection_closed(); }, sid, visual_spans);
-            const std::string raw = tok_.decode(gr.gen_ids, false);
+            std::string raw = tok_.decode(gr.gen_ids, false);
+            if (disable_thinking) {
+                raw = " to=user<|message|>" + raw;
+            }
             const auto parsed = parse_muse_glimmer_response(raw);
             if (!parsed.tool_calls.empty()) {
                 total_tool_calls_.fetch_add(parsed.tool_calls.size());
@@ -5417,7 +5452,7 @@ void MuseGlimmerHttpServer::run() {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, rid, model, prompt_ids, visual_spans, params, rng, sid](size_t, httplib::DataSink& sink) mutable {
+            [this, rid, model, prompt_ids, visual_spans, params, rng, sid, disable_thinking](size_t, httplib::DataSink& sink) mutable {
                 const std::string msg_id = "msg_muse_" + std::to_string(rid);
                 // Flush HTTP 200 SSE headers immediately with an SSE comment so clients never stall on prefill
                 static constexpr char kInitComment[] = ": ok\n\n";
@@ -5521,6 +5556,9 @@ void MuseGlimmerHttpServer::run() {
                         };
 
                         MuseGlimmerStreamParser parser(std::move(cbs));
+                        if (disable_thinking) {
+                            parser.feed(" to=user<|message|>");
+                        }
                         auto should_abort = [&]() -> bool {
                             return bridge.aborted.load(std::memory_order_acquire) ||
                                    (svr_ && !svr_->is_running());
@@ -5584,7 +5622,11 @@ void MuseGlimmerHttpServer::run() {
         const nlohmann::json oai_msgs = anthropic_to_oai_messages(body);
         const nlohmann::json tools = body.value("tools", nlohmann::json::array());
         const std::string effort = resolve_reasoning_effort(body);
-        const std::string prompt_text = format_muse_glimmer_chat_prompt(oai_msgs, tools, effort, true);
+        const bool disable_thinking = resolve_disable_thinking(body, effort);
+        std::string prompt_text = format_muse_glimmer_chat_prompt(oai_msgs, tools, effort, true);
+        if (disable_thinking) {
+            prompt_text += " to=user<|message|>";
+        }
         std::vector<int64_t> ids = tok_.encode(prompt_text, true);
         if (tok_.bos_token_id() >= 0 && (ids.empty() || ids[0] != tok_.bos_token_id())) {
             ids.insert(ids.begin(), tok_.bos_token_id());
