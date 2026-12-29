@@ -201,7 +201,7 @@ nefon/                       Active C++20/CUDA/HIP engine (nefon-serve, zero Pyt
     multimodal/              Vision tower & video ingestion
     tokenizer/               Qwen4 tiktoken/PCRE2 tokenizer & chat/tool encoder
     server/                  OpenAI + Anthropic HTTP/SSE server & embedded Web UI
-  tests/                     73 non-model CTest suites on CUDA / 59 on HIP (CPU + GPU parity)
+  tests/                     74 non-model CTest suites on CUDA / 60 on HIP (CPU + GPU parity)
 ROADMAP.md                   Tracked architecture & experiment roadmap (Issues #24-#38)
 CONTRIBUTING.md              PR rules & mandatory quality gates (CTest, KL, Copy-Context, Tool-Call)
 AGENTS.md                    Quick-reference invariants & commands for AI coding agents
