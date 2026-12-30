@@ -30,6 +30,9 @@ public:
     // Returns 7 on success, 0 if not ready.
     int draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7]);
 
+    int32_t last_alt_tok(int idx) const { return (idx >= 0 && idx < 7) ? last_alt_tok_[idx] : -1; }
+    float   last_alt_conf(int idx) const { return (idx >= 0 && idx < 7) ? last_alt_conf_[idx] : 0.0f; }
+
     bool is_ready() const { return ready_; }
 
 private:
@@ -124,6 +127,10 @@ private:
     float* d_tail_l_              = nullptr; // [7]
     int32_t* d_draft_out_         = nullptr; // [7]
     float* d_conf_out_            = nullptr; // [7]
+    int32_t* d_alt_out_           = nullptr; // [7] runner-up token for 2-branch tree verify
+    float* d_alt_conf_out_        = nullptr; // [7] runner-up softmax probability
+    int32_t last_alt_tok_[7]      = {-1, -1, -1, -1, -1, -1, -1};
+    float   last_alt_conf_[7]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     int32_t* d_anchor_tok_        = nullptr; // [1] device scalar for HIP graph
     int32_t* d_anchor_pos_        = nullptr; // [1] device scalar for HIP graph
     cudaGraph_t draft_graph_      = nullptr;

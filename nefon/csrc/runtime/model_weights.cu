@@ -730,10 +730,13 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         (void)cudaFree(d_hc_stage);
     }
 
-    // 5b. Optional NanoSpec sub-vocab INT8 MTP LM-head (NEFON_MTP_NANOSPEC=1; noop when 0)
+    // 5b. Optional NanoSpec sub-vocab INT8 LM-head (NEFON_MTP_NANOSPEC=1 or NEFON_DF2_NANOSPEC=1)
     mtp_nanospec.destroy();
-    if (mtp.loaded && mtp_nanospec_env_enabled()) {
-        build_mtp_nanospec_head(lm_head, mtp_nanospec, stream);
+    const bool df2_nanospec = (std::getenv("NEFON_DF2_NANOSPEC") != nullptr &&
+                               std::atoi(std::getenv("NEFON_DF2_NANOSPEC")) != 0);
+    if ((mtp.loaded && mtp_nanospec_env_enabled()) || df2_nanospec) {
+        const int cap_ov = (df2_nanospec && std::getenv("NEFON_MTP_NANOSPEC_CAP") == nullptr) ? 8192 : 0;
+        build_mtp_nanospec_head(lm_head, mtp_nanospec, stream, cap_ov, /*force_enable=*/df2_nanospec);
     }
 
     total_gpu_weight_bytes = arena.used() - start_off;

@@ -3094,6 +3094,47 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     if (adapt >= 2) {
                         n_draft = adapt;
                         for (int k = 0; k < n_draft; ++k) draft[1 + k] = d7[k];
+                        // Optimal-fork 1-token Branch B inside ONE 16x16x16 BF16 WMMA tile (K <= 9):
+                        static const bool df2_tree_en = []() {
+                            const char* s = std::getenv("NEFON_INK2_TREE");
+                            if (s) return std::atoi(s) != 0;
+                            return (Inkling2Engine::MAX_VERIFY_K >= 9);
+                        }();
+                        if (df2_tree_en && (1 + n_draft) < Inkling2Engine::MAX_VERIFY_K &&
+                            !engine_.slot_is_compacted(0) &&
+                            engine_.kvarn_mode() == kvarn::KVarNMode::OFF &&
+                            engine_.seq_len() + 2 + n_draft <= engine_.max_seq_len()) {
+                            float reach = 1.0f;
+                            float exp_a = 1.0f;
+                            for (int f = 0; f < n_draft; ++f) {
+                                reach *= std::max(0.0f, std::min(1.0f, c7[f]));
+                                exp_a += reach;
+                            }
+                            reach = 1.0f;
+                            float best_gain = 0.0f;
+                            int best_f = -1;
+                            int32_t best_alt = -1;
+                            const int f_lim = std::min(n_draft, 4);
+                            for (int f = 0; f < f_lim; ++f) {
+                                const int32_t alt = dflash2_->last_alt_tok(f);
+                                const float p2 = dflash2_->last_alt_conf(f);
+                                const float gain = reach * p2;
+                                if (alt >= 0 && alt != d7[f] && gain > best_gain) {
+                                    best_gain = gain;
+                                    best_f = f;
+                                    best_alt = alt;
+                                }
+                                reach *= std::max(0.0f, std::min(1.0f, c7[f]));
+                            }
+                            const float cost_a = (is_igpu_ ? 2.00f : 1.72f) + (is_igpu_ ? 0.14f : 0.055f) * float(n_draft);
+                            const float extra_b = (1 + n_draft == 8) ? 0.22f : 0.11f;
+                            if (best_f >= 0 && (exp_a + best_gain) / (cost_a + extra_b) > exp_a / cost_a) {
+                                branch_b_idx = 1 + n_draft;
+                                branch_b_fork = best_f;
+                                branch_b_tok = best_alt;
+                                draft[branch_b_idx] = best_alt;
+                            }
+                        }
                     } else if (ng >= 2) {
                         n_draft = ng;
                     }

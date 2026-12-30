@@ -116,6 +116,9 @@ public:
         int draft_k,
         cudaStream_t stream);
 
+    int32_t* cand_ids_buf() { return d_cand_ids_; }
+    float*   cand_vals_buf() { return d_cand_vals_; }
+
     // Extract top-16 candidates (unless `skip_topk` is true, when already run via graph)
     // and run the exact bilinear CandidateSelector lattice walk to produce `draft_k` (<= 7) draft tokens.
     int select_candidates(

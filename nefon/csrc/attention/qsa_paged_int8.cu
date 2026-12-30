@@ -7242,6 +7242,72 @@ void qsa_idx_reuse_patch_tail_blocks_kernel(
     if (lane == 0) *sel_cnt = s_cnt;
 }
 
+// Broadcast Slot-0's top-512 selected blocks to verify slots 1..M-1 and patch in any newly
+// completed 4-token tail blocks for each slot's logical depth (CUDA/HIP graph capture safe).
+__global__ __launch_bounds__(32)
+void qsa_broadcast_verify_sel_kernel(
+    int32_t* __restrict__ sel_blks,      // [M, 512]
+    int32_t* __restrict__ sel_cnts,      // [M]
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int block_limit,
+    const int32_t* __restrict__ d_branch_b_idx
+) {
+    constexpr int KMAX = ModelConfig::QSA_IDX_TOPK_BLOCKS; // 512
+    const int m = blockIdx.x + 1;
+    const int lane = threadIdx.x;
+    const int base_pos = (d_past_len != nullptr) ? __ldg(d_past_len) : past_len;
+
+    int ld = m;
+    if (d_branch_b_idx != nullptr) {
+        const int bb_spec = __ldg(d_branch_b_idx);
+        const int bb = bb_spec & 0xFF;
+        const int fd = (bb_spec >> 8) & 0xFF;
+        if (bb > 0 && m >= bb) ld = fd + 1 + (m - bb);
+    }
+
+    __shared__ int32_t s_blks[KMAX];
+    __shared__ int32_t s_cnt;
+    int n0 = __ldg(sel_cnts);
+    n0 = (n0 < 0) ? 0 : ((n0 > KMAX) ? KMAX : n0);
+    for (int i = lane; i < KMAX; i += 32) {
+        s_blks[i] = (i < n0) ? __ldg(sel_blks + i) : 0;
+    }
+    if (lane == 0) s_cnt = n0;
+    __syncthreads();
+
+    if (lane == 0) {
+        int n = s_cnt;
+        const int first_lb = (base_pos > 0) ? (base_pos >> 2) : 0;
+        const int last_lb  = ((base_pos + ld + 1) >> 2) - 1;
+        int replace_pos = n0 - 1;
+        for (int lb = first_lb; lb <= last_lb; ++lb) {
+            if (lb < 0 || (block_limit > 0 && lb >= block_limit)) continue;
+            bool found = false;
+            for (int i = 0; i < n; ++i) {
+                if (s_blks[i] == lb) { found = true; break; }
+            }
+            if (found) continue;
+            if (n < KMAX) {
+                s_blks[n++] = lb;
+            } else {
+                while (replace_pos >= 0) {
+                    const int32_t cand = s_blks[replace_pos];
+                    if (cand < first_lb || cand > last_lb) break;
+                    --replace_pos;
+                }
+                if (replace_pos >= 0) s_blks[replace_pos--] = lb;
+            }
+        }
+        s_cnt = n;
+    }
+    __syncthreads();
+
+    int32_t* dst = sel_blks + static_cast<size_t>(m) * KMAX;
+    for (int i = lane; i < KMAX; i += 32) dst[i] = s_blks[i];
+    if (lane == 0) sel_cnts[m] = s_cnt;
+}
+
 void launch_qsa_idx_reuse_patch_tail_blocks(
     const int32_t* snap_blks,
     const int32_t* snap_cnt,
@@ -8093,8 +8159,14 @@ void launch_qsa_forward(
                 }
             }
         } else {
-            auto* scores = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
-            if (M <= 8 && d_prefill_page_table == nullptr) {
+            static const bool verify_idx_reuse_en = (std::getenv("NEFON_NO_VERIFY_IDX_REUSE") == nullptr);
+            const bool use_verify_idx_reuse = verify_idx_reuse_en && speculative_verify &&
+                M >= 2 && M <= 8 && !is_batch && !ring_mode && !coarse_8x &&
+                d_span_starts == nullptr && d_prefill_page_table == nullptr &&
+                (d_past_len != nullptr || past_len >= 16384);
+            const int eff_score_m = use_verify_idx_reuse ? 1 : M;
+            auto* scores = sb.alloc_typed<float>(static_cast<size_t>(eff_score_m) * score_stride);
+            if (eff_score_m <= 8 && d_prefill_page_table == nullptr) {
                 auto launch_warp_score = [&]<int MF>() {
                     if (idx_i8) {
                         const int reg_ctas = (d_past_len != nullptr || past_len >= 8192 || score_stride >= 8192) ? 256 : 128;
@@ -8111,7 +8183,7 @@ void launch_qsa_forward(
                             t2_idx_i8_l, t2_idx_sc_l);
                     }
                 };
-                switch (M) {
+                switch (eff_score_m) {
                     case 1: launch_warp_score.template operator()<1>(); break;
                     case 2: launch_warp_score.template operator()<2>(); break;
                     case 3: launch_warp_score.template operator()<3>(); break;
@@ -8123,14 +8195,14 @@ void launch_qsa_forward(
                 }
             } else {
                 const int score_ctas = (d_past_len != nullptr) ? 256 : std::max(1, (score_stride + 255) / 256);
-                dim3 grid_sc(score_ctas, M);
+                dim3 grid_sc(score_ctas, eff_score_m);
                 if (idx_i8) {
                     qsa_indexer_score_blocks_i8_generic_kernel<<<grid_sc, 256, 0, stream>>>(
-                        idx_q_f32, idx_i8_l, idx_scale_l, scores, past_len, d_past_len, M, score_stride,
+                        idx_q_f32, idx_i8_l, idx_scale_l, scores, past_len, d_past_len, eff_score_m, score_stride,
                         vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l, d_prefill_page_table);
                 } else {
                     qsa_indexer_score_blocks_kernel<<<grid_sc, 256, 0, stream>>>(
-                        idx_q_f32, idx_pool_l, scores, past_len, d_past_len, M, score_stride, vram_blocks, t2_idx_l,
+                        idx_q_f32, idx_pool_l, scores, past_len, d_past_len, eff_score_m, score_stride, vram_blocks, t2_idx_l,
                         t2_idx_i8_l, t2_idx_sc_l, d_prefill_page_table);
                 }
             }
@@ -8151,28 +8223,32 @@ void launch_qsa_forward(
             const float eff_scl_dec = v4_mask_dec ? 1.0f : diag_scl_dec;
             static const bool v4_lazy_track = (std::getenv("HF_PHOTON_V4_LAZY_TRACK") != nullptr && std::atoi(std::getenv("HF_PHOTON_V4_LAZY_TRACK")) != 0);
             if (v4_mask_dec && v4_lazy_track && kv.d_exact_blk_mask != nullptr && kv.d_unexact_blk_hits != nullptr && kv.d_lazy_max_blk != nullptr) {
-                qsa_v4_track_unexact_hits_kernel<<<M, 256, 0, stream>>>(
-                    scores, M, score_stride, kv.d_exact_blk_mask, kv.d_unexact_blk_hits, kv.d_lazy_max_blk);
+                qsa_v4_track_unexact_hits_kernel<<<eff_score_m, 256, 0, stream>>>(
+                    scores, eff_score_m, score_stride, kv.d_exact_blk_mask, kv.d_unexact_blk_hits, kv.d_lazy_max_blk);
             }
             if ((eff_pen_dec != 0.0f || eff_scl_dec != 1.0f) &&
                 kv.d_exact_blk_mask != nullptr && kv.d_lazy_max_blk != nullptr) {
-                dim3 gp((score_stride + 255) / 256, M);
+                dim3 gp((score_stride + 255) / 256, eff_score_m);
                 qsa_diag_penalize_unexact_kernel<<<gp, 256, 0, stream>>>(
-                    scores, M, score_stride, kv.d_exact_blk_mask, kv.d_lazy_max_blk,
+                    scores, eff_score_m, score_stride, kv.d_exact_blk_mask, kv.d_lazy_max_blk,
                     eff_pen_dec, eff_scl_dec);
             }
             static const bool diag_hard_mask_d = (std::getenv("HF_DIAG_HARD_MASK") != nullptr);
             const auto& scfg_d = qsa_spinor_env_cfg();
             const bool prefill_full_k = (M > QSA_MAX_DEC_M && d_past_len == nullptr);
-            qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
-                scores, sel_blks, sel_cnts, past_len, d_past_len, M, score_stride, 1,
+            qsa_select_top512_blocks_kernel<<<eff_score_m, 256, 0, stream>>>(
+                scores, sel_blks, sel_cnts, past_len, d_past_len, eff_score_m, score_stride, 1,
                 nullptr, 0, 0, nullptr, 0,
                 kv.d_exact_blk_mask, kv.d_unexact_blk_hits, kv.d_lazy_max_blk, diag_hard_mask_d || v4_mask_dec,
-                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx, nullptr,
+                ModelConfig::QSA_IDX_TOPK_BLOCKS, use_verify_idx_reuse ? nullptr : d_branch_b_idx, nullptr,
                 prefill_full_k ? 0 : scfg_d.enable_adaptive_k, scfg_d.min_k,
                 prefill_full_k ? 0 : scfg_d.enable_wavefront, scfg_d.wavefront_tau,
                 idx_pool_l, vram_blocks, nullptr, nullptr, nullptr, d_prefill_page_table,
                 prefill_full_k ? nullptr : kv.d_blk_sel_hits, kv.max_blocks);
+            if (use_verify_idx_reuse) {
+                qsa_broadcast_verify_sel_kernel<<<M - 1, 32, 0, stream>>>(
+                    sel_blks, sel_cnts, past_len, d_past_len, score_stride, d_branch_b_idx);
+            }
             static const int diag_pf_mode_d = []() {
                 const char* s = std::getenv("HF_DIAG_POST_FILTER");
                 return s ? std::atoi(s) : 0;

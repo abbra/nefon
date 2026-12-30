@@ -7086,6 +7086,9 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
                                   cudaMemcpyDeviceToDevice, stream_compute_));
 
     kv_.seq_len += num_accepted;
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(verify_tokens, num_accepted, stream_compute_);
+    }
     if (dflash2_.loaded()) {
         dflash2_.ingest_taps(past_before, num_accepted, stream_compute_);
     }
@@ -7470,9 +7473,18 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     if (!used_ngram_echo) {
         // 1. Parallel 5-layer Block-8 draft -> 7 hidden states [7, 2048] FP16 in d_mixed_
         dflash2_.forward_block8_hidden(pending_token, kv_.seq_len, d_embed_mapped_, d_mixed_, stream_compute_);
-        // 2. Graph-captured shared target lm_head + topk16 [draft_k, 248320 -> draft_k, 16]
+        // 2. Sub-vocab NanoSpec INT8 LM-head (when enabled via NEFON_DF2_NANOSPEC=1) OR
+        //    graph-captured shared target lm_head + topk16 [draft_k, 248320 -> draft_k, 16]
         bool ran_topk_in_graph = false;
-        if (use_m1_cuda_graph_) {
+        if (weights_.mtp_nanospec.valid()) {
+            weights_.mtp_nanospec.ingest_tokens(&pending_token, 1, stream_compute_);
+            launch_mtp_nanospec_topk16(
+                d_mixed_, weights_.lm_head, weights_.mtp_nanospec,
+                dflash2_.cand_ids_buf(), dflash2_.cand_vals_buf(),
+                d_logits_, reinterpret_cast<float*>(d_work_scratch_),
+                draft_k, stream_compute_);
+            ran_topk_in_graph = true;
+        } else if (use_m1_cuda_graph_) {
             if (graph_df2_head_exec_[draft_k] == nullptr) {
                 cudaGraph_t g = nullptr;
                 HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
