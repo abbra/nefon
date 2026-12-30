@@ -187,16 +187,57 @@ void load_i8_grouped_gpu(const SafetensorsLoader& loader, StaticGpuArena& arena,
     out_scale = d_sc;
 }
 
+// Quantize a 2D FP16/BF16/F32 safetensor to symmetric group-32 Q4 + FP16 scales on GPU (HF_HC_Q4=1).
+void load_q4_g32_gpu(const SafetensorsLoader& loader, StaticGpuArena& arena,
+                     const std::string& key, int rows, int cols,
+                     half* d_stage_f16,
+                     const uint8_t*& out_q4, const half*& out_scale, cudaStream_t stream) {
+    const auto& info = loader.get_info(key);
+    const size_t numel = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    if (info.dtype == "F16") {
+        loader.copy_to_gpu(key, d_stage_f16, numel * sizeof(half), stream);
+    } else {
+        std::vector<half> tmp(numel);
+        const void* raw = loader.raw_ptr(key);
+        if (info.dtype == "BF16") {
+            const uint16_t* p = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < numel; ++i) tmp[i] = __float2half(bf16_bits_to_float(p[i]));
+        } else if (info.dtype == "F32") {
+            const float* p = static_cast<const float*>(raw);
+            for (size_t i = 0; i < numel; ++i) tmp[i] = __float2half(p[i]);
+        } else {
+            throw std::runtime_error("Unsupported dtype '" + info.dtype + "' for Q4 grouped " + key);
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_stage_f16, tmp.data(), numel * sizeof(half), cudaMemcpyHostToDevice, stream));
+    }
+
+    const int num_groups_32 = static_cast<int>(numel / 32);
+    uint8_t* d_q  = arena.alloc_typed<uint8_t>(numel / 2, (key + ".q4").c_str());
+    half*    d_sc = arena.alloc_typed<half>(static_cast<size_t>(num_groups_32), (key + ".q4_scale").c_str());
+    launch_quantize_hc_f16_to_q4_g32(d_stage_f16, d_q, d_sc, num_groups_32, stream);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    out_q4    = d_q;
+    out_scale = d_sc;
+}
+
 GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                          const std::string& prefix, bool has_inject,
                                          half* d_hc_stage_f16, cudaStream_t stream) {
     static const bool use_hc_fp16 = (std::getenv("HF_HC_FP16") != nullptr && std::atoi(std::getenv("HF_HC_FP16")) != 0);
+    static const bool use_hc_q4   = (std::getenv("HF_HC_Q4") != nullptr && std::atoi(std::getenv("HF_HC_Q4")) != 0);
     GatedResidualWeights gr{};
     gr.has_inject = has_inject;
     gr.hc_norm_plus1 = load_f16(loader, arena, prefix + ".hc_norm.weight", 1.0f, stream);
     if (use_hc_fp16 || d_hc_stage_f16 == nullptr) {
         gr.down = load_f16(loader, arena, prefix + ".input_mix_weight_down.weight", 0.0f, stream);
         gr.up   = load_f16(loader, arena, prefix + ".input_mix_weight_up.weight", 0.0f, stream);
+    } else if (use_hc_q4) {
+        load_q4_g32_gpu(loader, arena, prefix + ".input_mix_weight_down.weight",
+                        ModelConfig::HC_RANK, ModelConfig::HC_FLAT_DIM,
+                        d_hc_stage_f16, gr.down_q4, gr.down_q4_scale, stream);
+        load_q4_g32_gpu(loader, arena, prefix + ".input_mix_weight_up.weight",
+                        ModelConfig::HC_FLAT_DIM, ModelConfig::HC_RANK,
+                        d_hc_stage_f16, gr.up_q4, gr.up_q4_scale, stream);
     } else {
         // down [256, 8192]: 4 scales per row (1 per 2048-element stream); up [8192, 256]: 1 scale per 256-elem row.
         load_i8_grouped_gpu(loader, arena, prefix + ".input_mix_weight_down.weight",

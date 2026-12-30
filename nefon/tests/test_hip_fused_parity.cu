@@ -893,6 +893,91 @@ void test_hc_fp8_streams_parity() {
     }
 }
 
+void test_hc_q4_parity() {
+    std::printf("\n=== 6. HC group-32 Q4 parity (M=1, M=6, M=24) ===\n");
+    cudaStream_t stream = nullptr;
+    CublasHandle cublas;
+
+    constexpr int R = ModelConfig::HC_RANK; // 256
+    constexpr size_t W_ELEMS = static_cast<size_t>(R) * kHcFlat; // 2,097,152
+    constexpr int NUM_G32 = static_cast<int>(W_ELEMS / 32);
+
+    std::vector<half> h_norm_p1(kHcFlat), h_down(W_ELEMS), h_up(W_ELEMS), h_inject(4 * kHcFlat);
+    for (size_t i = 0; i < kHcFlat; ++i) {
+        h_norm_p1[i] = __float2half(1.0f + 0.05f * std::sin(static_cast<float>(i) * 0.013f));
+    }
+    for (size_t i = 0; i < W_ELEMS; ++i) {
+        h_down[i] = __float2half(0.06f * std::sin(static_cast<float>(i) * 0.0073f + 0.2f));
+        h_up[i]   = __float2half(0.06f * std::cos(static_cast<float>(i) * 0.0091f - 0.3f));
+    }
+    for (size_t i = 0; i < 4 * kHcFlat; ++i) {
+        h_inject[i] = __float2half(0.04f * std::sin(static_cast<float>(i) * 0.017f));
+    }
+
+    DeviceBuffer<half> d_norm_p1(kHcFlat), d_down_f16(W_ELEMS), d_up_f16(W_ELEMS), d_inject(4 * kHcFlat);
+    d_norm_p1.upload(h_norm_p1);
+    d_down_f16.upload(h_down);
+    d_up_f16.upload(h_up);
+    d_inject.upload(h_inject);
+
+    DeviceBuffer<uint8_t> d_down_q4(W_ELEMS / 2), d_up_q4(W_ELEMS / 2);
+    DeviceBuffer<half> d_down_sc(NUM_G32), d_up_sc(NUM_G32);
+    launch_quantize_hc_f16_to_q4_g32(d_down_f16.ptr, d_down_q4.ptr, d_down_sc.ptr, NUM_G32, stream);
+    launch_quantize_hc_f16_to_q4_g32(d_up_f16.ptr, d_up_q4.ptr, d_up_sc.ptr, NUM_G32, stream);
+
+    GatedResidualWeights gr_f16{};
+    gr_f16.hc_norm_plus1 = d_norm_p1.ptr;
+    gr_f16.down          = d_down_f16.ptr;
+    gr_f16.up            = d_up_f16.ptr;
+    gr_f16.inject        = d_inject.ptr;
+    gr_f16.has_inject    = true;
+
+    GatedResidualWeights gr_q4{};
+    gr_q4.hc_norm_plus1  = d_norm_p1.ptr;
+    gr_q4.down_q4        = d_down_q4.ptr;
+    gr_q4.down_q4_scale  = d_down_sc.ptr;
+    gr_q4.up_q4          = d_up_q4.ptr;
+    gr_q4.up_q4_scale    = d_up_sc.ptr;
+    gr_q4.inject         = d_inject.ptr;
+    gr_q4.has_inject     = true;
+
+    DeviceBuffer<uint8_t> d_scratch(160ULL << 20);
+    const int test_ms[3] = {1, 6, 24};
+    for (int M : test_ms) {
+        std::vector<float> h_streams(static_cast<size_t>(M) * kHcFlat);
+        for (size_t i = 0; i < h_streams.size(); ++i) {
+            h_streams[i] = 0.5f * std::sin(static_cast<float>(i) * 0.011f + 0.1f * static_cast<float>(M));
+        }
+        DeviceBuffer<float> d_s_f16(h_streams.size()), d_s_q4(h_streams.size());
+        d_s_f16.upload(h_streams);
+        d_s_q4.upload(h_streams);
+
+        DeviceBuffer<half> d_mix_f16(static_cast<size_t>(M) * kHidden), d_mix_q4(static_cast<size_t>(M) * kHidden);
+        DeviceBuffer<float> d_post_f16(static_cast<size_t>(M) * 4), d_post_q4(static_cast<size_t>(M) * 4);
+
+        launch_gated_residual_mix(d_s_f16.ptr, gr_f16, nullptr, nullptr, d_mix_f16.ptr, d_post_f16.ptr,
+                                  d_scratch.ptr, cublas.handle, M, stream);
+        launch_gated_residual_mix(d_s_q4.ptr, gr_q4, nullptr, nullptr, d_mix_q4.ptr, d_post_q4.ptr,
+                                  d_scratch.ptr, cublas.handle, M, stream);
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto mix_f16 = read_half_bits(d_mix_f16.ptr, static_cast<size_t>(M) * kHidden);
+        const auto mix_q4  = read_half_bits(d_mix_q4.ptr,  static_cast<size_t>(M) * kHidden);
+        const auto mix_stats = compare_half_bits(mix_f16, mix_q4);
+
+        std::vector<float> post_f16(static_cast<size_t>(M) * 4), post_q4(static_cast<size_t>(M) * 4);
+        d_post_f16.download(post_f16);
+        d_post_q4.download(post_q4);
+        const auto post_stats = compare_f32(post_f16, post_q4);
+
+        char lbl_mix[96], lbl_post[96];
+        std::snprintf(lbl_mix, sizeof(lbl_mix), "HC Q4 mixed_f16 vs FP16 (M=%d)", M);
+        std::snprintf(lbl_post, sizeof(lbl_post), "HC Q4 post_f32 vs FP16 (M=%d)", M);
+        check_parity(lbl_mix, mix_stats, false, 0.05f, 0.02f);
+        check_parity(lbl_post, post_stats, false, 1e-4f, 1e-4f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -903,6 +988,7 @@ int main() {
         test_mtp_norm_wht_parity();
         test_gdn_prefill_fusion_parity();
         test_hc_fp8_streams_parity();
+        test_hc_q4_parity();
     } catch (const std::exception& e) {
         std::printf("[FAIL] uncaught exception: %s\n", e.what());
         return 1;

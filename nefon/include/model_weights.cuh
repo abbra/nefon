@@ -58,6 +58,10 @@ struct GatedResidualWeights {
     const float* down_scale = nullptr;   // [256] fp32 per-row scale (amax / 127)
     const int8_t* up_i8 = nullptr;       // [8192, 256] symmetric per-row INT8
     const float* up_scale = nullptr;     // [8192] fp32 per-row scale (amax / 127)
+    const uint8_t* down_q4 = nullptr;    // [256, 4096] packed group-32 symmetric Q4 (HF_HC_Q4=1)
+    const half* down_q4_scale = nullptr; // [256, 256] fp16 group-32 scales (amax / 7)
+    const uint8_t* up_q4 = nullptr;      // [8192, 128] packed group-32 symmetric Q4 (HF_HC_Q4=1)
+    const half* up_q4_scale = nullptr;   // [8192, 8] fp16 group-32 scales (amax / 7)
     const half* inject = nullptr;        // [4, 8192] fp16 (nullptr for final hyper_connection_mixer)
     bool has_inject = true;
 };
