@@ -4902,10 +4902,14 @@ void launch_dsv41_moe_dev_drain_cold(
     const half* d_x_f16,
     int H, int inter, float swiglu_limit,
     float* d_out_f32,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const uint8_t* cpu_skip_mask,
+    bool copy_stream_synced
 ) {
     const int b1 = lw.expert_layout.bits_w1;
-    HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    if (!copy_stream_synced) {
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    }
     ws.stat_vram_hits += ws.h_moe_miss->n_vram_hit;
     ws.stat_lru_hits  += ws.h_moe_miss->n_lru_hit;
     ws.stat_ghost_skipped += static_cast<uint64_t>(ws.h_moe_miss->ghost_skipped);
@@ -4922,11 +4926,18 @@ void launch_dsv41_moe_dev_drain_cold(
     }
     ws.pg_issued_layer = -1;
     const int n_miss = ws.h_moe_miss->miss_cnt;
-    ws.stat_cold_misses += static_cast<uint64_t>(n_miss);
-    if (n_miss > 0) {
+    int gpu_ci[Dsv41DevMoeMiss::kMaxRoutes];
+    int n_gpu = 0;
+    for (int ci = 0; ci < n_miss; ++ci) {
+        if (cpu_skip_mask && cpu_skip_mask[ci]) continue;
+        gpu_ci[n_gpu++] = ci;
+    }
+    ws.stat_cold_misses += static_cast<uint64_t>(n_gpu);
+    if (n_gpu > 0) {
         const int tot_m = ws.h_moe_miss->miss_off[n_miss];
         bool any_multi = false;
-        for (int ci = 0; ci < n_miss; ++ci) {
+        for (int gi = 0; gi < n_gpu; ++gi) {
+            const int ci = gpu_ci[gi];
             if (ws.h_moe_miss->miss_off[ci + 1] - ws.h_moe_miss->miss_off[ci] > 1) { any_multi = true; break; }
         }
         if (any_multi && tot_m > 0) {
@@ -4934,14 +4945,14 @@ void launch_dsv41_moe_dev_drain_cold(
             HF_CUDA_CHECK(cudaMemcpyAsync(ws.d_moe_wts,  ws.h_moe_miss->miss_wts,  static_cast<size_t>(tot_m) * sizeof(float),   cudaMemcpyHostToDevice, stream));
         }
         const int li = lw.layer_id;
-        const int n_init = std::min(n_miss, 32);
+        const int n_init = std::min(n_gpu, 32);
         int c_slots[Dsv41DevMoeMiss::kMaxRoutes];
-        for (int ci = 0; ci < n_init; ++ci) {
-            const int e = ws.h_moe_miss->miss_exp[ci];
-            if (lw.expert_host_ptrs[e] == nullptr) { c_slots[ci] = -1; continue; }
+        for (int gi = 0; gi < n_init; ++gi) {
+            const int e = ws.h_moe_miss->miss_exp[gpu_ci[gi]];
+            if (lw.expert_host_ptrs[e] == nullptr) { c_slots[gi] = -1; continue; }
             int ev_l = -1, ev_e = -1;
             const int slot = ws.lru.acquire_slot_evict_skip(li, e, li, &ev_l, &ev_e);
-            c_slots[ci] = slot;
+            c_slots[gi] = slot;
             if (ev_l >= 0) ws.queue_ptr_patch(ev_l, ev_e, nullptr, stream);
             ws.queue_ptr_patch(li, e, ws.lru.slot_ptr(slot), stream);
             HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -4949,9 +4960,10 @@ void launch_dsv41_moe_dev_drain_cold(
                 lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
             HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
         }
-        for (int ci = 0; ci < n_miss; ++ci) {
-            const int slot = c_slots[ci];
+        for (int gi = 0; gi < n_gpu; ++gi) {
+            const int slot = c_slots[gi];
             if (slot < 0) continue;
+            const int ci = gpu_ci[gi];
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.lru.ready_events[slot], 0));
             const int off0 = ws.h_moe_miss->miss_off[ci];
             const int mc = ws.h_moe_miss->miss_off[ci + 1] - off0;
@@ -4990,9 +5002,9 @@ void launch_dsv41_moe_dev_drain_cold(
                 k_dsv41_scatter_weighted_add<<<dim3((H + 255) / 256, mc), 256, 0, stream>>>(
                     ws.moe_y_exp, ws.d_moe_rows + off0, ws.d_moe_wts + off0, mc, H, d_out_f32);
             }
-            const int nxt = ci + n_init;
-            if (nxt < n_miss) {
-                const int ne = ws.h_moe_miss->miss_exp[nxt];
+            const int nxt = gi + n_init;
+            if (nxt < n_gpu) {
+                const int ne = ws.h_moe_miss->miss_exp[gpu_ci[nxt]];
                 if (lw.expert_host_ptrs[ne] == nullptr) { c_slots[nxt] = -1; continue; }
                 int ev_l = -1, ev_e = -1;
                 const int nslot = ws.lru.acquire_slot_evict_skip(li, ne, li, &ev_l, &ev_e);

@@ -726,7 +726,9 @@ void launch_dsv41_moe_dev_buckets(
 void launch_dsv41_moe_dev_drain_cold(
     Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw,
     const half* d_x_f16, int H, int inter, float swiglu_limit,
-    float* d_out_f32, cudaStream_t stream);
+    float* d_out_f32, cudaStream_t stream,
+    const uint8_t* cpu_skip_mask = nullptr,
+    bool copy_stream_synced = false);
 
 void launch_dsv41_accum_pf_hist(
     const int32_t* d_topk_idx, int T, int top_k, int E,

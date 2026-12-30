@@ -2377,6 +2377,18 @@ void Dsv41HttpServer::run() {
             if (body.contains("ghost_cold") && body["ghost_cold"].is_number_integer()) {
                 engine_.set_ghost_cold_mode(std::clamp(body["ghost_cold"].get<int>(), -1, 1));
             }
+            if (body.contains("cpu_cold_ratio") && body["cpu_cold_ratio"].is_number()) {
+                engine_.set_cpu_cold_ratio(std::clamp(body["cpu_cold_ratio"].get<float>(), -1.0f, 4.0f));
+            }
+            if (body.contains("cpu_cold_max_m") && body["cpu_cold_max_m"].is_number_integer()) {
+                engine_.set_cpu_cold_max_m(std::clamp(body["cpu_cold_max_m"].get<int>(), -1, 8));
+            }
+            if (body.contains("cpu_cold_min_gpu") && body["cpu_cold_min_gpu"].is_number_integer()) {
+                engine_.set_cpu_cold_min_gpu(std::clamp(body["cpu_cold_min_gpu"].get<int>(), -1, 16));
+            }
+            if (body.contains("cpu_cold_credit") && body["cpu_cold_credit"].is_number()) {
+                engine_.set_cpu_cold_credit(std::clamp(body["cpu_cold_credit"].get<float>(), -1.0f, 1.0f));
+            }
             if (body.contains("clear_prefix_cache") && body["clear_prefix_cache"].is_boolean() && body["clear_prefix_cache"].get<bool>()) {
                 engine_.clear_prefix_cache();
             }
@@ -2397,7 +2409,11 @@ void Dsv41HttpServer::run() {
             {"moe_min_keep", engine_.moe_tail_min_keep()},
             {"ar_bf16", engine_.tp4_ar_bf16()},
             {"ar_int16", engine_.tp4_ar_int16()},
-            {"ghost_cold", engine_.ghost_cold_mode()}
+            {"ghost_cold", engine_.ghost_cold_mode()},
+            {"cpu_cold_ratio", engine_.cpu_cold_ratio()},
+            {"cpu_cold_max_m", engine_.cpu_cold_max_m()},
+            {"cpu_cold_min_gpu", engine_.cpu_cold_min_gpu()},
+            {"cpu_cold_credit", engine_.cpu_cold_credit()}
         }), "application/json");
     });
 

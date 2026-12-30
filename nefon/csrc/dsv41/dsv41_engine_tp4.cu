@@ -462,6 +462,9 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaMalloc(&b.d_tree_comp_mask, static_cast<size_t>(Dsv41KvState::kNumKvSrc) * 8 * sizeof(uint32_t)));
         HF_CUDA_CHECK(cudaMalloc(&b.d_tree_pair_pos,  8 * sizeof(int32_t)));
         HF_CUDA_CHECK(cudaMalloc(&b.d_tree_win_rows,  8 * sizeof(int32_t)));
+        if (r == 0) {
+            HF_CUDA_CHECK(cudaMalloc(&b.d_y_cpu_f32, static_cast<size_t>(32) * H * sizeof(float)));
+        }
         if (opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
             const int dsb = std::max(cfg.dspark_block_size, 32);
             const int ds_seed_cap = std::min(128, tap_cap_);
@@ -495,6 +498,55 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaHostAlloc(&h_ragged_meta_pin_[r], sizeof(Dsv41RaggedMeta), cudaHostAllocPortable));
     }
     HF_CUDA_CHECK(cudaHostAlloc(&h_ragged_keep_pin_, kDsv41RaggedMaxSlots * sizeof(int32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_x_cpu_f16_, static_cast<size_t>(32) * H * sizeof(half), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_f32_, static_cast<size_t>(32) * H * sizeof(float), cudaHostAllocPortable));
+
+    // Detect per-GPU effective PCIe DMA rate (MiB/ms) including actual link speed AND link width (e.g. Gen3 x8 vs x16)
+    for (int r = 0; r < ng; ++r) {
+        tp4_pcie_mib_per_ms_[r] = 19.0;
+#if defined(__linux__)
+        char bus_id[32] = {};
+        if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), gpus[r]) == cudaSuccess) {
+            for (char* p = bus_id; *p; ++p) {
+                if (*p >= 'A' && *p <= 'F') *p = static_cast<char>(*p - 'A' + 'a');
+            }
+            const std::string pdir = std::string("/sys/bus/pci/devices/") + bus_id;
+            std::ifstream sf(pdir + "/current_link_speed");
+            std::ifstream mf(pdir + "/max_link_speed");
+            std::ifstream wf(pdir + "/current_link_width");
+            double gts = 0.0, max_gts = 16.0;
+            int width = 16;
+            sf >> gts;
+            mf >> max_gts;
+            if (!(wf >> width) || width <= 0) width = 16;
+            // If card is idling in PCIe P8 (2.5 or 5.0 GT/s), fall back to max_link_speed
+            if (gts < 6.0 && max_gts >= 8.0) gts = max_gts;
+            double bw_x16 = 19.0;
+            if (gts <= 5.5) bw_x16 = 5.5;
+            else if (gts <= 9.0) bw_x16 = 10.8;   // PCIe Gen3 x16
+            else if (gts <= 17.0) bw_x16 = 19.0;  // PCIe Gen4 x16
+            else bw_x16 = 36.0;                   // PCIe Gen5 x16
+            tp4_pcie_mib_per_ms_[r] = bw_x16 * (std::min(width, 16) / 16.0);
+        }
+#endif
+    }
+    {
+        const char* cc_env = std::getenv("NEFON_DSV41_CPU_COLD");
+        const bool want_cpu_cold = !(cc_env && cc_env[0] == '0') && (weights_.host_expert_count() > 0);
+        if (want_cpu_cold) {
+            int cpu_th = 0;
+            if (const char* te = std::getenv("NEFON_DSV41_CPU_THREADS"); te && te[0] >= '0' && te[0] <= '9') {
+                cpu_th = std::atoi(te);
+            }
+            cpu_exl3_pool_.init(cpu_th, /*avoid_tp4_rank_cores=*/true);
+            if (opts_.verbose) {
+                std::printf("[Dsv41Engine TP=4] Hybrid CPU+GPU Cold-Expert Pool initialized: %d physical cores (PCIe MiB/ms=[%.1f,%.1f,%.1f,%.1f])\n",
+                            cpu_exl3_pool_.num_threads(),
+                            tp4_pcie_mib_per_ms_[0], tp4_pcie_mib_per_ms_[1],
+                            tp4_pcie_mib_per_ms_[2], tp4_pcie_mib_per_ms_[3]);
+            }
+        }
+    }
     for (int ei = 0; ei < 2; ++ei) {
         HF_CUDA_CHECK(cudaHostAlloc(&h_eg_codes_pin_[ei],  static_cast<size_t>(kMaxEgPrefetch) * 24 * 256, cudaHostAllocPortable));
         HF_CUDA_CHECK(cudaHostAlloc(&h_eg_scales_pin_[ei], static_cast<size_t>(kMaxEgPrefetch) * 24 * 8,   cudaHostAllocPortable));
@@ -1695,6 +1747,7 @@ void Dsv41Engine::release_tp4() {
     invalidate_tp4_graphs();
     for (int r = 0; r < 4; ++r) tp_graphs_[r].reset();
     stop_tp4_pool();
+    cpu_exl3_pool_.shutdown();
     const auto& gpus = weights_.gpus();
     for (int r = 0; r < static_cast<int>(gb_.size()); ++r) {
         HF_CUDA_CHECK(cudaSetDevice(gb_[r].device_id));
@@ -1724,6 +1777,7 @@ void Dsv41Engine::release_tp4() {
         if (b.d_tree_comp_mask) { cudaFree(b.d_tree_comp_mask); b.d_tree_comp_mask = nullptr; }
         if (b.d_tree_pair_pos)  { cudaFree(b.d_tree_pair_pos); b.d_tree_pair_pos = nullptr; }
         if (b.d_tree_win_rows)  { cudaFree(b.d_tree_win_rows); b.d_tree_win_rows = nullptr; }
+        if (b.d_y_cpu_f32)      { cudaFree(b.d_y_cpu_f32); b.d_y_cpu_f32 = nullptr; }
         if (d_ring_ptrs_[r]) { cudaFree(d_ring_ptrs_[r]); d_ring_ptrs_[r] = nullptr; }
         if (d_bak_ptrs_[r])  { cudaFree(d_bak_ptrs_[r]);  d_bak_ptrs_[r] = nullptr; }
         if (r < static_cast<int>(gpus.size())) tp_kv_[r].release(weights_);
@@ -1753,6 +1807,8 @@ void Dsv41Engine::release_tp4() {
         if (h_ragged_meta_pin_[r]) { cudaFreeHost(h_ragged_meta_pin_[r]); h_ragged_meta_pin_[r] = nullptr; }
     }
     if (h_ragged_keep_pin_) { cudaFreeHost(h_ragged_keep_pin_); h_ragged_keep_pin_ = nullptr; }
+    if (h_x_cpu_f16_)       { cudaFreeHost(h_x_cpu_f16_); h_x_cpu_f16_ = nullptr; }
+    if (h_y_cpu_f32_)       { cudaFreeHost(h_y_cpu_f32_); h_y_cpu_f32_ = nullptr; }
     for (int ei = 0; ei < 2; ++ei) {
         if (h_eg_codes_pin_[ei])  { cudaFreeHost(h_eg_codes_pin_[ei]);  h_eg_codes_pin_[ei] = nullptr; }
         if (h_eg_scales_pin_[ei]) { cudaFreeHost(h_eg_scales_pin_[ei]); h_eg_scales_pin_[ei] = nullptr; }
@@ -5337,7 +5393,46 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         }
     }
 
-    // 6. Parallel 4-GPU 40-layer ragged speculative forward
+    // 6. Parallel 4-GPU 40-layer ragged speculative forward (with optional Hybrid CPU+GPU Cold-Expert Pool)
+    const char* cpu_cold_env = std::getenv("NEFON_DSV41_CPU_COLD");
+    const bool use_cpu_cold_step = !(cpu_cold_env && cpu_cold_env[0] == '0') &&
+                                   cpu_exl3_pool_.active() && use_graph &&
+                                   (M_pad <= 32) && (weights_.host_expert_count() > 0) &&
+                                   h_x_cpu_f16_ != nullptr && h_y_cpu_f32_ != nullptr && gb_[0].d_y_cpu_f32 != nullptr;
+    int cpu_cold_max_m = 2;
+    if (cpu_cold_max_m_ > 0) {
+        cpu_cold_max_m = std::clamp(cpu_cold_max_m_, 1, 8);
+    } else if (const char* e = std::getenv("NEFON_DSV41_CPU_COLD_MAX_M"); e && e[0] >= '1' && e[0] <= '8') {
+        cpu_cold_max_m = std::clamp(std::atoi(e), 1, 8);
+    }
+    double cpu_cold_ratio = 0.85;
+    if (cpu_cold_ratio_ >= 0.0f) {
+        cpu_cold_ratio = std::clamp<double>(cpu_cold_ratio_, 0.0, 4.0);
+    } else if (const char* e = std::getenv("NEFON_DSV41_CPU_COLD_RATIO"); e && e[0] != '\0') {
+        cpu_cold_ratio = std::clamp(std::atof(e), 0.0, 4.0);
+    }
+    int cpu_cold_min_gpu = 1;
+    if (cpu_cold_min_gpu_ > 0) {
+        cpu_cold_min_gpu = std::clamp(cpu_cold_min_gpu_, 1, 16);
+    } else if (const char* e = std::getenv("NEFON_DSV41_CPU_COLD_MIN_GPU"); e && e[0] >= '1' && e[0] <= '9') {
+        cpu_cold_min_gpu = std::clamp(std::atoi(e), 1, 16);
+    }
+    double cpu_cold_overlap_credit = 0.0; // both GPU copy_stream and CPU start at ev_resolve; makespan floor handles sl_bk overlap
+    if (cpu_cold_credit_ >= 0.0f) {
+        cpu_cold_overlap_credit = std::clamp<double>(cpu_cold_credit_, 0.0, 1.0);
+    } else if (const char* e = std::getenv("NEFON_DSV41_CPU_COLD_CREDIT"); e && e[0] != '\0') {
+        cpu_cold_overlap_credit = std::clamp(std::atof(e), 0.0, 1.0);
+    }
+
+    struct LayerColdBarrier {
+        std::atomic<int> arrived{0};
+        std::atomic<int> phase{0};
+        uint8_t cpu_skip[4][Dsv41DevMoeMiss::kMaxRoutes] = {};
+        int n_cpu_tasks = 0;
+        uint64_t total_cpu_exp = 0;
+        double total_cpu_wait_ms = 0.0;
+    } cold_bar;
+
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
@@ -5720,9 +5815,17 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     }
                 });
                 if (has_any_routed) {
+                    const bool layer_cpu_cold = use_cpu_cold_step && (cpu_cold_ratio > 0.0) &&
+                        dsv41_moe_dev_eligible(ws_[0], weights_.tp_layer(0, li), false, M_pad, cfg.num_experts_per_tok) &&
+                        dsv41_moe_dev_eligible(ws_[1], weights_.tp_layer(1, li), false, M_pad, cfg.num_experts_per_tok) &&
+                        dsv41_moe_dev_eligible(ws_[2], weights_.tp_layer(2, li), false, M_pad, cfg.num_experts_per_tok) &&
+                        dsv41_moe_dev_eligible(ws_[3], weights_.tp_layer(3, li), false, M_pad, cfg.num_experts_per_tok);
                     HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_resolve, s));
                     HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
                     HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_moe_miss, ws_[r].d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws_[r].copy_stream));
+                    if (r == 0 && layer_cpu_cold) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(h_x_cpu_f16_, gb.x_f16, static_cast<size_t>(M_pad) * H * sizeof(half), cudaMemcpyDeviceToHost, ws_[0].copy_stream));
+                    }
                     const bool bake_sc_d = core_sidecar_.loaded && !(any_unbound_dec && unbound_sidecar_.loaded) && (vl_row_mask == 0u);
                     auto& sl_bk = tp_graphs_[r]->moe_buckets[li][graph_bi][bake_sc_d ? 1 : 0];
                     tp4_run_graph_slot(sl_bk.exec, sl_bk.state, true, s, [&]() {
@@ -5735,7 +5838,138 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     });
                     sidecar_baked_d = bake_sc_d;
                     const auto tc0 = rprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s);
+                    if (layer_cpu_cold) {
+                        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+                        const int want_phase = li + 1;
+                        if (cold_bar.arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
+                            cold_bar.arrived.store(0, std::memory_order_relaxed);
+                            cold_bar.n_cpu_tasks = 0;
+                            int max_nm = 0;
+                            int nm[4] = {};
+                            for (int rr = 0; rr < 4; ++rr) {
+                                nm[rr] = ws_[rr].h_moe_miss->miss_cnt;
+                                if (nm[rr] > 0) std::memset(cold_bar.cpu_skip[rr], 0, static_cast<size_t>(nm[rr]));
+                                max_nm = std::max(max_nm, nm[rr]);
+                            }
+                            if (max_nm >= cpu_cold_min_gpu) {
+                                double mb_r[4] = {};
+                                double dma_ms[4] = {};
+                                double gpu_est[4] = {};
+                                bool rank_ok[4] = {};
+                                for (int rr = 0; rr < 4; ++rr) {
+                                    const auto& lay_rr = weights_.tp_layer(rr, li).expert_layout;
+                                    mb_r[rr] = static_cast<double>(lay_rr.total_bytes) / (1024.0 * 1024.0);
+                                    dma_ms[rr] = mb_r[rr] / tp4_pcie_mib_per_ms_[rr];
+                                    gpu_est[rr] = (nm[rr] > 0) ? std::max(0.0, nm[rr] * dma_ms[rr] - cpu_cold_overlap_credit) : 0.0;
+                                    const bool b_ok = ((lay_rr.bits_w1 == 3 || lay_rr.bits_w1 == 25) &&
+                                                       (lay_rr.bits_w3 == 3 || lay_rr.bits_w3 == 25) &&
+                                                       (lay_rr.bits_w2 == 3 || lay_rr.bits_w2 == 25) &&
+                                                       ((lay_rr.inter_features & 127) == 0));
+                                    rank_ok[rr] = b_ok;
+                                }
+                                const double cpu_bw = 29.0 * (std::min(cpu_exl3_pool_.num_threads(), 16) / 12.0) * cpu_cold_ratio;
+                                double cpu_est = 0.04; // dispatch + H2D + add overhead
+                                auto calc_makespan = [&](double ce) {
+                                    double mx = ce;
+                                    for (int rr = 0; rr < 4; ++rr) mx = std::max(mx, gpu_est[rr]);
+                                    return mx;
+                                };
+                                const double init_makespan = calc_makespan(0.0);
+                                double best_makespan = init_makespan;
+                                int best_nt = 0;
+                                struct CandPick { int rr; int ci; int mc; };
+                                CandPick picks[64];
+                                uint8_t picked[4][Dsv41DevMoeMiss::kMaxRoutes] = {};
+                                int np = 0;
+                                while (np < 64) {
+                                    int best_r = -1;
+                                    double best_g = 0.0;
+                                    int best_ci = -1;
+                                    int best_mc = 999;
+                                    for (int rr = 0; rr < 4; ++rr) {
+                                        if (!rank_ok[rr] || gpu_est[rr] <= best_g) continue;
+                                        const auto& lw_rr = weights_.tp_layer(rr, li);
+                                        const auto* mm = ws_[rr].h_moe_miss;
+                                        int cand_ci = -1, cand_mc = 999;
+                                        uint32_t cand_freq = 0xFFFFFFFFu;
+                                        for (int ci = 0; ci < nm[rr]; ++ci) {
+                                            if (picked[rr][ci]) continue;
+                                            const int e = mm->miss_exp[ci];
+                                            if (lw_rr.expert_host_ptrs[e] == nullptr) continue;
+                                            const int mc = mm->miss_off[ci + 1] - mm->miss_off[ci];
+                                            if (mc < 1 || mc > cpu_cold_max_m) continue;
+                                            const uint32_t fr = (!ws_[rr].lru.freq_table.empty())
+                                                ? ws_[rr].lru.freq_table[li * Dsv41GpuExpertLru::kMaxExperts + e] : 0u;
+                                            if (mc < cand_mc || (mc == cand_mc && fr < cand_freq)) {
+                                                cand_ci = ci; cand_mc = mc; cand_freq = fr;
+                                            }
+                                        }
+                                        if (cand_ci >= 0) {
+                                            best_r = rr; best_g = gpu_est[rr];
+                                            best_ci = cand_ci; best_mc = cand_mc;
+                                        }
+                                    }
+                                    if (best_r < 0 || best_ci < 0) break;
+                                    const double m_scale = (best_mc == 1) ? 1.0 : (best_mc == 2 ? 1.22 : (0.65 + 0.25 * best_mc));
+                                    const double t_cpu = (mb_r[best_r] / std::max(1.0, cpu_bw)) * m_scale;
+                                    if (cpu_est + t_cpu >= init_makespan) break;
+                                    picked[best_r][best_ci] = 1;
+                                    gpu_est[best_r] = std::max(0.0, gpu_est[best_r] - dma_ms[best_r]);
+                                    cpu_est += t_cpu;
+                                    picks[np++] = {best_r, best_ci, best_mc};
+                                    const double cur_ms = calc_makespan(cpu_est);
+                                    if (cur_ms < best_makespan - 0.005) {
+                                        best_makespan = cur_ms;
+                                        best_nt = np;
+                                    }
+                                }
+                                if (best_nt > 0 && best_makespan < init_makespan - 0.015) {
+                                    Tp4ColdShardTask tasks[64];
+                                    for (int pi = 0; pi < best_nt; ++pi) {
+                                        const int rr = picks[pi].rr;
+                                        const int ci = picks[pi].ci;
+                                        const int mc = picks[pi].mc;
+                                        cold_bar.cpu_skip[rr][ci] = 1;
+                                        const auto* mm = ws_[rr].h_moe_miss;
+                                        const int off0 = mm->miss_off[ci];
+                                        auto& tk = tasks[pi];
+                                        tk.lw = &weights_.tp_layer(rr, li);
+                                        tk.expert_id = mm->miss_exp[ci];
+                                        tk.M = mc;
+                                        for (int i = 0; i < mc; ++i) {
+                                            tk.rows[i] = mm->miss_rows[off0 + i];
+                                            tk.wts[i]  = mm->miss_wts[off0 + i];
+                                        }
+                                    }
+                                    cold_bar.n_cpu_tasks = best_nt;
+                                    cold_bar.total_cpu_exp += static_cast<uint64_t>(best_nt);
+                                    cpu_exl3_pool_.dispatch_tp4_cold_shards(
+                                        tasks, best_nt, h_x_cpu_f16_, M_pad, H, cfg.swiglu_limit, h_y_cpu_f32_, /*accumulate=*/false);
+                                }
+                            }
+                            cold_bar.phase.store(want_phase, std::memory_order_release);
+                        } else {
+                            while (cold_bar.phase.load(std::memory_order_acquire) < want_phase) {
+#if defined(__x86_64__) || defined(_M_X64)
+                                __builtin_ia32_pause();
+#endif
+                            }
+                        }
+                        launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s,
+                                                        cold_bar.cpu_skip[r], /*copy_stream_synced=*/true);
+                        if (r == 0 && cold_bar.n_cpu_tasks > 0) {
+                            const auto tw0 = rprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                            cpu_exl3_pool_.wait_tp4_cold_shards();
+                            if (rprof) {
+                                cold_bar.total_cpu_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                            }
+                            const int n_elems = M_pad * H;
+                            HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_y_cpu_f32, h_y_cpu_f32_, static_cast<size_t>(n_elems) * sizeof(float), cudaMemcpyHostToDevice, s));
+                            k_tp4_add_f32<<<(n_elems + 255) / 256, 256, 0, s>>>(gb.d_y_cpu_f32, gb.y_f32, n_elems);
+                        }
+                    } else {
+                        launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s);
+                    }
                     if (rprof) {
                         HF_CUDA_CHECK(cudaStreamSynchronize(s));
                         rp_rank_cold_ms[r] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
@@ -5872,10 +6106,11 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             const double tot_ms = std::chrono::duration<double, std::milli>(rp_t_end - rp_t0).count();
             const double head_ms = std::chrono::duration<double, std::milli>(rp_t_end - rp_t_head).count();
             std::fprintf(stderr,
-                "[RAGGED_PROF #%llu] B=%d M=%d ep=%d dm=0x%x tree=%d acc=%d tot=%.2fms (L0..39 r=[%.1f,%.1f,%.1f,%.1f]ms cold=[%.1f,%.1f,%.1f,%.1f]ms head+commit+seed=%.2fms) d_cm=%llu\n",
+                "[RAGGED_PROF #%llu] B=%d M=%d ep=%d dm=0x%x tree=%d acc=%d tot=%.2fms (L0..39 r=[%.1f,%.1f,%.1f,%.1f]ms cold=[%.1f,%.1f,%.1f,%.1f]ms cpu_exp=%llu cpu_w=%.1fms head+commit+seed=%.2fms) d_cm=%llu\n",
                 static_cast<unsigned long long>(rprof_calls), B, M_tot, ep_val_d, step_dm, is_tree_step ? 1 : 0, outputs[0].accepted,
                 tot_ms, rp_rank_ms[0], rp_rank_ms[1], rp_rank_ms[2], rp_rank_ms[3],
                 rp_rank_cold_ms[0], rp_rank_cold_ms[1], rp_rank_cold_ms[2], rp_rank_cold_ms[3],
+                static_cast<unsigned long long>(cold_bar.total_cpu_exp), cold_bar.total_cpu_wait_ms,
                 head_ms, static_cast<unsigned long long>(cm1 - rp_cm0));
             std::fflush(stderr);
         }
