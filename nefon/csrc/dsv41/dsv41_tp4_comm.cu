@@ -10,6 +10,9 @@
 #include <cstring>
 #include <stdexcept>
 #if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+#if defined(__CUDACC__) && !defined(_AMXTILEINTRIN_H_INCLUDED)
+#define _AMXTILEINTRIN_H_INCLUDED
+#endif
 #include <immintrin.h>
 #endif
 

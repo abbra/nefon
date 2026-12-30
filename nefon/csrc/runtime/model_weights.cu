@@ -1,4 +1,5 @@
 #include "model_weights.cuh"
+#include "in_graph_moe_cache.cuh"
 #include "kernel_contract.cuh"
 #include "json.hpp"
 
@@ -215,7 +216,8 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                     const std::string& prefix, MoEWeights& moe, cudaStream_t stream,
                     int vram_experts = 0,
                     const std::vector<int>* hot_order = nullptr,
-                    std::unique_ptr<CpuExl3LayerBlock>* out_cpu_block = nullptr) {
+                    std::unique_ptr<CpuExl3LayerBlock>* out_cpu_block = nullptr,
+                    MappedHostExpertStore* moe_host_store = nullptr, int layer_idx = -1) {
     moe.router_gate = load_f16(loader, arena, prefix + ".gate.weight", 0.0f, stream);
     moe.shared_expert_gate = load_f16(loader, arena, prefix + ".shared_expert_gate.weight", 0.0f, stream);
     moe.shared_gate = load_exl3_linear(loader, arena, prefix + ".shared_expert.gate_proj",
@@ -252,27 +254,30 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                  std::to_string(moe.gate_bits_x2) + ", up_x2=" + std::to_string(moe.up_bits_x2) + ")");
     }
 
-    const int eff_vram_e = (vram_experts > 0 && vram_experts < E) ? vram_experts : E;
+    const bool offload_trellis = (moe_host_store != nullptr && layer_idx >= 0);
+    const int eff_vram_e = (!offload_trellis && vram_experts > 0 && vram_experts < E) ? vram_experts : E;
     moe.num_vram_experts = eff_vram_e;
     moe.d_expert_to_vram = nullptr;
     moe.cpu_offload = nullptr;
 
-    if (eff_vram_e == E) {
-        uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
+    if (offload_trellis || eff_vram_e == E) {
+        uint16_t* g_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
         half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
         half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-        uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
+        uint16_t* u_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
         half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
         half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-        uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
+        uint16_t* d_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
         half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
         half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
         // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-        auto load_family = [&](const char* proj, size_t ts, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
-            std::vector<uint16_t> h_tr(E * ts);
+        auto load_family = [&](const char* proj, MoeTensorKind kind, size_t ts,
+                               uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+            std::vector<uint16_t> h_tr;
+            if (!offload_trellis) h_tr.resize(E * ts);
             std::vector<half> hb1(E * s1_dim);
             std::vector<half> hb2(E * s2_dim);
             for (int e = 0; e < E; ++e) {
@@ -280,19 +285,26 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                 if (loader.get_info(ep + ".trellis").nbytes != ts * sizeof(uint16_t)) {
                     throw std::runtime_error("Heterogeneous per-expert EXL3 bit widths are not supported: " + ep);
                 }
-                loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * ts, ts * sizeof(uint16_t));
+                if (offload_trellis) {
+                    loader.copy_to_host(ep + ".trellis",
+                                        moe_host_store->host_expert_ptr(layer_idx, e, kind), ts * sizeof(uint16_t));
+                } else {
+                    loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * ts, ts * sizeof(uint16_t));
+                }
                 loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
                 loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
             }
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * ts * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            if (!offload_trellis) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * ts * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            }
             HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
             HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         };
 
-        load_family("gate_proj", moe.gate_trellis_stride, g_tr, g_su, g_sv, H, I);
-        load_family("up_proj",   moe.up_trellis_stride,   u_tr, u_su, u_sv, H, I);
-        load_family("down_proj", moe.down_trellis_stride, d_tr, d_su, d_sv, I, H);
+        load_family("gate_proj", MoeTensorKind::Gate, moe.gate_trellis_stride, g_tr, g_su, g_sv, H, I);
+        load_family("up_proj",   MoeTensorKind::Up,   moe.up_trellis_stride,   u_tr, u_su, u_sv, H, I);
+        load_family("down_proj", MoeTensorKind::Down, moe.down_trellis_stride, d_tr, d_su, d_sv, I, H);
 
         moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
         moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
@@ -581,7 +593,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                              cudaStream_t stream,
                              const std::string& mtp_model_path,
                              int vram_experts,
-                             const std::string& hot_experts_path) {
+                             const std::string& hot_experts_path,
+                             MappedHostExpertStore* moe_host_store) {
     auto t0 = std::chrono::steady_clock::now();
     arch = ModelArchConfig::load_from_model_dir(model_dir);
     arch.validate_exl3_runtime();
@@ -664,7 +677,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         std::unique_ptr<CpuExl3LayerBlock> cpu_blk;
         const auto* hot_ptr = (!hot_orders[static_cast<size_t>(l)].empty())
             ? &hot_orders[static_cast<size_t>(l)] : nullptr;
-        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, eff_vram_e, hot_ptr, &cpu_blk);
+        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, eff_vram_e, hot_ptr, &cpu_blk,
+                       moe_host_store, l);
         if (cpu_blk) {
             total_host_offload_bytes += cpu_blk->host_bytes();
             cpu_offload_layers.push_back(std::move(cpu_blk));

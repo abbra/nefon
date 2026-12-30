@@ -68,8 +68,16 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
         if (posix_memalign(&ptr, HUGEPAGE_2M, aligned) != 0) {
             throw std::runtime_error("posix_memalign failed for " + std::to_string(aligned >> 20) + " MiB");
         }
-        madvise(ptr, aligned, MADV_HUGEPAGE);
-        std::memset(ptr, 0, aligned);
+        // Large slabs (>= 256 MiB, e.g. 40–90 GiB zero-copy MoE expert slabs):
+        // Avoid MADV_HUGEPAGE + full memset. Under Linux's default
+        // transparent_hugepage/defrag=[madvise], touching 40+ GiB with MADV_HUGEPAGE
+        // triggers synchronous direct memory compaction stalls (minutes at 100% CPU)
+        // when page cache is warm. glibc posix_memalign >= 256 MiB uses fresh zeroed
+        // MAP_ANONYMOUS mappings, and cudaHostRegister pins pages directly.
+        if (aligned < (256ULL << 20)) {
+            madvise(ptr, aligned, MADV_HUGEPAGE);
+            std::memset(ptr, 0, aligned);
+        }
         r.ptr = ptr;
         r.bytes = aligned;
         r.is_hugetlb = false;

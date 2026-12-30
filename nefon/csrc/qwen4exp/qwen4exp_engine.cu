@@ -483,7 +483,8 @@ void Qwen4ExpEngine::init(const std::string& model_path, const Qwen4ExpInitOptio
                                     ? ((arena_.capacity() - arena_.used() - 4096) & ~255ULL)
                                     : 0;
     void* moe_vram_base = arena_.alloc(moe_vram_rem, "moe_tier0_vram_cache", 256);
-    moe_pool_.init(gguf_, cfg_, moe_vram_base, moe_vram_rem, opt.moe_ram_gib << 30);
+    moe_pool_.init(gguf_, cfg_, moe_vram_base, moe_vram_rem, opt.moe_ram_gib << 30,
+                   opt.enable_ingraph_moe_cache, opt.moe_fill_ctas);
 
     float tail_skip = opt.moe_tail_skip;
     if (const char* env_ts = std::getenv("NEFON_QWEN4EXP_TAIL_SKIP")) {
@@ -1346,6 +1347,24 @@ void Qwen4ExpEngine::forward_chunk(
             };
 
             if (!lw.is_qsa && use_graphs) {
+                if (moe_pool_.ingraph_enabled()) {
+                    // Unified single CUDA Graph per GDN layer: GDN + HC_ffn + Router + TopK +
+                    // InGraphAssign + split-join __ldcs Fill + SharedExp + Hits + Misses + Book.
+                    // All forked streams join back onto stream_ inside ONE graph (0 CPU sync!).
+                    if (!m1_graph_a_[l]) {
+                        cudaGraph_t g = nullptr;
+                        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                        emit_gdn_full_a();
+                        emit_graph_b();
+                        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                        HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[l], g, nullptr, nullptr, 0));
+                        HF_CUDA_CHECK(cudaGraphDestroy(g));
+                    }
+                    HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
+                    pend_y = d_sublayer_y_;
+                    pend_post = alt_post;
+                    continue;
+                }
                 // Capture Graph A (14 kernels -> 1 cudaGraphLaunch!) once per GDN layer
                 if (!m1_graph_a_[l]) {
                     cudaGraph_t g = nullptr;
@@ -1469,28 +1488,44 @@ void Qwen4ExpEngine::forward_chunk(
             std::swap(cur_post, alt_post);
 
             if (use_graphs) {
-                // QSA layer: capture HC_ffn + Router + TopK + ResolveSlots in Graph A, SharedExp + MoE hits in Graph B!
-                if (!m1_graph_a_[l]) {
-                    cudaGraph_t g = nullptr;
-                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                    run_hc_mix(lw.hc_ffn, pend_y, pend_post, d_mixed_, cur_post, 1);
-                    emit_router_and_resolve();
-                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
-                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[l], g, nullptr, nullptr, 0));
-                    HF_CUDA_CHECK(cudaGraphDestroy(g));
+                if (moe_pool_.ingraph_enabled()) {
+                    // QSA layer unified FFN graph: HC_ffn + Router + TopK + InGraphAssign +
+                    // split-join __ldcs Fill + SharedExp + Hits + Misses + Book (0 CPU sync!).
+                    if (!m1_graph_a_[l]) {
+                        cudaGraph_t g = nullptr;
+                        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                        run_hc_mix(lw.hc_ffn, pend_y, pend_post, d_mixed_, cur_post, 1);
+                        emit_router_and_resolve();
+                        emit_graph_b();
+                        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                        HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[l], g, nullptr, nullptr, 0));
+                        HF_CUDA_CHECK(cudaGraphDestroy(g));
+                    }
+                    HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
+                } else {
+                    // QSA layer: capture HC_ffn + Router + TopK + ResolveSlots in Graph A, SharedExp + MoE hits in Graph B!
+                    if (!m1_graph_a_[l]) {
+                        cudaGraph_t g = nullptr;
+                        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                        run_hc_mix(lw.hc_ffn, pend_y, pend_post, d_mixed_, cur_post, 1);
+                        emit_router_and_resolve();
+                        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                        HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_a_[l], g, nullptr, nullptr, 0));
+                        HF_CUDA_CHECK(cudaGraphDestroy(g));
+                    }
+                    HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
+                    moe_pool_.begin_route_m1_async(l, d_mixed_, stream_);
+                    if (!m1_graph_b_[l]) {
+                        cudaGraph_t g = nullptr;
+                        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                        emit_graph_b();
+                        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                        HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[l], g, nullptr, nullptr, 0));
+                        HF_CUDA_CHECK(cudaGraphDestroy(g));
+                    }
+                    HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_b_[l], stream_));
+                    moe_pool_.finish_m1_layer(l, d_mixed_, d_sublayer_y_, stream_);
                 }
-                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_a_[l], stream_));
-                moe_pool_.begin_route_m1_async(l, d_mixed_, stream_);
-                if (!m1_graph_b_[l]) {
-                    cudaGraph_t g = nullptr;
-                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-                    emit_graph_b();
-                    HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
-                    HF_CUDA_CHECK(cudaGraphInstantiate(&m1_graph_b_[l], g, nullptr, nullptr, 0));
-                    HF_CUDA_CHECK(cudaGraphDestroy(g));
-                }
-                HF_CUDA_CHECK(cudaGraphLaunch(m1_graph_b_[l], stream_));
-                moe_pool_.finish_m1_layer(l, d_mixed_, d_sublayer_y_, stream_);
             } else {
                 tp = now_ms();
                 run_hc_mix(lw.hc_ffn, pend_y, pend_post, d_mixed_, cur_post, 1);

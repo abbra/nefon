@@ -647,6 +647,32 @@ int64_t OpenAiHttpServer::sample_token_from_logits(
     return static_cast<int64_t>(cand[keep - 1].second);
 }
 
+MoeCacheHealthInfo OpenAiHttpServer::snapshot_moe_cache_health() {
+    MoeCacheHealthInfo info{};
+    if (!engine_.moe_cache_enabled()) return info;
+    info.enabled   = true;
+    info.zero_copy = engine_.moe_cache_zero_copy();
+    info.slots     = engine_.moe_cache_slots();
+    info.vram_mib  = engine_.moe_cache_vram_mib();
+    MoeCacheStats st{};
+    {
+        std::unique_lock<std::mutex> glk(gen_mtx_, std::try_to_lock);
+        if (glk.owns_lock()) {
+            st = engine_.moe_cache_stats();
+            std::lock_guard<std::mutex> slk(moe_stats_mtx_);
+            last_moe_stats_ = st;
+        } else {
+            std::lock_guard<std::mutex> slk(moe_stats_mtx_);
+            st = last_moe_stats_;
+        }
+    }
+    info.total_hits       = st.total_hits;
+    info.total_misses     = st.total_misses;
+    info.total_fill_bytes = st.total_bytes_h2d;
+    info.total_tokens     = stats_.prompt_tokens.load() + stats_.output_tokens.load();
+    return info;
+}
+
 void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
                                       int spec_steps, int spec_accepted, int m1_steps,
                                       const std::string& reason, bool think_forced, int reasoning,
@@ -1692,6 +1718,9 @@ void OpenAiHttpServer::run() {
                     f.push_back("kvgov_boundary_salting");
                     f.push_back("lsa_acl_hot_reload");
                 }
+                if (engine_.moe_cache_enabled()) {
+                    f.push_back("in_graph_moe_cache");
+                }
                 if (cache_scout_env_enabled()) {
                     f.push_back("cache_scout");
                 }
@@ -1764,6 +1793,7 @@ void OpenAiHttpServer::run() {
             {"prefix_spill_compact_disk_bytes", engine_.prefix_ring().spill_compact_disk_bytes()},
             {"prefix_ring_dram_hits", engine_.prefix_ring().dram_chunk_hits()}
         };
+        append_moe_cache_health_json(j, snapshot_moe_cache_health());
         res.set_content(j.dump(), "application/json");
     });
 
@@ -1828,6 +1858,18 @@ void OpenAiHttpServer::run() {
         metric("counter", "graph_misses_total", "Decode/verify/draft steps that required cold graph capture or eager fallback.", double(engine_.graph_misses()));
         metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(tot_b - free_b));
         metric("gauge", "device_memory_total_bytes", "Device memory total.", double(tot_b));
+        {
+            const MoeCacheHealthInfo mci = snapshot_moe_cache_health();
+            metric("gauge", "moe_cache_enabled", "1 when In-Graph MoE Cache is active.", mci.enabled ? 1.0 : 0.0);
+            metric("gauge", "moe_cache_zero_copy", "1 when MoE host slab is zero-copy GPU mapped.", mci.zero_copy ? 1.0 : 0.0);
+            metric("gauge", "moe_cache_slots", "Total VRAM expert slots in In-Graph MoE Cache.", double(mci.slots));
+            metric("gauge", "moe_cache_vram_mib", "VRAM bank size (MiB) of In-Graph MoE Cache.", mci.vram_mib);
+            metric("counter", "moe_cache_hits_total", "Cumulative MoE cache hits.", double(mci.total_hits));
+            metric("counter", "moe_cache_misses_total", "Cumulative MoE cache misses.", double(mci.total_misses));
+            metric("counter", "moe_cache_fill_bytes_total", "Cumulative bytes streamed over PCIe into MoE cache.", double(mci.total_fill_bytes));
+            metric("gauge", "moe_cache_hit_rate", "Cumulative MoE cache hit rate [0..1].", mci.hit_rate());
+            metric("gauge", "moe_cache_h2d_mib_per_tok", "Average PCIe H2D fill MiB per processed token.", mci.h2d_mib_per_tok());
+        }
         res.set_content(o, "text/plain; version=0.0.4");
     });
 

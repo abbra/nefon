@@ -376,7 +376,8 @@ void launch_exl3_flat_moe_dev(
     int bits_gu,
     int bits_dn,
     float swiglu_limit,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cudaEvent_t ev_wait_down = nullptr  // split-join: gate the down MMA on this event
 );
 
 void launch_moe_decode_verify(
@@ -405,6 +406,38 @@ void launch_moe_forward(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
+    cublasHandle_t cublas = nullptr
+);
+
+// Task 8: In-Graph MoE Cache forward (trellis streamed through `cache`, suh/svh resident in `moe`).
+// M <= 8: 100% CUDA-Graph-capturable 2-pass split-join + overlapped shared expert.
+// 9 <= M <= 32: micro-batched in chunks of <= 8 (also CUDA-Graph-capturable).
+// M > 32: delegates to launch_moe_prefill_cached using Task 7 borrowed-VRAM wave streaming.
+class InGraphMoeCache;
+void launch_moe_forward_cached(
+    int layer_id,
+    InGraphMoeCache& cache,
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
+    cudaStream_t stream_aux = nullptr,
+    cudaEvent_t ev_fork = nullptr,
+    cudaEvent_t ev_join = nullptr,
+    cublasHandle_t cublas = nullptr
+);
+
+void launch_moe_prefill_cached(
+    int layer_id,
+    InGraphMoeCache& cache,
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
     cublasHandle_t cublas = nullptr
 );
 

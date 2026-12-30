@@ -970,6 +970,37 @@ struct AdaptiveSpecController {
     }
 };
 
+// Task 9: In-Graph MoE Cache /health & /metrics snapshot helper.
+struct MoeCacheHealthInfo {
+    bool     enabled = false;
+    bool     zero_copy = false;
+    int      slots = 0;
+    double   vram_mib = 0.0;
+    uint64_t total_hits = 0;
+    uint64_t total_misses = 0;
+    uint64_t total_fill_bytes = 0;
+    uint64_t total_tokens = 0;
+
+    double hit_rate() const {
+        const uint64_t tot = total_hits + total_misses;
+        return (tot > 0) ? (static_cast<double>(total_hits) / static_cast<double>(tot)) : 0.0;
+    }
+    double h2d_mib_per_tok() const {
+        return (total_tokens > 0)
+            ? ((static_cast<double>(total_fill_bytes) / (1024.0 * 1024.0)) / static_cast<double>(total_tokens))
+            : 0.0;
+    }
+};
+
+inline void append_moe_cache_health_json(nlohmann::json& j, const MoeCacheHealthInfo& info) {
+    j["moe_cache_enabled"]         = info.enabled;
+    j["moe_cache_zero_copy"]       = info.zero_copy;
+    j["moe_cache_slots"]           = info.slots;
+    j["moe_cache_vram_mib"]        = std::round(info.vram_mib * 10.0) / 10.0;
+    j["moe_cache_hit_rate"]        = std::round(info.hit_rate() * 10000.0) / 10000.0;
+    j["moe_cache_h2d_mib_per_tok"] = std::round(info.h2d_mib_per_tok() * 1000.0) / 1000.0;
+}
+
 inline std::string classify_prefix_miss_reason(
     size_t hist_size,
     size_t raw_lcp,

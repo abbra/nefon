@@ -42,6 +42,8 @@ struct Qwen4ExpInitOptions {
     int photon_min_tokens  = 2048;     // Minimum prompt tokens before activating PHOTON
     std::string kv_cache_mode = "int8";// QSA KV cache format: "int8" (default), "k4v4", or "k4v2"
     int max_batch_slots    = 1;        // Continuous batching slots (1 = default; 2..4 via --max-batch)
+    bool enable_ingraph_moe_cache = false; // Opt-in GPU-managed zero-copy InGraphMoeCache (--moe-cache-fit)
+    int moe_fill_ctas      = 4;        // Fill kernel CTA count for InGraphMoeCache (--moe-fill-ctas)
 };
 
 struct Qwen4ExpPrefixCacheStats {
@@ -159,6 +161,8 @@ public:
     int max_seq_len() const { return max_seq_len_; }
     MoeCacheStats moe_stats() const { return moe_pool_.stats(); }
     void reset_moe_counters() { moe_pool_.reset_counters(); }
+    bool ingraph_moe_cache_enabled() const { return moe_pool_.ingraph_enabled(); }
+    bool ingraph_moe_cache_zero_copy() const { return moe_pool_.ingraph_zero_copy(); }
     void set_moe_tail_skip(float thresh);
     float moe_tail_skip() const { return moe_pool_.tail_skip_thresh(); }
     size_t arena_capacity_bytes() const { return arena_.capacity(); }

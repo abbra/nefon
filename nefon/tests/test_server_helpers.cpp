@@ -1062,6 +1062,47 @@ void test_lora_cli() {
     }
 }
 
+void test_moe_cache_health_json() {
+    {
+        nlohmann::json j = {{"status", "ok"}};
+        MoeCacheHealthInfo off{};
+        append_moe_cache_health_json(j, off);
+        check(j.contains("moe_cache_enabled") && j["moe_cache_enabled"] == false,
+              "/health default moe_cache_enabled is false");
+        check(j.contains("moe_cache_zero_copy") && j["moe_cache_zero_copy"] == false,
+              "/health default moe_cache_zero_copy is false");
+        check(j.contains("moe_cache_slots") && j["moe_cache_slots"] == 0,
+              "/health default moe_cache_slots is 0");
+        check(j.contains("moe_cache_vram_mib") && j["moe_cache_vram_mib"].get<double>() == 0.0,
+              "/health default moe_cache_vram_mib is 0.0");
+        check(j.contains("moe_cache_hit_rate") && j["moe_cache_hit_rate"].get<double>() == 0.0,
+              "/health default moe_cache_hit_rate is 0.0");
+        check(j.contains("moe_cache_h2d_mib_per_tok") && j["moe_cache_h2d_mib_per_tok"].get<double>() == 0.0,
+              "/health default moe_cache_h2d_mib_per_tok is 0.0");
+    }
+    {
+        nlohmann::json j = {{"status", "ok"}};
+        MoeCacheHealthInfo on{};
+        on.enabled = true;
+        on.zero_copy = true;
+        on.slots = 2730;
+        on.vram_mib = 4095.0;
+        on.total_hits = 850;
+        on.total_misses = 150;
+        on.total_fill_bytes = 200ULL * (1ULL << 20);  // 200 MiB
+        on.total_tokens = 100;
+        append_moe_cache_health_json(j, on);
+        check(j["moe_cache_enabled"] == true && j["moe_cache_zero_copy"] == true &&
+              j["moe_cache_slots"] == 2730,
+              "/health active moe_cache enabled/zero_copy/slots reported");
+        check(std::abs(j["moe_cache_vram_mib"].get<double>() - 4095.0) < 0.2,
+              "/health active moe_cache_vram_mib reported");
+        check(std::abs(j["moe_cache_hit_rate"].get<double>() - 0.85) < 1e-4,
+              "/health active moe_cache_hit_rate == 0.85");
+        check(std::abs(j["moe_cache_h2d_mib_per_tok"].get<double>() - 2.0) < 1e-3,
+              "/health active moe_cache_h2d_mib_per_tok == 2.0");
+    }
+}
 } // namespace
 
 int main() {
@@ -1084,6 +1125,7 @@ int main() {
     test_min_vram_opt_in_cli();
     test_web_ui_telemetry();
     test_lora_cli();
+    test_moe_cache_health_json();
     {
         const char* av1[] = {"nefon-serve", "--model", "m"};
         auto o1 = parse_serve_cli(3, const_cast<char**>(av1));

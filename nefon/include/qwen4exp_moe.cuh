@@ -1,6 +1,8 @@
 #pragma once
 
 #include "gguf_loader.hpp"
+#include "in_graph_moe_cache.cuh"
+#include "mapped_host_store.cuh"
 #include "qwen4exp_config.hpp"
 
 #include <atomic>
@@ -47,13 +49,22 @@ public:
     // Initialize 3-tier pool from already-opened GgufLoader.
     // vram_base / vram_bytes: GPU memory slice dedicated to the Tier-0 dynamic expert cache.
     // ram_budget_bytes: host RAM budget for Tier-1 packed experts (0 = auto-detect safe limit).
+    // enable_ingraph_cache: opt-in GPU-managed zero-copy InGraphMoeCache (also toggled via
+    //   NEFON_QWEN4EXP_INGRAPH_CACHE=1|0; defaults to false = legacy 3-tier bounce path).
     void init(const GgufLoader& gguf,
               const Qwen4ExpConfig& cfg,
               void* vram_base,
               size_t vram_bytes,
-              size_t ram_budget_bytes);
+              size_t ram_budget_bytes,
+              bool enable_ingraph_cache = false,
+              int fill_ctas = 4);
 
     void release();
+
+    bool ingraph_enabled() const { return ingrph_cache_enabled_; }
+    bool ingraph_zero_copy() const { return ingrph_cache_enabled_ && ingrph_store_.zero_copy_mapped(); }
+    hf::InGraphMoeCache& ingrph_cache_ref() { return ingrph_cache_; }
+    const hf::InGraphMoeCache& ingrph_cache_ref() const { return ingrph_cache_; }
 
     // Zero-sync M=1 GPU-side slot resolution API (100% HIP-Graph capturable!):
     //   1. resolve_m1_slots_gpu()    — GPU partitions top-K into VRAM hits vs misses into d_m1_desc_[0] & d_route_res_
@@ -119,13 +130,8 @@ public:
         cublasHandle_t cublas,
         cudaStream_t compute_stream);
 
-    MoeCacheStats stats() const { return stats_; }
-    void reset_counters() {
-        stats_.vram_hits = 0;
-        stats_.ram_misses = 0;
-        stats_.nvme_misses = 0;
-        stats_.dma_bytes = 0;
-    }
+    MoeCacheStats stats() const;
+    void reset_counters();
 
 private:
     struct LayerDesc {
@@ -281,6 +287,22 @@ private:
     void start_cpu_pool();
     void stop_cpu_pool();
     void run_cpu_m1_misses(const LayerDesc& ld, const int* miss_ids, const float* miss_w, int count);
+
+    // Opt-in CUDA-Graph-capturable In-Graph Zero-Copy MoE Cache (shares Tier-0 arena slice).
+    bool                      ingrph_cache_enabled_ = false;
+    hf::MappedHostExpertStore ingrph_store_;
+    hf::InGraphMoeCache       ingrph_cache_;
+    int                       ingrph_num_slots_     = 0;
+    size_t                    ingrph_bank_bytes_    = 0;
+    const int32_t*            d_pending_topk_ids_   = nullptr;
+    const float*              d_pending_topk_w_     = nullptr;
+    int32_t*                  h_prom_ids_           = nullptr;
+    int32_t*                  d_prom_ids_           = nullptr;
+    float*                    h_prom_w_             = nullptr;
+    float*                    d_prom_w_             = nullptr;
+    uint64_t                  m_gt_1_hits_          = 0;
+    uint64_t                  m_gt_1_misses_        = 0;
+    uint64_t                  m_gt_1_dma_bytes_     = 0;
 };
 
 } // namespace qwen4exp

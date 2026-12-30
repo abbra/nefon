@@ -880,11 +880,14 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         : (cfg_.min_vram ? (432ULL << 20) : (480ULL << 20));
     if (cfg_.min_vram && !cfg_.vram_arena_explicit) {
         // Compute tight minimal VRAM arena: fixed weights/dfly2/photon/state/scratch + Tier-2 hot tier + exact vram_kv_cap!
-        const int mv_ve = (cfg_.vram_experts > 0 && cfg_.vram_experts < ModelConfig::NUM_EXPERTS)
+        const bool moe_cache_requested = cfg_.moe_cache_fit || (cfg_.moe_cache_mib > 0);
+        const int mv_ve = (!moe_cache_requested && cfg_.vram_experts > 0 && cfg_.vram_experts < ModelConfig::NUM_EXPERTS)
             ? cfg_.vram_experts : ModelConfig::NUM_EXPERTS;
-        const size_t fixed_weights_bytes = (mv_ve < ModelConfig::NUM_EXPERTS)
-            ? ((1500ULL + static_cast<size_t>(mv_ve) * 64ULL) << 20)
-            : (17636ULL << 20); // Qwen4-35B-A3B EXL3 4bpw (~17,634.95 MiB full, or scaled by --vram-experts)
+        const size_t fixed_weights_bytes = moe_cache_requested
+            ? ((2280ULL << 20) + ((cfg_.moe_cache_mib > 0 ? cfg_.moe_cache_mib : 4096ULL) << 20))
+            : ((mv_ve < ModelConfig::NUM_EXPERTS)
+                ? ((1500ULL + static_cast<size_t>(mv_ve) * 64ULL) << 20)
+                : (17636ULL << 20)); // Qwen4-35B-A3B EXL3 4bpw (~17,634.95 MiB full, or scaled by --moe-cache / --vram-experts)
         const size_t dfly2_bytes   = (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) ? (117ULL << 20) : 0ULL;
         const size_t photon_bytes  = (cfg_.load_photon && !cfg_.photon_path.empty()) ? (144ULL << 20) : 0ULL;
         const size_t state_bytes   = 125ULL << 20;
@@ -955,11 +958,53 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         reinterpret_cast<void**>(const_cast<__nv_bfloat16**>(&d_embed_mapped_)),
         host_dma_.embed_table_ptr(), 0));
 
+    // 2b. Task 8: Plan In-Graph MoE Cache budget BEFORE loading routed trellis weights.
+    //     Strictly opt-in: gated on --moe-cache-fit or --moe-cache-mib > 0 so omitting
+    //     both flags (or setting NEFON_MOE_CACHE_FIT=0) keeps the legacy full-VRAM path
+    //     100% untouched even under --min-vram or tight VRAM arenas.
+    constexpr size_t kTrellisBytesPerExpert = MoEWeights::EXPERT_TRELLIS_U16_STRIDE * sizeof(uint16_t);
+    const MappedExpertLayout moe_layout = MappedExpertLayout::make(
+        ModelConfig::NUM_LAYERS, ModelConfig::NUM_EXPERTS,
+        kTrellisBytesPerExpert, kTrellisBytesPerExpert, kTrellisBytesPerExpert);
+    const size_t moe_slot_bytes = moe_layout.gate_stride + moe_layout.up_stride + moe_layout.down_stride;
+    const size_t all_routed_bytes =
+        static_cast<size_t>(ModelConfig::NUM_LAYERS) * ModelConfig::NUM_EXPERTS * moe_slot_bytes;
+    const size_t kv_min_pages =
+        (static_cast<size_t>(std::max(1, cfg_.kv_min_tokens)) + QsaPagedKvCache::PAGE_SIZE - 1) /
+        QsaPagedKvCache::PAGE_SIZE;
+    const size_t kv_min_bytes = kv_min_pages * 2949120ULL + (10ULL << 20);
+    const size_t explicit_moe_bytes = (cfg_.moe_cache_mib > 0) ? (cfg_.moe_cache_mib << 20) : 0ULL;
+    if (cfg_.moe_cache_fit || cfg_.moe_cache_mib > 0) {
+        const size_t non_routed_est =
+            (2560ULL << 20) + (130ULL << 20) + desired_scratch_bytes +
+            (cfg_.load_mtp ? (450ULL << 20) : 0ULL) +
+            ((cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) ? (140ULL << 20) : 0ULL) +
+            ((cfg_.load_dflash2 && !cfg_.dflash2_path.empty()) ? (160ULL << 20) : 0ULL) +
+            ((cfg_.load_photon && !cfg_.photon_path.empty()) ? (160ULL << 20) : 0ULL);
+        const size_t rem_est = (arena_.remaining() > non_routed_est) ? (arena_.remaining() - non_routed_est) : 0ULL;
+        moe_vram_plan_ = compute_moe_cache_budget(
+            rem_est, all_routed_bytes, moe_slot_bytes, kv_min_bytes,
+            explicit_moe_bytes, /*force_enable=*/true);
+        use_moe_cache_ = moe_vram_plan_.use_moe_cache;
+    } else {
+        moe_vram_plan_ = {};
+        use_moe_cache_ = false;
+    }
+    if (use_moe_cache_) {
+        if (!moe_host_store_.init(cfg_.device_id, moe_layout)) {
+            throw std::runtime_error("HyperFoldEngine: MappedHostExpertStore::init failed");
+        }
+        std::fprintf(stderr,
+                     "[Engine] MoE Cache Fit active: offloading %.2f GiB routed trellis to host slab (zero_copy=%s)\n",
+                     double(all_routed_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     moe_host_store_.zero_copy_mapped() ? "ON" : "OFF");
+    }
+
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
     // Auto-compute safe --vram-experts when running inside a 16 GB VRAM budget (< 18.2 GiB arena)
-    // and the user did not pass --vram-experts explicitly!
-    int eff_vram_experts = cfg_.vram_experts;
-    if (!cfg_.vram_experts_explicit && eff_vram_experts == 0 && target_arena_bytes < (18200ULL << 20)) {
+    // and neither --moe-cache-fit/--moe-cache-mib nor explicit --vram-experts was requested!
+    int eff_vram_experts = use_moe_cache_ ? 0 : cfg_.vram_experts;
+    if (!use_moe_cache_ && !cfg_.vram_experts_explicit && eff_vram_experts == 0 && target_arena_bytes < (18200ULL << 20)) {
         const size_t base_and_overhead = (3800ULL << 20); // ~1.45 GiB non-routed + ~2.35 GiB scratch/KV headroom
         const size_t avail_routed = (target_arena_bytes > base_and_overhead) ? (target_arena_bytes - base_and_overhead) : (1024ULL << 20);
         // 40 layers x 1.588 MiB/expert ~= 63.52 MiB per VRAM expert slot across all 40 layers
@@ -969,7 +1014,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                      double(target_arena_bytes) / (1024.0 * 1024.0), eff_vram_experts);
     }
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_,
-                  cfg_.mtp_model_path, eff_vram_experts, cfg_.hot_experts_path);
+                  cfg_.mtp_model_path, eff_vram_experts, cfg_.hot_experts_path,
+                  use_moe_cache_ ? &moe_host_store_ : nullptr);
     if (weights_.has_cpu_offload()) {
         global_cpu_exl3_pool().init(0);
         use_m1_cuda_graph_ = false; // Hybrid GPU+CPU offload synchronizes host worker pool per MoE layer
@@ -1036,7 +1082,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             max_batch_slots_ = std::clamp(req_batch, 1, MAX_BATCH_SLOTS);
             const size_t scratch_needed = desired_scratch_bytes;
             const size_t per_slot_bytes = (kv_mode != kvarn::KVarNMode::OFF) ? (136ULL << 20) : (128ULL << 20); // ~123.1 MiB + optional 7.5 MiB KVarN sink/tail
-            const size_t min_kv_bytes   = 512ULL << 20;
+            const size_t min_kv_bytes   = (512ULL << 20) + (use_moe_cache_ ? moe_vram_plan_.moe_cache_bytes : 0ULL);
             while (max_batch_slots_ > 1) {
                 const size_t rem = arena_.capacity() - arena_.used();
                 if (rem > scratch_needed + min_kv_bytes + static_cast<size_t>(max_batch_slots_ - 1) * per_slot_bytes) {
@@ -1150,6 +1196,43 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             }
             tier2_kv_.init_vram_hot_tier(arena_, resolved_t2_cache_blks, vram_idx_init, t2_idx_i8_init, min_kv_res);
         }
+    }
+
+    // 6b. Task 8: Allocate In-Graph MoE Cache VRAM Bank from remaining arena BEFORE KV claims the rest.
+    if (use_moe_cache_) {
+        moe_vram_plan_ = compute_moe_cache_budget(
+            arena_.remaining(), all_routed_bytes, moe_slot_bytes, kv_min_bytes,
+            explicit_moe_bytes, /*force_enable=*/true);
+        int num_slots = moe_vram_plan_.moe_cache_slots;
+        if (num_slots < 64) {
+            // Tight arena: ensure at least 64 slots (~96 MiB) so M=8 * top_k=8 fits without same-step clobber.
+            const size_t min_kv_floor = 64ULL << 20;
+            const size_t avail = (arena_.remaining() > min_kv_floor) ? (arena_.remaining() - min_kv_floor) : 0ULL;
+            num_slots = std::min(static_cast<int>(avail / moe_slot_bytes),
+                                 ModelConfig::NUM_LAYERS * ModelConfig::NUM_EXPERTS);
+        }
+        if (num_slots < 64) {
+            throw std::runtime_error(
+                "HyperFoldEngine: insufficient VRAM arena for In-Graph MoE Cache (only " +
+                std::to_string(num_slots) + " slots, need >= 64)");
+        }
+        const size_t bank_bytes = static_cast<size_t>(num_slots) * moe_slot_bytes;
+        d_moe_cache_bank_ = arena_.alloc(bank_bytes, "in_graph_moe_cache_bank", 256);
+        MoeCacheConfig mcfg{};
+        mcfg.num_layers = ModelConfig::NUM_LAYERS;
+        mcfg.num_experts = ModelConfig::NUM_EXPERTS;
+        mcfg.num_slots = num_slots;
+        mcfg.fill_ctas = std::max(1, cfg_.moe_fill_ctas);
+        mcfg.crf_halflife = 256.0f;
+        mcfg.enable_split_join = true;
+        moe_cache_.init(mcfg, moe_host_store_, d_moe_cache_bank_, bank_bytes, cfg_.device_id);
+        std::fprintf(stderr,
+                     "[Engine] In-Graph MoE Cache ENABLED: slots=%d (%.1f MiB VRAM, zero_copy=%s, fill_ctas=%d, kv_rem=%.1f MiB)\n",
+                     num_slots,
+                     double(bank_bytes) / (1024.0 * 1024.0),
+                     moe_host_store_.zero_copy_mapped() ? "ON" : "OFF",
+                     mcfg.fill_ctas,
+                     double(arena_.remaining()) / (1024.0 * 1024.0));
     }
 
     // 7. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
@@ -1461,6 +1544,7 @@ void HyperFoldEngine::destroy_m1_graphs() {
 void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
     if (B < 1 || B > MAX_BATCH_SLOTS || graph_batch_exec_[B][is_sparse] != nullptr) return;
 
+    if (use_moe_cache_) moe_cache_.sync_all(stream_compute_);
     cudaGraph_t graph = nullptr;
     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
 
@@ -1542,8 +1626,7 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, B, stream_compute_);
         }
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, B, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+        run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, B, /*use_aux=*/true);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -1572,6 +1655,7 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     state_.committed = slot;
     state_.working   = 1 - slot;
 
+    if (use_moe_cache_) moe_cache_.sync_all(stream_compute_);
     cudaGraph_t graph = nullptr;
     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
 
@@ -1642,8 +1726,7 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
         }
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+        run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, /*use_aux=*/true);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -1692,6 +1775,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
     const int saved_committed = state_.committed;
     state_.committed = slot;
 
+    if (use_moe_cache_) moe_cache_.sync_all(stream_compute_);
     cudaGraph_t graph = nullptr;
     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
 
@@ -1760,8 +1844,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
                 d_mixed_, cur_post, d_work_scratch_, cublas_, 1, stream_compute_);
         }
 
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, 1, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+        run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, 1, /*use_aux=*/true);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -1796,6 +1879,27 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
 
     state_.committed = saved_committed;
+}
+
+void HyperFoldEngine::run_moe_layer(
+    int layer_id, const half* x, const MoEWeights& moe, float* out_f32,
+    void* scratch, int M, bool use_aux
+) {
+    if (use_moe_cache_) {
+        launch_moe_forward_cached(
+            layer_id, moe_cache_, x, moe, out_f32, scratch, M, stream_compute_,
+            use_aux ? stream_aux_ : nullptr,
+            use_aux ? ev_fork_ : nullptr,
+            use_aux ? ev_join_ : nullptr,
+            cublas_);
+    } else {
+        launch_moe_forward(
+            x, moe, out_f32, scratch, M, stream_compute_,
+            use_aux ? stream_aux_ : nullptr,
+            use_aux ? ev_fork_ : nullptr,
+            use_aux ? ev_join_ : nullptr,
+            -1, cublas_);
+    }
 }
 
 void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
@@ -1841,6 +1945,13 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
 void HyperFoldEngine::release() {
     stop_prefetch_async();
     destroy_m1_graphs();
+    if (use_moe_cache_) {
+        if (stream_compute_) moe_cache_.sync_all(stream_compute_);
+        moe_cache_.release();
+        moe_host_store_.release();
+        d_moe_cache_bank_ = nullptr;
+        use_moe_cache_ = false;
+    }
     for (int i = 0; i < M1_PKT_RING; ++i) {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
     }
@@ -2671,8 +2782,7 @@ const float* HyperFoldEngine::forward_tokens(
             prof_end(t_hc_ms);
 
             prof_begin();
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
-                               nullptr, nullptr, nullptr, -1, cublas_);
+            run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk);
             prof_end(t_moe_ms);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
@@ -3208,8 +3318,7 @@ const float* HyperFoldEngine::prefill_slot(int slot, const int64_t* tokens, int 
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, d_work_scratch_, cublas_, chunk, stream_compute_);
             }
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_,
-                               nullptr, nullptr, nullptr, -1, cublas_);
+            run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
@@ -3602,8 +3711,7 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           nullptr, nullptr, nullptr, -1, cublas_);
+        run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -4552,8 +4660,7 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, d_work_scratch_, cublas_, M_batch, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_batch, stream_compute_,
-                                   nullptr, nullptr, nullptr, -1, cublas_);
+                run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_batch);
                 pend_y = d_sublayer_y_;
                 pend_post = cur_post;
                 std::swap(cur_post, alt_post);
@@ -5098,8 +5205,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, scratch_l02, cublas_, sub, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l02, sub, stream_compute_,
-                                   nullptr, nullptr, nullptr, -1, cublas_);
+                run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, scratch_l02, sub);
                 pend_y = d_sublayer_y_;
                 pend_post = cur_post;
                 std::swap(cur_post, alt_post);
@@ -5343,8 +5449,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, scratch_l339, cublas_, M_c2, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, scratch_l339, M_c2, stream_compute_,
-                               nullptr, nullptr, nullptr, -1, cublas_);
+            run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, scratch_l339, M_c2);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
@@ -5647,7 +5752,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 launch_gated_residual_mix(
                     d_streams_, lw.mlp_hc, pend_y, pend_post,
                     d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
-                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_);
+                run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub);
                 pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
                 if (dflash2_.loaded() && (tail_start + t_off + sub > total_M - Qwen4DFlash2::SWA)) {
                     const int tap_slot = dflash2_.tap_slot_for_layer(l);
@@ -5996,7 +6101,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                     launch_gated_residual_mix(
                         d_streams_, lw.mlp_hc, pend_y, pend_post,
                         d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
-                    launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_);
+                    run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub);
                     pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
                     if (need_df2_taps) {
                         const int tap_slot = dflash2_.tap_slot_for_layer(l);
@@ -6627,8 +6732,7 @@ void HyperFoldEngine::run_photon_trace_pair(
             launch_gated_residual_mix(
                 d_streams_, lw.mlp_hc, pend_y, pend_post,
                 d_mixed_, cur_post, d_work_scratch_, cublas_, sub, stream_compute_);
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub, stream_compute_,
-                               nullptr, nullptr, nullptr, -1, cublas_);
+            run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, sub);
             pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
 
             if (l == 2) {
@@ -6705,8 +6809,7 @@ void HyperFoldEngine::run_photon_trace_pair(
         launch_gated_residual_mix(
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M_c, stream_compute_);
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_c, stream_compute_,
-                           nullptr, nullptr, nullptr, -1, cublas_);
+        run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M_c);
         pend_y = d_sublayer_y_; pend_post = cur_post; std::swap(cur_post, alt_post);
     }
     if (h_out_coarse_gdn_s_f16) {
@@ -6918,8 +7021,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         pe(t_hc);
 
         pb();
-        launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_, -1, cublas_);
+        run_moe_layer(lw.layer_idx, d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, /*use_aux=*/true);
         pe(t_moe);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;

@@ -640,6 +640,8 @@ int main(int argc, char** argv) {
             }
             qopt.moe_ram_gib = opt.ecfg.moe_ram_gib;
             qopt.moe_tail_skip = opt.moe_tail_skip;
+            qopt.enable_ingraph_moe_cache = opt.ecfg.moe_cache_fit || (opt.ecfg.moe_cache_mib > 0);
+            qopt.moe_fill_ctas = opt.ecfg.moe_fill_ctas;
             qopt.hc_quant = opt.hc_quant;
             qopt.kv_cache_mode = opt.ecfg.kv_cache_mode;
             if (opt.ecfg.max_batch_slots > 0) {

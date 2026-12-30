@@ -15,6 +15,7 @@
 #include "cow_page_pool.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
+#include "in_graph_moe_cache.cuh"
 #include "model_weights.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
@@ -466,10 +467,26 @@ public:
     // hidden states in `chunk_mixed_hidden_gpu()` `[M, 2048]` FP16 (used by offline M3/M4 trace dumpers!)
     void forward_chunk_all_hidden(const int64_t* tokens, int M);
 
+    // Task 8/9: In-Graph MoE Cache telemetry accessors (for /health & /metrics).
+    bool moe_cache_enabled() const { return use_moe_cache_; }
+    bool moe_cache_zero_copy() const { return use_moe_cache_ && moe_host_store_.zero_copy_mapped(); }
+    int  moe_cache_slots() const { return use_moe_cache_ ? moe_cache_.config().num_slots : 0; }
+    double moe_cache_vram_mib() const {
+        return use_moe_cache_ ? (double(moe_cache_.bank_bytes()) / (1024.0 * 1024.0)) : 0.0;
+    }
+    MoeCacheStats moe_cache_stats() const {
+        return use_moe_cache_ ? moe_cache_.read_stats_sync(stream_compute_) : MoeCacheStats{};
+    }
+
 private:
     EngineRuntimeConfig cfg_{};
     StaticGpuArena arena_;
     HostHugePageDma host_dma_;
+    bool use_moe_cache_ = false;
+    MoeVramPlan moe_vram_plan_{};
+    MappedHostExpertStore moe_host_store_;
+    InGraphMoeCache moe_cache_;
+    void* d_moe_cache_bank_ = nullptr;
     Qwen4ModelWeights weights_;
     DualSlotRecurrentState state_;
     QsaPagedKvCache kv_;
@@ -603,6 +620,8 @@ private:
     void capture_batch_graph(int B, int is_sparse);
     void capture_mtp_graph(int draft_k, int is_sparse);
     void destroy_m1_graphs();
+    void run_moe_layer(int layer_id, const half* x, const MoEWeights& moe, float* out_f32,
+                       void* scratch, int M, bool use_aux = false);
 
     // Shared Batched Halo-Warmed Seeded Contiguous Exact 1x Span Refresher (Prefill Stage 3b + LazyPHOTON Decode!)
     void refresh_compressed_spans_exact(

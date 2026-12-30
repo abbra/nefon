@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "in_graph_moe_cache.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -1680,7 +1681,8 @@ void launch_exl3_flat_moe_dev(
     int bits_gu,
     int bits_dn,
     float swiglu_limit,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cudaEvent_t ev_wait_down
 ) {
     if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > 32 ||
         max_exp > Exl3FlatMoeOp::kMaxExp || max_rows > Exl3FlatMoeOp::kMaxRows ||
@@ -1734,6 +1736,12 @@ void launch_exl3_flat_moe_dev(
     const int w_sw = max_rows * (inter >> 7);
     wht128_swiglu_rot_flat_kernel<<<(w_sw + 7) / 8, 256, 0, stream>>>(
         d_op, partials_gu, interm_rot, max_rows, inter, k_grid_gu, swiglu_limit);
+
+    // Split-join: gate the down MMA on ev_wait_down so it joins only after the
+    // cache's down-bank fill has landed (graph-legal cudaStreamWaitEvent).
+    if (ev_wait_down != nullptr) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_wait_down, 0));
+    }
 
     run_mma(std::false_type{}, bits_dn, dim3(n_ctas_dn, k_grid_dn, max_exp), interm_rot, partials_dn, inter, H, k_grid_dn);
 
@@ -7513,6 +7521,147 @@ void launch_moe_forward(
         return;
     }
     launch_moe_decode_verify(x, moe, out_f32, scratch, M, stream, stream_aux, ev_fork, ev_join, fuse_override, cublas);
+}
+
+__global__ void moe_add_scaled_shared_kernel(
+    float* __restrict__ out_f32,
+    const float* __restrict__ shared_f32,
+    const float* __restrict__ shared_scale,
+    int M, int H
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = M * H;
+    if (idx >= total) return;
+    const int m = idx / H;
+    out_f32[idx] += shared_scale[m] * shared_f32[idx];
+}
+
+void launch_moe_forward_cached(
+    int layer_id,
+    InGraphMoeCache& cache,
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
+    cudaStream_t stream_aux,
+    cudaEvent_t ev_fork,
+    cudaEvent_t ev_join,
+    cublasHandle_t cublas
+) {
+    if (M <= 0) return;
+    if (M > 32) {
+        launch_moe_prefill_cached(layer_id, cache, x, moe, out_f32, scratch, M, stream, cublas);
+        return;
+    }
+    if (M > 8) {
+        for (int off = 0; off < M; off += 8) {
+            const int mb = std::min(8, M - off);
+            launch_moe_forward_cached(
+                layer_id, cache,
+                x + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE,
+                moe,
+                out_f32 + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE,
+                scratch, mb, stream, stream_aux, ev_fork, ev_join, cublas);
+        }
+        return;
+    }
+
+    // M in 1..8: 100% CUDA-Graph-capturable 2-pass split-join + overlapped shared expert.
+    const int max_slots = M * ModelConfig::TOP_K;
+    const bool has_aux = (stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool has_shared_lora = moe.shared_lora.active();
+    cudaStream_t sh_stream = has_aux ? stream_aux : stream;
+
+    ScratchBumpAllocator sb(scratch, 96ULL << 20);
+    auto* router_partials = sb.alloc_typed<float>(2ULL * M * 257);
+    auto* topk_ids        = sb.alloc_typed<int32_t>(max_slots);
+    auto* topk_weights    = sb.alloc_typed<float>(max_slots);
+    auto* shared_scale    = sb.alloc_typed<float>(M);
+    auto* items           = sb.alloc_typed<MoEExpertWorkItem>(max_slots);
+    auto* num_items       = sb.alloc_typed<int32_t>(1);
+    auto* sh_interm_rot   = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
+    auto* shared_out_f32  = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
+    void* sh_lin_scratch  = sb.alloc(has_shared_lora ? (4ULL << 20) : (32ULL << 20));
+    auto* d_hit_op        = sb.alloc_typed<Exl3FlatMoeOp>(1);
+    auto* d_miss_op       = sb.alloc_typed<Exl3FlatMoeOp>(1);
+    void* flat_scratch    = sb.alloc(36ULL << 20);
+
+    // 1. Fork 6-bpw Shared Expert onto aux stream (overlaps with router + cache fill + routed compute).
+    if (has_aux) {
+        HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+    }
+    if (has_shared_lora) {
+        launch_moe_shared_expert_with_lora(x, moe, shared_out_f32, sh_lin_scratch, M, sh_stream, cublas);
+    } else {
+        launch_moe_shared_gate_up_swiglu_6bit(x, moe, sh_interm_rot, sh_lin_scratch, M, sh_stream);
+        launch_exl3_linear_prerotated(
+            sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, sh_stream);
+    }
+    if (has_aux) {
+        HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+    }
+
+    // 2. Router GEMV + Top-8 softmax renormalization (exact match with launch_moe_decode_verify).
+    auto dispatch_router = [&]<int MCAP>() {
+        moe_router_gemv_batch_splitk_kernel<MCAP><<<dim3(2, 257), 128, 0, stream>>>(
+            x, moe.router_gate, moe.shared_expert_gate, router_partials, M);
+        moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
+            router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M);
+    };
+    switch (M) {
+        case 1: dispatch_router.template operator()<1>(); break;
+        case 2: dispatch_router.template operator()<2>(); break;
+        case 3: dispatch_router.template operator()<3>(); break;
+        case 4: dispatch_router.template operator()<4>(); break;
+        case 5: dispatch_router.template operator()<5>(); break;
+        case 6: dispatch_router.template operator()<6>(); break;
+        case 7: dispatch_router.template operator()<7>(); break;
+        default: dispatch_router.template operator()<8>(); break;
+    }
+
+    // 3. In-Graph MoE Cache: assign -> async fill (split-join) + async book -> build hit/miss ops.
+    HF_CUDA_CHECK(cudaMemsetAsync(
+        out_f32, 0, static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE * sizeof(float), stream));
+    cache.launch_assign(layer_id, topk_ids, topk_weights, M, ModelConfig::TOP_K, stream);
+    cache.launch_fill_async(stream);
+    cache.launch_book_async(stream);
+    launch_moe_cache_build_exl3_ops_resident_scales(
+        cache,
+        moe.gate_suh, moe.gate_svh,
+        moe.up_suh,   moe.up_svh,
+        moe.down_suh, moe.down_svh,
+        ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERMEDIATE,
+        d_hit_op, d_miss_op, stream);
+
+    // 4. Pass 1: resident hits (0 H2D wait, overlaps with miss fill on stream_fill_).
+    launch_exl3_flat_moe_dev(
+        d_hit_op, x, out_f32, flat_scratch,
+        Exl3FlatMoeOp::kMaxExp, Exl3FlatMoeOp::kMaxRows,
+        M, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERMEDIATE,
+        4, 4, 1e9f, stream, nullptr);
+
+    // 5. Pass 2: misses (split-join: start gate+up once ev_gu_done, down waits on ev_down_done).
+    cache.wait_gu_ready(stream);
+    launch_exl3_flat_moe_dev(
+        d_miss_op, x, out_f32, flat_scratch,
+        Exl3FlatMoeOp::kMaxExp, Exl3FlatMoeOp::kMaxRows,
+        M, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERMEDIATE,
+        4, 4, 1e9f, stream, cache.ev_down_done());
+
+    // 6. Join Shared Expert and add shared_scale[m] * shared_out_f32[m, h] to out_f32.
+    if (has_aux) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+    }
+    const int total_h = M * ModelConfig::HIDDEN_SIZE;
+    moe_add_scaled_shared_kernel<<<(total_h + 255) / 256, 256, 0, stream>>>(
+        out_f32, shared_out_f32, shared_scale, M, ModelConfig::HIDDEN_SIZE);
+
+    // 7. Join async bookkeeping before next layer touches the LRU.
+    cache.wait_book_ready(stream);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void test_launch_moe_router_top8_m1(

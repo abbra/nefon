@@ -121,6 +121,8 @@ private:
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     LiveTelemetry telemetry_;
+    mutable std::mutex moe_health_mtx_;
+    MoeCacheHealthInfo last_moe_health_{};
     void* svr_ptr_ = nullptr;
 
     // Continuous batching scheduler (active when engine_.max_batch_slots() > 1)

@@ -14,6 +14,7 @@
 #include "vision_tower.hpp"
 #include "lsa_auth.hpp"
 #include "lsa_memory_bank.hpp"
+#include "server_helpers.hpp"
 #include "web_ui.hpp"
 
 namespace hf {
@@ -145,6 +146,9 @@ private:
     } stats_;
     std::mutex finish_mtx_;
     std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason
+    std::mutex moe_stats_mtx_;
+    MoeCacheStats last_moe_stats_{};
+    MoeCacheHealthInfo snapshot_moe_cache_health();
     LiveTelemetry telemetry_;
     void record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
                         int spec_steps, int spec_accepted, int m1_steps,

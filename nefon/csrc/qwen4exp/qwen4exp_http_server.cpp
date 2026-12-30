@@ -409,7 +409,9 @@ void Qwen4ExpHttpServer::batch_loop() {
                 job->res.aborted = true;
                 job->res.finish_reason = "stop";
                 finish_job(s);
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[Qwen4ExpServer] prefill error: %s\n", e.what());
+                std::fflush(stderr);
                 engine_.set_cancel_check(nullptr);
                 job->res.aborted = true;
                 job->res.finish_reason = "error";
@@ -1018,6 +1020,7 @@ void Qwen4ExpHttpServer::run() {
         (void)cudaMemGetInfo(&free_b, &tot_b);
         nlohmann::json feats = nlohmann::json::array({"cancel", "think_budget", "moe_3tier_offload"});
         if (engine_.photon_enabled()) feats.push_back("photon");
+        if (engine_.ingraph_moe_cache_enabled()) feats.push_back("in_graph_moe_cache");
         if (vision_ && vision_->loaded()) feats.push_back("vision_tower");
         if (engine_.max_batch_slots() > 1) feats.push_back("continuous_batching");
         nlohmann::json j = {
@@ -1035,6 +1038,30 @@ void Qwen4ExpHttpServer::run() {
             {"vram_used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
             {"vram_total_mib", std::round(tot_b / 104857.6) / 10.0}
         };
+        if (engine_.ingraph_moe_cache_enabled()) {
+            MoeCacheHealthInfo info{};
+            std::unique_lock<std::mutex> glk(gen_mtx_, std::try_to_lock);
+            if (glk.owns_lock()) {
+                const auto ms = engine_.moe_stats();
+                info.enabled = true;
+                info.zero_copy = engine_.ingraph_moe_cache_zero_copy();
+                info.slots = ms.vram_slots;
+                info.vram_mib = double(ms.vram_bytes) / 1048576.0;
+                info.total_hits = ms.vram_hits;
+                info.total_misses = ms.ram_misses + ms.nvme_misses;
+                info.total_fill_bytes = ms.dma_bytes;
+                info.total_tokens = total_output_tokens_.load();
+                std::lock_guard<std::mutex> hlk(moe_health_mtx_);
+                last_moe_health_ = info;
+            } else {
+                std::lock_guard<std::mutex> hlk(moe_health_mtx_);
+                info = last_moe_health_;
+                info.enabled = true;
+                info.zero_copy = engine_.ingraph_moe_cache_zero_copy();
+                info.total_tokens = total_output_tokens_.load();
+            }
+            append_moe_cache_health_json(j, info);
+        }
         res.set_content(j.dump(), "application/json");
     });
 

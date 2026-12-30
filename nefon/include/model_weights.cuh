@@ -213,6 +213,8 @@ struct Qwen4ModelWeights {
     bool has_cpu_offload() const noexcept { return total_host_offload_bytes > 0; }
 
     // Load entire text-only backbone into `arena` + Engram/Embed into `host_dma` (zero repacking).
+    // If `moe_host_store` is non-null, routed MoE trellis weights are loaded directly into
+    // `moe_host_store` (zero-copy mapped host slab) while suh/svh scales stay resident in `arena`.
     void load(const std::string& model_dir,
               StaticGpuArena& arena,
               HostHugePageDma& host_dma,
@@ -220,7 +222,8 @@ struct Qwen4ModelWeights {
               cudaStream_t stream = nullptr,
               const std::string& mtp_model_path = "",
               int vram_experts = 0,
-              const std::string& hot_experts_path = "");
+              const std::string& hot_experts_path = "",
+              class MappedHostExpertStore* moe_host_store = nullptr);
 
     // Load optional PEFT LoRA adapter (QSA + Shared-Expert; adapter_config.json + adapter_model.safetensors) into `arena`.
     void load_peft_lora(const std::string& lora_dir,

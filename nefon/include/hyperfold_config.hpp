@@ -222,6 +222,11 @@ struct EngineRuntimeConfig {
     int max_batch_slots = 0;
     // Host RAM budget (GiB) for Tier-1 MoE offloading / background page-cache warming (qwen4exp; 0 = auto)
     size_t moe_ram_gib = 0;
+    // Task 8: In-Graph Zero-Copy MoE Cache for oversized models
+    bool moe_cache_fit = false;
+    size_t moe_cache_mib = 0;
+    int kv_min_tokens = 16384;
+    int moe_fill_ctas = 4;
     // Issue #37: Cold-expert CPU EXL3 offload for 16 GB GPUs:
     //   0 = all experts in VRAM (default on >=20 GiB GPUs; auto-fits when --vram-arena-mib < 18200)
     //   1..255 = keep top-N hottest routed experts/layer in VRAM, offload (256-N) to DDR5 CPU SIMD pool

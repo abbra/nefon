@@ -55,6 +55,8 @@ set(NEFON_INCLUDE_DIRS
 set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
     csrc/runtime/host_hugepage_dma.cu
+    csrc/runtime/mapped_host_store.cu
+    csrc/runtime/in_graph_moe_cache.cu
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
@@ -218,6 +220,10 @@ if(BUILD_TESTING)
             tests/test_fixed_frame_kv.cu tests/test_mtp_idx_reuse.cu
             tests/test_mtp_graph_telemetry.cu
             tests/test_exl3_multi_bpw.cu tests/test_exl3_mixed_bitrate.cu
+            tests/test_mapped_host_store.cu tests/test_moe_cache_fill_ldcs.cu tests/test_moe_cache_gpu_lru.cu
+            tests/test_moe_cache_exl3_graph.cu tests/test_moe_cache_prefill_borrow.cu
+            tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
+            tests/test_qwen4exp_moe_cache_parity.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -263,6 +269,54 @@ if(BUILD_TESTING)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
 
+    # In-Graph MoE cache: 8-class Decayed-CRF LRU policy golden model (CPU, 0 VRAM).
+    add_executable(test_moe_cache_policy tests/test_moe_cache_policy.cpp)
+    target_link_libraries(test_moe_cache_policy PRIVATE nefon_core)
+    add_test(NAME moe_cache_policy COMMAND test_moe_cache_policy)
+
+    # In-Graph MoE cache: streaming __ldcs fill kernels (GPU, < 16 MiB VRAM).
+    add_executable(test_moe_cache_fill_ldcs tests/test_moe_cache_fill_ldcs.cu)
+    target_link_libraries(test_moe_cache_fill_ldcs PRIVATE nefon_core)
+    add_test(NAME moe_cache_fill_ldcs COMMAND test_moe_cache_fill_ldcs)
+    set_tests_properties(moe_cache_fill_ldcs PROPERTIES LABELS "gpu")
+
+    # In-Graph MoE cache: GPU-resident assign/book kernels, bit-exact vs CPU golden
+    # model (GPU, < 8 MiB VRAM).
+    add_executable(test_moe_cache_gpu_lru tests/test_moe_cache_gpu_lru.cu)
+    target_link_libraries(test_moe_cache_gpu_lru PRIVATE nefon_core)
+    add_test(NAME moe_cache_gpu_lru COMMAND test_moe_cache_gpu_lru)
+    set_tests_properties(moe_cache_gpu_lru PROPERTIES LABELS "gpu")
+
+    # In-Graph MoE cache: Exl3FlatMoeOp split-join + single-CUDA-graph multi-layer
+    # end-to-end (GPU, < 24 MiB VRAM).
+    add_executable(test_moe_cache_exl3_graph tests/test_moe_cache_exl3_graph.cu)
+    target_link_libraries(test_moe_cache_exl3_graph PRIVATE nefon_core)
+    add_test(NAME moe_cache_exl3_graph COMMAND test_moe_cache_exl3_graph)
+    set_tests_properties(moe_cache_exl3_graph PROPERTIES LABELS "gpu")
+
+    # In-Graph MoE cache: selective prefill streaming with borrowed VRAM (M > 32,
+    # GPU, < 24 MiB VRAM).
+    add_executable(test_moe_cache_prefill_borrow tests/test_moe_cache_prefill_borrow.cu)
+    target_link_libraries(test_moe_cache_prefill_borrow PRIVATE nefon_core)
+    add_test(NAME moe_cache_prefill_borrow COMMAND test_moe_cache_prefill_borrow)
+    set_tests_properties(moe_cache_prefill_borrow PROPERTIES LABELS "gpu")
+    # In-Graph MoE cache: HyperFoldEngine --moe-cache-fit budget planner, CLI flags,
+    # and synthetic EXL3 resident-scales + cached-trellis parity (GPU, < 32 MiB VRAM).
+    add_executable(test_hyperfold_moe_cache_fit tests/test_hyperfold_moe_cache_fit.cu)
+    target_link_libraries(test_hyperfold_moe_cache_fit PRIVATE nefon_core)
+    add_test(NAME hyperfold_moe_cache_fit COMMAND test_hyperfold_moe_cache_fit)
+    set_tests_properties(hyperfold_moe_cache_fit PROPERTIES LABELS "gpu")
+
+    # In-Graph MoE cache: Qwen4ExpMoePool (GGUF heterogeneous quants, top-K=10)
+    # legacy vs InGraphMoeCache parity + single-CUDA-graph 2-layer replay (GPU, < 48 MiB VRAM).
+    add_executable(test_qwen4exp_moe_cache_parity tests/test_qwen4exp_moe_cache_parity.cu)
+    target_link_libraries(test_qwen4exp_moe_cache_parity PRIVATE nefon_core)
+    add_test(NAME qwen4exp_moe_cache_parity COMMAND test_qwen4exp_moe_cache_parity)
+    set_tests_properties(qwen4exp_moe_cache_parity PROPERTIES LABELS "gpu")
+    # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
+    add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
+    target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
+
     # Exact FP64 OpenAI logprobs + binary NFLG v1 eval-logits / KL / PPL unit tests (CPU).
     add_executable(test_eval_logits tests/test_eval_logits.cpp)
     target_include_directories(test_eval_logits PRIVATE ${NEFON_INCLUDE_DIRS})
@@ -279,7 +333,6 @@ if(BUILD_TESTING)
     add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
     target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
     add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
-
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
@@ -613,6 +666,12 @@ if(BUILD_TESTING)
         add_executable(dsv41_dump_h20 tools/dsv41_dump_h20.cu)
         target_link_libraries(dsv41_dump_h20 PRIVATE nefon_core)
     endif()
+
+    # MappedHostExpertStore: zero-copy HugePage host RAM for oversized MoE experts (Task 1).
+    add_executable(test_mapped_host_store tests/test_mapped_host_store.cu)
+    target_link_libraries(test_mapped_host_store PRIVATE nefon_core)
+    add_test(NAME mapped_host_store COMMAND test_mapped_host_store)
+    set_tests_properties(mapped_host_store PROPERTIES LABELS "gpu")
 
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
