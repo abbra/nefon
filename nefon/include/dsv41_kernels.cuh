@@ -681,6 +681,13 @@ void launch_dsv41_moe_route(
 );
 
 // Full MoE forward (Shared + Routed across VRAM resident & Pinned-Host cold experts via pipelined DMA ring!)
+struct Dsv41PrefillColdHook {
+    // Called after ws.cpu_cold_list[0..n_cold) and ws.cpu_counts/offs/rows/wts are ready,
+    // BEFORE GPU issues cold-expert DMA. Setting skip_cold[ci] = 1 omits expert ci from GPU DMA & LRU.
+    void (*on_cold_ready)(void* ctx, int n_cold, uint8_t* skip_cold) = nullptr;
+    void* ctx = nullptr;
+};
+
 void launch_dsv41_moe_forward(
     Dsv41DeviceWorkspace& ws,
     const Dsv41DenseLayerWeights& lw,
@@ -689,7 +696,8 @@ void launch_dsv41_moe_forward(
     const float* d_topk_w,       // [T, top_k] (device!)
     int T, int H, int inter, int top_k, float swiglu_limit,
     float* d_out_f32,            // [T, H]
-    cudaStream_t stream
+    cudaStream_t stream,
+    Dsv41PrefillColdHook cold_hook = {}
 );
 
 // Zero-sync GPU-resident MoE forward for T <= 8 (falls back to launch_dsv41_moe_forward when ineligible).

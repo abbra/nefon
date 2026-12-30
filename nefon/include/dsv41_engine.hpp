@@ -356,6 +356,12 @@ public:
     void set_cpu_cold_min_gpu(int v) { cpu_cold_min_gpu_ = v; }
     float cpu_cold_credit() const { return cpu_cold_credit_; }
     void set_cpu_cold_credit(float v) { cpu_cold_credit_ = v; }
+    int pf_cpu_max_t() const { return pf_cpu_max_t_; }
+    void set_pf_cpu_max_t(int v) { pf_cpu_max_t_ = v; }
+    int pf_cpu_max_m() const { return pf_cpu_max_m_; }
+    void set_pf_cpu_max_m(int v) { pf_cpu_max_m_ = v; }
+    float pf_cpu_ratio() const { return pf_cpu_ratio_; }
+    void set_pf_cpu_ratio(float v) { pf_cpu_ratio_ = v; }
     void clear_prefix_cache();
     size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
     size_t prefix_cache_entries() const { return prefix_cache_.size(); }
@@ -505,6 +511,9 @@ private:
     int cpu_cold_max_m_ = -1;       // <0 => use env NEFON_DSV41_CPU_COLD_MAX_M (default 2)
     int cpu_cold_min_gpu_ = -1;     // <0 => use env NEFON_DSV41_CPU_COLD_MIN_GPU (default 1)
     float cpu_cold_credit_ = -1.0f; // <0 => use env NEFON_DSV41_CPU_COLD_CREDIT (default 0.0 ms)
+    int pf_cpu_max_t_ = -1;         // <0 => use env NEFON_DSV41_PREFILL_CPU_MAX_T (default 1280); 0=off
+    int pf_cpu_max_m_ = -1;         // <0 => use env NEFON_DSV41_PREFILL_CPU_MAX_M (default 6)
+    float pf_cpu_ratio_ = -1.0f;    // <0 => use env NEFON_DSV41_PREFILL_CPU_RATIO (default 0.80)
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;
@@ -653,6 +662,11 @@ private:
     int32_t*         h_ragged_keep_pin_ = nullptr;
     half*            h_x_cpu_f16_ = nullptr;  // pinned [32, H] D2H MoE input for CPU cold pool
     float*           h_y_cpu_f32_ = nullptr;  // pinned [32, H] CPU cold-expert partial sum
+    half*            h_x_pf_f16_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
+    float*           h_y_pf_f32_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
+    int              h_pf_cpu_cap_t_ = 0;
+    cudaEvent_t      ev_pf_x_ready_ = nullptr;
+    cudaEvent_t      ev_pf_x_done_  = nullptr;
     Dsv41CpuExl3Pool cpu_exl3_pool_;
     double           tp4_pcie_mib_per_ms_[4] = {19.0, 19.0, 19.0, 19.0};
     uint8_t* h_eg_codes_pin_[2] = {};

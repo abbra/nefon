@@ -298,6 +298,141 @@ int main() {
         ws.release();
     }
 
+    // 4. NEF-06 Prefill Hybrid CPU+GPU parity via launch_dsv41_moe_forward + Dsv41PrefillColdHook (T=128, M<=6)
+    {
+        const int T = 128, H = 5120, inter = 768, E = 16, top_k = 2;
+        const auto lay = Dsv41ExpertBlobLayout::make(H, inter, 3, 3, 3);
+        const auto sh_lay = Dsv41ExpertBlobLayout::make(H, inter, 3, 3, 3);
+        std::vector<std::vector<uint8_t>> blobs(E);
+        std::vector<uint8_t> sh_blob = make_random_expert_blob(sh_lay, 888);
+        uint8_t* d_sh_blob = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_sh_blob, sh_lay.total_bytes));
+        HF_CUDA_CHECK(cudaMemcpy(d_sh_blob, sh_blob.data(), sh_lay.total_bytes, cudaMemcpyHostToDevice));
+
+        Dsv41DenseLayerWeights lw;
+        lw.layer_id = 7;
+        lw.num_experts = E;
+        lw.expert_layout = lay;
+        sh_lay.build_views(d_sh_blob, lw.shared_w1, lw.shared_w3, lw.shared_w2);
+        lw.expert_vram_ptrs.assign(E, nullptr);
+        lw.expert_host_ptrs.resize(E);
+        for (int e = 0; e < E; ++e) {
+            blobs[e] = make_random_expert_blob(lay, 900 + e);
+            lw.expert_host_ptrs[e] = blobs[e].data();
+        }
+
+        std::mt19937 rng4(2026);
+        std::normal_distribution<float> nd4(0.0f, 0.35f);
+        std::vector<half> hx(static_cast<size_t>(T) * H);
+        for (auto& v : hx) v = __float2half_rn(nd4(rng4));
+        // Route tokens so experts 0..7 get small M (2..4 tokens each -> CPU), experts 8..15 get larger M (GPU)
+        std::vector<int32_t> h_idx(T * top_k);
+        std::vector<float> h_wts(T * top_k);
+        for (int t = 0; t < T; ++t) {
+            if (t < 24) {
+                h_idx[t * 2 + 0] = t % 8;        // 3 tokens each on exp 0..7
+                h_idx[t * 2 + 1] = 8 + (t % 8);
+            } else {
+                h_idx[t * 2 + 0] = 8 + (t % 8);
+                h_idx[t * 2 + 1] = 8 + ((t + 3) % 8);
+            }
+            h_wts[t * 2 + 0] = 0.55f;
+            h_wts[t * 2 + 1] = 0.45f;
+        }
+
+        Dsv41DeviceWorkspace ws;
+        ws.init_engine(0, T, 64);
+        ws.init_lru(lay.total_bytes * 16, lay.total_bytes);
+
+        half* d_x = nullptr;
+        int32_t* d_idx = nullptr;
+        float* d_wts = nullptr;
+        float* d_out_gpu = nullptr;
+        float* d_out_hyb = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&d_x, hx.size() * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&d_idx, h_idx.size() * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMalloc(&d_wts, h_wts.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out_gpu, static_cast<size_t>(T) * H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_out_hyb, static_cast<size_t>(T) * H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_idx, h_idx.data(), h_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Run A: 100% GPU prefill MoE
+        launch_dsv41_moe_forward(ws, lw, d_x, d_idx, d_wts, T, H, inter, top_k, kLim, d_out_gpu, ws.compute_stream);
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws.compute_stream));
+
+        // Run B: Hybrid prefill MoE via Dsv41PrefillColdHook (offload M <= 4 experts 0..7 to CPU)
+        ws.lru.clear();
+        std::vector<float> y_cpu_pf(static_cast<size_t>(T) * H, 0.0f);
+        struct HookCtx {
+            Dsv41DeviceWorkspace* ws;
+            const Dsv41DenseLayerWeights* lw;
+            Dsv41CpuExl3Pool* pool;
+            const half* hx;
+            float* hy;
+            int T, H;
+            float lim;
+            int n_offloaded = 0;
+        } hctx{&ws, &lw, &pool, hx.data(), y_cpu_pf.data(), T, H, kLim, 0};
+
+        Dsv41PrefillColdHook hook;
+        hook.ctx = &hctx;
+        hook.on_cold_ready = [](void* p, int n_cold, uint8_t* skip_cold) {
+            auto* c = static_cast<HookCtx*>(p);
+            std::vector<Tp4ColdShardTask> tasks;
+            for (int ci = 0; ci < n_cold; ++ci) {
+                const int e = c->ws->cpu_cold_list[ci];
+                const int mc = c->ws->cpu_counts[e];
+                if (mc <= 4) {
+                    skip_cold[ci] = 1;
+                    Tp4ColdShardTask tk;
+                    tk.lw = c->lw;
+                    tk.expert_id = e;
+                    tk.M = mc;
+                    const int off0 = c->ws->cpu_offs[e];
+                    for (int i = 0; i < mc; ++i) {
+                        tk.rows[i] = c->ws->h_moe_rows_flat[off0 + i];
+                        tk.wts[i]  = c->ws->h_moe_wts_flat[off0 + i];
+                    }
+                    tasks.push_back(tk);
+                }
+            }
+            c->n_offloaded = static_cast<int>(tasks.size());
+            if (!tasks.empty()) {
+                c->pool->dispatch_tp4_cold_shards(tasks.data(), static_cast<int>(tasks.size()),
+                                                  c->hx, c->T, c->H, c->lim, c->hy, false);
+            }
+        };
+
+        launch_dsv41_moe_forward(ws, lw, d_x, d_idx, d_wts, T, H, inter, top_k, kLim, d_out_hyb, ws.compute_stream, hook);
+        pool.wait_tp4_cold_shards();
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws.compute_stream));
+
+        check(hctx.n_offloaded == 8, "NEF-06 hook offloaded all 8 small-M (M=3) cold experts to CPU");
+        bool cpu_clean = true, gpu_loaded = true;
+        for (int e = 0; e < 8; ++e) if (ws.lru.peek_slot(7, e) >= 0) cpu_clean = false;
+        for (int e = 8; e < 16; ++e) if (ws.lru.peek_slot(7, e) < 0) gpu_loaded = false;
+        check(cpu_clean, "NEF-06 CPU-offloaded prefill experts do NOT pollute GPU LRU");
+        check(gpu_loaded, "NEF-06 GPU-assigned prefill experts ARE cached in GPU LRU");
+
+        std::vector<float> yg(static_cast<size_t>(T) * H), yh(static_cast<size_t>(T) * H);
+        HF_CUDA_CHECK(cudaMemcpy(yg.data(), d_out_gpu, yg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(yh.data(), d_out_hyb, yh.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < yh.size(); ++i) yh[i] += y_cpu_pf[i];
+
+        double cos_p = 0.0, rrms_p = 0.0;
+        calc_metrics(yh.data(), yg.data(), yg.size(), cos_p, rrms_p);
+        char msg4[160];
+        std::snprintf(msg4, sizeof(msg4), "NEF-06 Hybrid prefill MoE (T=%d, 8 CPU + 8 GPU) vs 100%% GPU: cos=%.6f rel_rms=%.6f",
+                      T, cos_p, rrms_p);
+        check(cos_p > 0.9999 && rrms_p < 0.0025, msg4);
+
+        cudaFree(d_sh_blob); cudaFree(d_x); cudaFree(d_idx); cudaFree(d_wts);
+        cudaFree(d_out_gpu); cudaFree(d_out_hyb);
+        ws.release();
+    }
+
     pool.shutdown();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

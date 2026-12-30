@@ -2389,6 +2389,15 @@ void Dsv41HttpServer::run() {
             if (body.contains("cpu_cold_credit") && body["cpu_cold_credit"].is_number()) {
                 engine_.set_cpu_cold_credit(std::clamp(body["cpu_cold_credit"].get<float>(), -1.0f, 1.0f));
             }
+            if (body.contains("pf_cpu_max_t") && body["pf_cpu_max_t"].is_number_integer()) {
+                engine_.set_pf_cpu_max_t(std::clamp(body["pf_cpu_max_t"].get<int>(), -1, 8192));
+            }
+            if (body.contains("pf_cpu_max_m") && body["pf_cpu_max_m"].is_number_integer()) {
+                engine_.set_pf_cpu_max_m(std::clamp(body["pf_cpu_max_m"].get<int>(), -1, 8));
+            }
+            if (body.contains("pf_cpu_ratio") && body["pf_cpu_ratio"].is_number()) {
+                engine_.set_pf_cpu_ratio(std::clamp(body["pf_cpu_ratio"].get<float>(), -1.0f, 4.0f));
+            }
             if (body.contains("clear_prefix_cache") && body["clear_prefix_cache"].is_boolean() && body["clear_prefix_cache"].get<bool>()) {
                 engine_.clear_prefix_cache();
             }
@@ -2413,7 +2422,10 @@ void Dsv41HttpServer::run() {
             {"cpu_cold_ratio", engine_.cpu_cold_ratio()},
             {"cpu_cold_max_m", engine_.cpu_cold_max_m()},
             {"cpu_cold_min_gpu", engine_.cpu_cold_min_gpu()},
-            {"cpu_cold_credit", engine_.cpu_cold_credit()}
+            {"cpu_cold_credit", engine_.cpu_cold_credit()},
+            {"pf_cpu_max_t", engine_.pf_cpu_max_t()},
+            {"pf_cpu_max_m", engine_.pf_cpu_max_m()},
+            {"pf_cpu_ratio", engine_.pf_cpu_ratio()}
         }), "application/json");
     });
 

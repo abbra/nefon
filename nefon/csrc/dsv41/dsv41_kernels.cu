@@ -3984,7 +3984,8 @@ void launch_dsv41_moe_forward(
     Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw,
     const half* d_x_f16, const int32_t* d_topk_idx, const float* d_topk_w,
     int T, int H, int inter, int top_k, float swiglu_limit,
-    float* d_out_f32, cudaStream_t stream
+    float* d_out_f32, cudaStream_t stream,
+    Dsv41PrefillColdHook cold_hook
 ) {
     if (T <= 0) return;
     if (T > ws.moe_cap_t) {
@@ -4085,6 +4086,20 @@ void launch_dsv41_moe_forward(
                 ws.cpu_cold_list[n_cold++] = e;
             }
         }
+    }
+
+    if (cold_hook.on_cold_ready != nullptr) {
+        uint8_t skip_cold[Dsv41GpuExpertLru::kMaxExperts] = {};
+        cold_hook.on_cold_ready(cold_hook.ctx, n_cold, skip_cold);
+        int kept = 0;
+        for (int ci = 0; ci < n_cold; ++ci) {
+            if (!skip_cold[ci]) ws.cpu_cold_list[kept++] = ws.cpu_cold_list[ci];
+        }
+        n_cold = kept;
+    }
+    if (T > 32 && n_cold > 1) {
+        std::sort(ws.cpu_cold_list, ws.cpu_cold_list + n_cold,
+                  [&](int a, int b) { return ws.cpu_counts[a] > ws.cpu_counts[b]; });
     }
 
     const bool use_lru_dma = (ws.lru.capacity > 0);
