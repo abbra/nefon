@@ -464,6 +464,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.vram_arena_explicit = true;  // keep ServeCliOptions flag in sync for main_serve.cpp arena sizing
         }
         else if (a == "--moe-ram-gib") opt.ecfg.moe_ram_gib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--vram-experts") {
+            int ve = std::stoi(next());
+            if (ve < 0 || ve > ModelConfig::NUM_EXPERTS) {
+                throw std::invalid_argument("--vram-experts must be in [0, 256]");
+            }
+            opt.ecfg.vram_experts = ve;
+            opt.ecfg.vram_experts_explicit = true;
+        }
+        else if (a == "--hot-experts") opt.ecfg.hot_experts_path = next();
         else if (a == "--moe-tail-skip") {
             float ts = std::stof(next());
             if (!(ts >= 0.0f) || ts > 0.5f) throw std::invalid_argument("--moe-tail-skip must be in [0.0, 0.5]");
@@ -614,6 +623,7 @@ inline void print_serve_usage() {
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..32>] [--moe-ram-gib <GiB>] "
+                "[--vram-experts <0..256>] [--hot-experts <path>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
                 "       Offline exact FP32 logit / PPL evaluation: [--eval-logits <prompts.jsonl> --out <logits.bin> [--eval-logits-topk <0=full|1024>] [--eval-ppl]]\n"

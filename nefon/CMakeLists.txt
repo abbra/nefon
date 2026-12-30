@@ -95,6 +95,7 @@ set(NEFON_HOST_SOURCES
     csrc/runtime/safetensors_loader.cpp
     csrc/runtime/prefix_disk_spill.cpp
     csrc/runtime/gguf_loader.cpp
+    csrc/exl3_sm86/cpu_exl3_moe.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
       csrc/multimodal/video_ingest.cpp
@@ -437,6 +438,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_mtp_sidecar_catchup.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_photon_calibrate_roundtrip.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_moe_fanout_telemetry.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_cpu_exl3_moe.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)
@@ -482,6 +484,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_moe_fanout_telemetry PRIVATE nefon_core)
     add_test(NAME moe_fanout_telemetry COMMAND test_moe_fanout_telemetry)
     set_tests_properties(moe_fanout_telemetry PROPERTIES LABELS "gpu")
+    add_executable(test_cpu_exl3_moe tests/test_cpu_exl3_moe.cu)
+    target_link_libraries(test_cpu_exl3_moe PRIVATE nefon_core)
+    add_test(NAME cpu_exl3_moe COMMAND test_cpu_exl3_moe)
+    set_tests_properties(cpu_exl3_moe PROPERTIES LABELS "gpu")
     add_executable(test_nvfp4_mxfp8 tests/test_nvfp4_mxfp8.cu)
     target_link_libraries(test_nvfp4_mxfp8 PRIVATE nefon_core)
     add_test(NAME nvfp4_mxfp8 COMMAND test_nvfp4_mxfp8)

@@ -880,7 +880,11 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         : (cfg_.min_vram ? (432ULL << 20) : (480ULL << 20));
     if (cfg_.min_vram && !cfg_.vram_arena_explicit) {
         // Compute tight minimal VRAM arena: fixed weights/dfly2/photon/state/scratch + Tier-2 hot tier + exact vram_kv_cap!
-        const size_t fixed_weights_bytes = 17636ULL << 20; // Qwen4-35B-A3B EXL3 4bpw (~17,634.95 MiB)
+        const int mv_ve = (cfg_.vram_experts > 0 && cfg_.vram_experts < ModelConfig::NUM_EXPERTS)
+            ? cfg_.vram_experts : ModelConfig::NUM_EXPERTS;
+        const size_t fixed_weights_bytes = (mv_ve < ModelConfig::NUM_EXPERTS)
+            ? ((1500ULL + static_cast<size_t>(mv_ve) * 64ULL) << 20)
+            : (17636ULL << 20); // Qwen4-35B-A3B EXL3 4bpw (~17,634.95 MiB full, or scaled by --vram-experts)
         const size_t dfly2_bytes   = (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) ? (117ULL << 20) : 0ULL;
         const size_t photon_bytes  = (cfg_.load_photon && !cfg_.photon_path.empty()) ? (144ULL << 20) : 0ULL;
         const size_t state_bytes   = 125ULL << 20;
@@ -930,7 +934,27 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         host_dma_.embed_table_ptr(), 0));
 
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
-    weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_, cfg_.mtp_model_path);
+    // Auto-compute safe --vram-experts when running inside a 16 GB VRAM budget (< 18.2 GiB arena)
+    // and the user did not pass --vram-experts explicitly!
+    int eff_vram_experts = cfg_.vram_experts;
+    if (!cfg_.vram_experts_explicit && eff_vram_experts == 0 && target_arena_bytes < (18200ULL << 20)) {
+        const size_t base_and_overhead = (3800ULL << 20); // ~1.45 GiB non-routed + ~2.35 GiB scratch/KV headroom
+        const size_t avail_routed = (target_arena_bytes > base_and_overhead) ? (target_arena_bytes - base_and_overhead) : (1024ULL << 20);
+        // 40 layers x 1.588 MiB/expert ~= 63.52 MiB per VRAM expert slot across all 40 layers
+        eff_vram_experts = std::clamp(static_cast<int>(avail_routed / (64ULL << 20)), 16, ModelConfig::NUM_EXPERTS - 1);
+        std::fprintf(stderr,
+                     "[Engine] Low-VRAM arena (%.0f MiB): auto-enabling cold-expert CPU offload (--vram-experts %d/256)\n",
+                     double(target_arena_bytes) / (1024.0 * 1024.0), eff_vram_experts);
+    }
+    weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_,
+                  cfg_.mtp_model_path, eff_vram_experts, cfg_.hot_experts_path);
+    if (weights_.has_cpu_offload()) {
+        global_cpu_exl3_pool().init(0);
+        use_m1_cuda_graph_ = false; // Hybrid GPU+CPU offload synchronizes host worker pool per MoE layer
+        std::fprintf(stderr,
+                     "[Engine] CPU EXL3 cold-expert pool active (%d threads, eager hybrid MoE dispatch)\n",
+                     global_cpu_exl3_pool().num_threads());
+    }
 
     // 3a. Optional PEFT LoRA adapter (QSA + Shared-Expert FP16)
     if (!cfg_.lora_dir.empty()) {

@@ -7255,6 +7255,235 @@ void launch_moe_decode_verify(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// Issue #37: Remap original expert IDs [0..255] -> VRAM hot slot [0..N-1], building a
+// compact hot-only worklist while zeroing hot_topk_weights for CPU-cold slots so GPU
+// kernels never read out-of-bounds VRAM slots and cold slots contribute 0.0f on GPU!
+__global__ __launch_bounds__(256)
+void moe_remap_hot_worklist_kernel(
+    const int32_t* __restrict__ orig_topk_ids,      // [M * 8]
+    const float* __restrict__ orig_topk_weights,    // [M * 8]
+    const int32_t* __restrict__ d_expert_to_vram,   // [256] (>=0 hot slot, -1 cold)
+    int32_t* __restrict__ hot_topk_ids,             // [M * 8]
+    float* __restrict__ hot_topk_weights,           // [M * 8]
+    MoEExpertWorkItem* __restrict__ hot_items,      // [M * 8]
+    int32_t* __restrict__ num_hot_items,            // [1]
+    int M_act
+) {
+    const int tid  = threadIdx.x; // 0..255 (covers all 256 possible VRAM slots!)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int total_slots = M_act * 8;
+
+    __shared__ uint64_t s_mask_lo[256];
+    __shared__ uint64_t s_mask_hi[256];
+    __shared__ float    s_hot_w[128];
+    __shared__ uint32_t s_warp_cnt[8];
+
+    s_mask_lo[tid] = 0ULL;
+    s_mask_hi[tid] = 0ULL;
+    __syncthreads();
+
+    if (tid < total_slots) {
+        const int orig_e = orig_topk_ids[tid];
+        const int vs = (orig_e >= 0 && orig_e < ModelConfig::NUM_EXPERTS) ? __ldg(d_expert_to_vram + orig_e) : -1;
+        if (vs >= 0) {
+            hot_topk_ids[tid] = vs;
+            const float w = orig_topk_weights[tid];
+            hot_topk_weights[tid] = w;
+            s_hot_w[tid] = w;
+            if (tid < 64) {
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_lo[vs]), 1ULL << tid);
+            } else {
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_hi[vs]), 1ULL << (tid - 64));
+            }
+        } else {
+            hot_topk_ids[tid] = 0; // safe valid slot 0 for suh/svh loads; weight=0.0f zeroes contribution
+            hot_topk_weights[tid] = 0.0f;
+            s_hot_w[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    uint64_t mask_lo = s_mask_lo[tid];
+    uint64_t mask_hi = s_mask_hi[tid];
+    const bool active = ((mask_lo | mask_hi) != 0ULL);
+    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, active);
+    const uint32_t w_off  = __popc(ballot & ((1u << lane) - 1u));
+    if (lane == 0) s_warp_cnt[warp] = __popc(ballot);
+    __syncthreads();
+
+    if (active) {
+        uint32_t idx = w_off;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) idx += s_warp_cnt[w];
+        }
+        MoEExpertWorkItem& it = hot_items[idx];
+        it.expert_id = tid; // VRAM hot slot index in [0..num_vram_experts-1]
+        int cnt = 0;
+        while (mask_lo != 0ULL) {
+            const int s = __ffsll(static_cast<long long>(mask_lo)) - 1;
+            mask_lo &= (mask_lo - 1ULL);
+            it.tok_idx[cnt]  = s >> 3;
+            it.slot_idx[cnt] = s;
+            it.weight[cnt]   = s_hot_w[s];
+            ++cnt;
+        }
+        while (mask_hi != 0ULL) {
+            const int s = 64 + (__ffsll(static_cast<long long>(mask_hi)) - 1);
+            mask_hi &= (mask_hi - 1ULL);
+            it.tok_idx[cnt]  = s >> 3;
+            it.slot_idx[cnt] = s;
+            it.weight[cnt]   = s_hot_w[s];
+            ++cnt;
+        }
+        it.count = cnt;
+    }
+    if (tid == 0) {
+        *num_hot_items = static_cast<int32_t>(
+            s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3] +
+            s_warp_cnt[4] + s_warp_cnt[5] + s_warp_cnt[6] + s_warp_cnt[7]);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void moe_add_cold_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+// Issue #37: Concurrent Hybrid GPU-Hot + CPU-Cold EXL3 MoE Executor (works for all M=1..2048, CUDA & HIP!).
+void launch_moe_hybrid_offload(
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
+    cublasHandle_t cublas
+) {
+    constexpr int H = ModelConfig::HIDDEN_SIZE;
+    constexpr int MAX_SUB = 8; // uses exact M<=8 decode/verify kernels on both CUDA & HIP
+    const bool has_shared_lora = moe.shared_lora.active();
+    const bool gu_mcg = (moe.gate_codebook == Exl3Codebook::MCG);
+    const bool dn_mcg = (moe.down_codebook == Exl3Codebook::MCG);
+    const auto& blk = *moe.cpu_offload;
+
+    std::vector<uint16_t> h_x_f16;
+    std::vector<int32_t>  h_topk_ids;
+    std::vector<float>    h_topk_w;
+    std::vector<float>    h_cold_out;
+
+    for (int off = 0; off < M; off += MAX_SUB) {
+        const int cur = std::min(MAX_SUB, M - off);
+        const int max_slots = cur * 8;
+        const half* x_sub   = x       + static_cast<size_t>(off) * H;
+        float*      out_sub = out_f32 + static_cast<size_t>(off) * H;
+
+        ScratchBumpAllocator sb(scratch, 64ULL << 20);
+        auto* router_partials  = sb.alloc_typed<float>(2ULL * cur * 257);
+        auto* orig_topk_ids    = sb.alloc_typed<int32_t>(max_slots);
+        auto* orig_topk_w      = sb.alloc_typed<float>(max_slots);
+        auto* shared_scale     = sb.alloc_typed<float>(cur);
+        auto* tmp_items        = sb.alloc_typed<MoEExpertWorkItem>(max_slots);
+        auto* tmp_num_items    = sb.alloc_typed<int32_t>(1);
+        auto* hot_topk_ids     = sb.alloc_typed<int32_t>(max_slots);
+        auto* hot_topk_w       = sb.alloc_typed<float>(max_slots);
+        auto* hot_items        = sb.alloc_typed<MoEExpertWorkItem>(max_slots);
+        auto* num_hot_items    = sb.alloc_typed<int32_t>(1);
+        auto* xrot_routed      = sb.alloc_typed<half>(2ULL * max_slots * H);
+        auto* partials_routed  = sb.alloc_typed<float>(2ULL * max_slots * 4ULL * ModelConfig::MOE_INTERMEDIATE);
+        auto* interm_routed    = sb.alloc_typed<half>(static_cast<size_t>(max_slots) * ModelConfig::MOE_INTERMEDIATE);
+        auto* down_partials    = sb.alloc_typed<float>(static_cast<size_t>(max_slots) * 2ULL * H);
+        auto* sh_interm_rot    = sb.alloc_typed<half>(static_cast<size_t>(cur) * ModelConfig::SHARED_INTERMEDIATE);
+        auto* shared_out_f32   = sb.alloc_typed<float>(static_cast<size_t>(cur) * H);
+        auto* cold_out_gpu     = sb.alloc_typed<float>(static_cast<size_t>(cur) * H);
+        void* sh_lin_scratch   = sb.alloc(has_shared_lora ? (4ULL << 20) : (16ULL << 20));
+
+        // 1. Router + Top-8 on GPU
+        auto run_router = [&]<int MCAP>() {
+            moe_router_gemv_batch_splitk_kernel<MCAP><<<dim3(2, 257), 128, 0, stream>>>(
+                x_sub, moe.router_gate, moe.shared_expert_gate, router_partials, cur);
+            moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
+                router_partials, orig_topk_ids, orig_topk_w, shared_scale, tmp_items, tmp_num_items, cur);
+        };
+        switch (cur) {
+            case 1: case 2: run_router.template operator()<2>(); break;
+            case 3: run_router.template operator()<3>(); break;
+            case 4: run_router.template operator()<4>(); break;
+            case 5: run_router.template operator()<5>(); break;
+            case 6: run_router.template operator()<6>(); break;
+            case 7: run_router.template operator()<7>(); break;
+            default: run_router.template operator()<8>(); break;
+        }
+
+        // Copy compact router outputs + x_sub to host so CPU thread pool can execute cold experts concurrently!
+        h_x_f16.resize(static_cast<size_t>(cur) * H);
+        h_topk_ids.resize(static_cast<size_t>(max_slots));
+        h_topk_w.resize(static_cast<size_t>(max_slots));
+        h_cold_out.resize(static_cast<size_t>(cur) * H);
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_topk_ids.data(), orig_topk_ids, max_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_topk_w.data(),   orig_topk_w,   max_slots * sizeof(float),   cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_x_f16.data(),    x_sub, static_cast<size_t>(cur) * H * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        // 2. Enqueue GPU Shared Expert + Hot Routed Experts (runs asynchronously on GPU while CPU computes cold experts!)
+        if (has_shared_lora) {
+            launch_moe_shared_expert_with_lora(x_sub, moe, shared_out_f32, sh_lin_scratch, cur, stream, cublas);
+        } else {
+            launch_moe_shared_gate_up_swiglu_6bit(x_sub, moe, sh_interm_rot, sh_lin_scratch, cur, stream);
+            launch_exl3_linear_prerotated(sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, cur, stream);
+        }
+
+        HF_CUDA_CHECK(cudaMemsetAsync(down_partials, 0, static_cast<size_t>(max_slots) * 2ULL * H * sizeof(float), stream));
+        moe_remap_hot_worklist_kernel<<<1, 256, 0, stream>>>(
+            orig_topk_ids, orig_topk_w, moe.d_expert_to_vram,
+            hot_topk_ids, hot_topk_w, hot_items, num_hot_items, cur);
+        moe_rotate_routed_verify_kernel<<<dim3(4, max_slots * 2), 128, 0, stream>>>(
+            x_sub, hot_topk_ids, moe.gate_suh, moe.up_suh, xrot_routed, max_slots);
+        if (cur >= 3) {
+            launch_moe_gate_up_verify_4bit<2>(dim3(8, 2, max_slots * 2), stream,
+                hot_items, num_hot_items, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, max_slots,
+                nullptr, nullptr, nullptr, nullptr, 0,
+                moe.gate_bits, moe.gate_trellis_stride, moe.up_trellis_stride, gu_mcg);
+            moe_reduce_swiglu_verify_routed_kernel<2><<<dim3(4, max_slots), 32, 0, stream>>>(
+                hot_topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots);
+            launch_moe_down_verify_4bit<1>(dim3(32, 1, max_slots), stream,
+                interm_routed, hot_items, num_hot_items, moe.down_trellis, down_partials,
+                nullptr, nullptr, nullptr, 0,
+                moe.down_bits, moe.down_trellis_stride, dn_mcg);
+            moe_down_verify_routed_plus_shared_sum_kernel<1><<<dim3(H / 128, cur), 256, 0, stream>>>(
+                down_partials, shared_out_f32, hot_topk_ids, hot_topk_w, shared_scale, moe.down_svh, out_sub);
+        } else {
+            launch_moe_gate_up_verify_4bit<4>(dim3(8, 4, max_slots * 2), stream,
+                hot_items, num_hot_items, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, max_slots,
+                nullptr, nullptr, nullptr, nullptr, 0,
+                moe.gate_bits, moe.gate_trellis_stride, moe.up_trellis_stride, gu_mcg);
+            moe_reduce_swiglu_verify_routed_kernel<4><<<dim3(4, max_slots), 32, 0, stream>>>(
+                hot_topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots);
+            launch_moe_down_verify_4bit<2>(dim3(32, 2, max_slots), stream,
+                interm_routed, hot_items, num_hot_items, moe.down_trellis, down_partials,
+                nullptr, nullptr, nullptr, 0,
+                moe.down_bits, moe.down_trellis_stride, dn_mcg);
+            moe_down_verify_routed_plus_shared_sum_kernel<2><<<dim3(H / 128, cur), 256, 0, stream>>>(
+                down_partials, shared_out_f32, hot_topk_ids, hot_topk_w, shared_scale, moe.down_svh, out_sub);
+        }
+
+        // 3. Concurrently compute all CPU-resident cold routed experts via AVX2/portable thread pool!
+        const int cold_pairs = global_cpu_exl3_pool().run_cold_experts(
+            blk, h_x_f16.data(), h_topk_ids.data(), h_topk_w.data(), cur, 8, h_cold_out.data());
+
+        // 4. Upload compact cold expert partial sum [cur, 2048] and accumulate into GPU out_sub
+        if (cold_pairs > 0) {
+            const size_t n_elems = static_cast<size_t>(cur) * H;
+            HF_CUDA_CHECK(cudaMemcpyAsync(cold_out_gpu, h_cold_out.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+            moe_add_cold_f32_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, stream>>>(
+                out_sub, cold_out_gpu, n_elems);
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_moe_forward(
     const half* x,
     const MoEWeights& moe,
@@ -7268,6 +7497,10 @@ void launch_moe_forward(
     int fuse_override,
     cublasHandle_t cublas
 ) {
+    if (moe.cpu_offload != nullptr) {
+        launch_moe_hybrid_offload(x, moe, out_f32, scratch, M, stream, cublas);
+        return;
+    }
     if (M > EXL3_MAX_DECODE_M) {
         launch_moe_prefill(x, moe, out_f32, scratch, M, stream, cublas);
         return;

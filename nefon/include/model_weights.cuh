@@ -3,10 +3,13 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "hyperfold_config.hpp"
 #include "arena_allocator.cuh"
+#include "cpu_exl3_moe.hpp"
 #include "host_hugepage_dma.cuh"
 #include "mtp_nanospec.cuh"
 #include "safetensors_loader.hpp"
@@ -165,6 +168,11 @@ struct MoEWeights {
     size_t gate_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
     size_t up_trellis_stride   = EXPERT_TRELLIS_U16_STRIDE;
     size_t down_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+
+    // Issue #37: Cold-expert CPU offload metadata (nullptr / 256 => 0-overhead full-VRAM path)
+    int num_vram_experts = ModelConfig::NUM_EXPERTS;
+    const int32_t* d_expert_to_vram = nullptr;       // [256] GPU map: 0..N-1 if hot, -1 if cold
+    const CpuExl3LayerBlock* cpu_offload = nullptr;  // Host-resident cold experts (non-null iff offloaded)
 };
 
 struct LayerWeights {
@@ -188,15 +196,21 @@ struct MTPWeights {
 };
 
 struct Qwen4ModelWeights {
+    ModelArchConfig arch;
     PLEWeights ple;
     LayerWeights layers[ModelConfig::NUM_LAYERS];
     GatedResidualWeights final_mixer;
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
     MTPWeights mtp;
     MtpNanoSpecHead mtp_nanospec; // Optional NanoSpec sub-vocab INT8 MTP LM-head (NEFON_MTP_NANOSPEC=1)
+    std::vector<std::unique_ptr<CpuExl3LayerBlock>> cpu_offload_layers;
     size_t total_gpu_weight_bytes = 0;
+    size_t total_host_offload_bytes = 0;
     size_t total_lora_bytes = 0;
     int lora_rank = 0;
+    int vram_experts_per_layer = ModelConfig::NUM_EXPERTS;
+
+    bool has_cpu_offload() const noexcept { return total_host_offload_bytes > 0; }
 
     // Load entire text-only backbone into `arena` + Engram/Embed into `host_dma` (zero repacking).
     void load(const std::string& model_dir,
@@ -204,7 +218,9 @@ struct Qwen4ModelWeights {
               HostHugePageDma& host_dma,
               bool load_mtp = false,
               cudaStream_t stream = nullptr,
-              const std::string& mtp_model_path = "");
+              const std::string& mtp_model_path = "",
+              int vram_experts = 0,
+              const std::string& hot_experts_path = "");
 
     // Load optional PEFT LoRA adapter (QSA + Shared-Expert; adapter_config.json + adapter_model.safetensors) into `arena`.
     void load_peft_lora(const std::string& lora_dir,

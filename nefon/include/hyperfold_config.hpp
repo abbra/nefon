@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hf {
 
@@ -91,6 +92,75 @@ struct ModelConfig {
     }
 };
 
+// Issue #37: Runtime `config.json`-driven architecture descriptor for EXL3 checkpoints.
+// Defaults match Qwen4-35B-A3B and dynamically parse layer counts, GDN/QSA schedule
+// (`layer_types` or `full_attention_interval`), expert counts, and intermediate dims
+// from `<model_dir>/config.json` without recompilation.
+struct ModelArchConfig {
+    int num_layers                  = ModelConfig::NUM_LAYERS;
+    int hidden_size                 = ModelConfig::HIDDEN_SIZE;
+    int hc_mult                     = ModelConfig::HC_MULT;
+    int hc_rank                     = ModelConfig::HC_RANK;
+    int vocab_size                  = ModelConfig::VOCAB_SIZE;
+    int max_position_embeddings     = ModelConfig::MAX_POSITION_EMB;
+
+    int num_experts                 = ModelConfig::NUM_EXPERTS;
+    int top_k                       = ModelConfig::TOP_K;
+    int moe_intermediate_size       = ModelConfig::MOE_INTERMEDIATE;
+    int shared_intermediate_size    = ModelConfig::SHARED_INTERMEDIATE;
+
+    int qsa_num_q_heads             = ModelConfig::QSA_NUM_Q_HEADS;
+    int qsa_num_kv_heads            = ModelConfig::QSA_NUM_KV_HEADS;
+    int qsa_head_dim                = ModelConfig::QSA_HEAD_DIM;
+    int qsa_rope_dim                = ModelConfig::QSA_ROPE_DIM;
+    float qsa_rope_theta            = ModelConfig::QSA_ROPE_THETA;
+    int qsa_idx_q_heads             = ModelConfig::QSA_IDX_Q_HEADS;
+    int qsa_idx_head_dim            = ModelConfig::QSA_IDX_HEAD_DIM;
+    int qsa_idx_compress            = ModelConfig::QSA_IDX_COMPRESS;
+    int qsa_idx_budget              = ModelConfig::QSA_IDX_BUDGET;
+
+    int gdn_num_k_heads             = ModelConfig::GDN_NUM_K_HEADS;
+    int gdn_num_v_heads             = ModelConfig::GDN_NUM_V_HEADS;
+    int gdn_k_head_dim              = ModelConfig::GDN_K_HEAD_DIM;
+    int gdn_v_head_dim              = ModelConfig::GDN_V_HEAD_DIM;
+    int gdn_conv_k                  = ModelConfig::GDN_CONV_K;
+
+    float rms_norm_eps              = ModelConfig::RMS_NORM_EPS;
+    int ple_layer_idx               = ModelConfig::PLE_LAYER_IDX;
+    std::vector<uint8_t> layer_is_qsa; // [num_layers]: 1=full_attention(QSA), 0=linear_attention(GDN)
+    bool loaded_from_config_json    = false;
+
+    bool is_qsa_layer(int l) const noexcept {
+        if (l >= 0 && l < static_cast<int>(layer_is_qsa.size())) return layer_is_qsa[static_cast<size_t>(l)] != 0;
+        return ModelConfig::is_qsa_layer(l);
+    }
+    int num_qsa_layers() const noexcept {
+        if (layer_is_qsa.empty()) return ModelConfig::NUM_QSA_LAYERS;
+        int n = 0;
+        for (uint8_t f : layer_is_qsa) if (f) ++n;
+        return n;
+    }
+    int num_gdn_layers() const noexcept {
+        return num_layers - num_qsa_layers();
+    }
+    int qsa_layer_ordinal(int l) const noexcept {
+        if (layer_is_qsa.empty()) return ModelConfig::qsa_layer_ordinal(l);
+        int ord = 0;
+        for (int i = 0; i < l && i < static_cast<int>(layer_is_qsa.size()); ++i) if (layer_is_qsa[i]) ++ord;
+        return ord;
+    }
+    int gdn_layer_ordinal(int l) const noexcept {
+        if (layer_is_qsa.empty()) return ModelConfig::gdn_layer_ordinal(l);
+        int ord = 0;
+        for (int i = 0; i < l && i < static_cast<int>(layer_is_qsa.size()); ++i) if (!layer_is_qsa[i]) ++ord;
+        return ord;
+    }
+
+    static ModelArchConfig load_from_json_file(const std::string& json_path);
+    static ModelArchConfig load_from_model_dir(const std::string& model_dir);
+    void validate_exl3_runtime() const;
+};
+
 struct EngineRuntimeConfig {
     int device_id = 0;
     size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~448 MiB driver headroom on 3090)
@@ -152,6 +222,12 @@ struct EngineRuntimeConfig {
     int max_batch_slots = 0;
     // Host RAM budget (GiB) for Tier-1 MoE offloading / background page-cache warming (qwen4exp; 0 = auto)
     size_t moe_ram_gib = 0;
+    // Issue #37: Cold-expert CPU EXL3 offload for 16 GB GPUs:
+    //   0 = all experts in VRAM (default on >=20 GiB GPUs; auto-fits when --vram-arena-mib < 18200)
+    //   1..255 = keep top-N hottest routed experts/layer in VRAM, offload (256-N) to DDR5 CPU SIMD pool
+    int vram_experts = 0;
+    bool vram_experts_explicit = false;
+    std::string hot_experts_path;        // Optional per-layer router histogram file (--hot-experts)
     // Optional PEFT QSA LoRA adapter directory (adapter_config.json + adapter_model.safetensors)
     std::string lora_dir;
     float lora_scale = 1.0f;
