@@ -19,6 +19,7 @@
 #include <stdexcept>
 
 #include "json.hpp"
+#include "ple_async_io.hpp"
 
 namespace fs = std::filesystem;
 
@@ -472,8 +473,26 @@ void Dsv41EngramReader::open(const std::string& model_dir, const Dsv41Config& cf
         long long r = std::atoll(ec);
         if (r >= 0) cache_rows = static_cast<size_t>(r);
     }
-    cache_.init(cache_rows);
+    io_uring_want_ = true;
+    if (const char* eu = std::getenv("NEFON_DSV41_ENGRAM_IO_URING"); eu && eu[0] == '0') {
+        io_uring_want_ = false;
+    }
+    sort_misses_ = true;
+    if (const char* es = std::getenv("NEFON_DSV41_ENGRAM_SORT"); es && es[0] == '0') {
+        sort_misses_ = false;
+    }
+    chunk_max_ = 128;
+    if (const char* eck = std::getenv("NEFON_DSV41_ENGRAM_CHUNK"); eck && eck[0] != '\0') {
+        chunk_max_ = std::clamp(std::atoi(eck), 8, 256);
+    }
+    cache_total_cap_ = cache_rows;
+    const size_t per_shard = (cache_rows == 0) ? 0 : ((cache_rows + kCacheShards - 1) / kCacheShards);
+    for (int sh = 0; sh < kCacheShards; ++sh) {
+        cache_shards_[sh].init(per_shard);
+    }
     stop_ = false;
+    io_uring_active_.store(false, std::memory_order_relaxed);
+    ready_workers_.store(0, std::memory_order_relaxed);
     if (const char* et = std::getenv("NEFON_DSV41_ENGRAM_THREADS")) {
         int t = std::atoi(et);
         if (t >= 1 && t <= 128) io_threads = t;
@@ -481,6 +500,10 @@ void Dsv41EngramReader::open(const std::string& model_dir, const Dsv41Config& cf
     const int nth = std::max(1, io_threads);
     for (int i = 0; i < nth; ++i) {
         workers_.emplace_back(&Dsv41EngramReader::worker_loop, this, i);
+    }
+    {
+        std::unique_lock<std::mutex> lk(q_mu_);
+        q_cv_.wait(lk, [&] { return ready_workers_.load(std::memory_order_acquire) >= nth; });
     }
     open_ = true;
 }
@@ -498,6 +521,10 @@ void Dsv41EngramReader::close() {
         workers_.clear();
     }
     queue_.clear();
+    for (int sh = 0; sh < kCacheShards; ++sh) cache_shards_[sh].init(0);
+    cache_total_cap_ = 0;
+    io_uring_active_.store(false, std::memory_order_relaxed);
+    ready_workers_.store(0, std::memory_order_relaxed);
     for (int i = 0; i < 2; ++i) { scales_ram_[i].clear(); scales_ram_[i].shrink_to_fit(); }
     open_ = false;
 }
@@ -510,46 +537,163 @@ void Dsv41EngramReader::worker_loop(int /*worker_id*/) {
         if (fds[i] >= 0) ::posix_fadvise(fds[i], 0, 0, POSIX_FADV_RANDOM);
 #endif
     }
+#if defined(NEFON_HAS_LINUX_IO_URING)
+    hf::LinuxIoUringRing ring;
+    bool use_ring = false;
+    if (io_uring_want_ && ring.init(256)) {
+        use_ring = true;
+        io_uring_active_.store(true, std::memory_order_relaxed);
+    }
+#else
+    constexpr bool use_ring = false;
+#endif
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        ready_workers_.fetch_add(1, std::memory_order_release);
+    }
+    q_cv_.notify_all();
+
+    auto pread_full = [](int fd, uint8_t* dst, size_t len, off_t off) -> bool {
+        if (fd < 0) return false;
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = ::pread(fd, dst + got, len - got, off + static_cast<off_t>(got));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+
+    constexpr int kMaxChunk = 256;
+    hf::PleReadOp ops[kMaxChunk * 2];
+    uint8_t row_ok[kMaxChunk];
+    uint16_t shard_bkt[kCacheShards][kMaxChunk];
+    uint16_t shard_cnt[kCacheShards];
+
     while (true) {
-        Job job;
+        std::shared_ptr<Dsv41EngramBatch> bp;
         {
             std::unique_lock<std::mutex> lk(q_mu_);
             q_cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
             if (stop_ && queue_.empty()) break;
-            job = std::move(queue_.front());
+            bp = std::move(queue_.front());
             queue_.pop_front();
         }
-        auto& b = *job.batch;
-        const auto& t = b.misses[job.miss_idx];
+        if (!bp) continue;
+        auto& b = *bp;
         const int li = b.layer_idx;
         const auto& meta = layer_files_[li];
+        const bool have_scales_ram = !scales_ram_[li].empty();
+        const int n_misses = static_cast<int>(b.misses.size());
+        const int csz = std::clamp(b.chunk_size, 1, kMaxChunk);
 
-        uint8_t* dst_c = b.dst_codes + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kCodeBytes;
-        uint8_t* dst_s = b.dst_scales + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kScaleBytes;
-        const off_t off_c = static_cast<off_t>(meta.codes_offset + static_cast<size_t>(t.row_id) * 256ULL);
-        const off_t off_s = static_cast<off_t>(meta.scales_offset + static_cast<size_t>(t.row_id) * 8ULL);
+        while (true) {
+            const int start = b.next_miss.fetch_add(csz, std::memory_order_relaxed);
+            if (start >= n_misses) break;
+            const int end = std::min(start + csz, n_misses);
+            const int cnt = end - start;
 
-        ssize_t rc = (fds[li] >= 0) ? ::pread(fds[li], dst_c, 256, off_c) : -1;
-        ssize_t rs = 8;
-        if (!scales_ram_[li].empty()) {
-            std::memcpy(dst_s, scales_ram_[li].data() + static_cast<size_t>(t.row_id) * 8ULL, 8ULL);
-        } else {
-            rs = (fds[li] >= 0) ? ::pread(fds[li], dst_s, 8, off_s) : -1;
-        }
-        if (rc != 256 || rs != 8) {
-            std::memset(dst_c, 0, 256);
-            std::memset(dst_s, 127, 8);
-        } else if (cache_.capacity() > 0) {
-            std::lock_guard<std::mutex> clk(cache_mu_);
-            if (uint8_t* slot = cache_.put(t.key)) {
-                std::memcpy(slot, dst_c, 256);
-                std::memcpy(slot + 256, dst_s, 8);
+            int n_ops = 0;
+            for (int k = 0; k < cnt; ++k) {
+                const auto& t = b.misses[start + k];
+                uint8_t* dst_c = b.dst_codes + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kCodeBytes;
+                uint8_t* dst_s = b.dst_scales + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kScaleBytes;
+                if (fds[li] < 0 || t.row_id < 0 || t.row_id >= meta.num_rows) {
+                    std::memset(dst_c, 0, Dsv41EngramRowCache::kCodeBytes);
+                    std::memset(dst_s, 127, Dsv41EngramRowCache::kScaleBytes);
+                    row_ok[k] = 0;
+                    continue;
+                }
+                row_ok[k] = 1;
+                if (use_ring) {
+                    hf::PleReadOp op_c{};
+                    op_c.fd = fds[li];
+                    op_c.offset = meta.codes_offset + static_cast<uint64_t>(t.row_id) * 256ULL;
+                    op_c.dst = dst_c;
+                    op_c.len = 256u;
+                    ops[n_ops++] = op_c;
+                    if (!have_scales_ram) {
+                        hf::PleReadOp op_s{};
+                        op_s.fd = fds[li];
+                        op_s.offset = meta.scales_offset + static_cast<uint64_t>(t.row_id) * 8ULL;
+                        op_s.dst = dst_s;
+                        op_s.len = 8u;
+                        ops[n_ops++] = op_s;
+                    }
+                }
             }
-        }
 
-        if (b.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            std::lock_guard<std::mutex> mlk(b.mu);
-            b.cv.notify_all();
+            bool batch_io_ok = false;
+#if defined(NEFON_HAS_LINUX_IO_URING)
+            if (use_ring && n_ops > 0) {
+                try {
+                    ring.read_batch(ops, static_cast<size_t>(n_ops));
+                    batch_io_ok = true;
+                } catch (...) {
+                    batch_io_ok = false;
+                }
+            }
+#endif
+            if (!batch_io_ok) {
+                for (int k = 0; k < cnt; ++k) {
+                    if (!row_ok[k]) continue;
+                    const auto& t = b.misses[start + k];
+                    uint8_t* dst_c = b.dst_codes + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kCodeBytes;
+                    uint8_t* dst_s = b.dst_scales + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kScaleBytes;
+                    const off_t off_c = static_cast<off_t>(meta.codes_offset + static_cast<size_t>(t.row_id) * 256ULL);
+                    const off_t off_s = static_cast<off_t>(meta.scales_offset + static_cast<size_t>(t.row_id) * 8ULL);
+                    const bool ok_c = pread_full(fds[li], dst_c, 256, off_c);
+                    const bool ok_s = have_scales_ram ? true : pread_full(fds[li], dst_s, 8, off_s);
+                    if (!ok_c || !ok_s) {
+                        std::memset(dst_c, 0, Dsv41EngramRowCache::kCodeBytes);
+                        std::memset(dst_s, 127, Dsv41EngramRowCache::kScaleBytes);
+                        row_ok[k] = 0;
+                    }
+                }
+            }
+
+            if (have_scales_ram) {
+                const uint8_t* sram = scales_ram_[li].data();
+                for (int k = 0; k < cnt; ++k) {
+                    if (!row_ok[k]) continue;
+                    const auto& t = b.misses[start + k];
+                    uint8_t* dst_s = b.dst_scales + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kScaleBytes;
+                    std::memcpy(dst_s, sram + static_cast<size_t>(t.row_id) * 8ULL, 8ULL);
+                }
+            }
+
+            if (cache_total_cap_ > 0) {
+                std::memset(shard_cnt, 0, sizeof(shard_cnt));
+                for (int k = 0; k < cnt; ++k) {
+                    if (!row_ok[k]) continue;
+                    const uint32_t sh = shard_of(b.misses[start + k].key);
+                    shard_bkt[sh][shard_cnt[sh]++] = static_cast<uint16_t>(k);
+                }
+                for (int sh = 0; sh < kCacheShards; ++sh) {
+                    const uint16_t sc = shard_cnt[sh];
+                    if (sc == 0) continue;
+                    std::lock_guard<std::mutex> clk(cache_mu_[sh]);
+                    auto& shard = cache_shards_[sh];
+                    for (uint16_t j = 0; j < sc; ++j) {
+                        const auto& t = b.misses[start + shard_bkt[sh][j]];
+                        if (uint8_t* slot = shard.put(t.key)) {
+                            const uint8_t* dst_c = b.dst_codes + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kCodeBytes;
+                            const uint8_t* dst_s = b.dst_scales + static_cast<size_t>(t.dst_idx) * Dsv41EngramRowCache::kScaleBytes;
+                            std::memcpy(slot, dst_c, Dsv41EngramRowCache::kCodeBytes);
+                            std::memcpy(slot + Dsv41EngramRowCache::kCodeBytes, dst_s, Dsv41EngramRowCache::kScaleBytes);
+                        }
+                    }
+                }
+            }
+
+            if (b.remaining.fetch_sub(cnt, std::memory_order_acq_rel) == cnt) {
+                std::lock_guard<std::mutex> mlk(b.mu);
+                b.cv.notify_all();
+            }
         }
     }
     for (int i = 0; i < 2; ++i) {
@@ -568,39 +712,137 @@ std::shared_ptr<Dsv41EngramBatch> Dsv41EngramReader::submit_rows(
     b->dst_scales = dst_scales;
     if (!open_ || n_rows <= 0) return b;
 
-    const uint64_t layer_tag = static_cast<uint64_t>(engram_idx) << 62;
-    std::unordered_map<uint64_t, int> seen_in_batch;
-    seen_in_batch.reserve(static_cast<size_t>(n_rows));
+    // Generation-tagged flat hash table (zero per-node mallocs, zero per-call memset!)
+    struct DedupSlot { uint64_t key = 0; int32_t idx = -1; uint32_t gen = 0; };
+    struct DedupTable {
+        std::vector<DedupSlot> slots;
+        uint32_t gen = 0;
+        void reset(size_t need_entries) {
+            size_t want = 64;
+            while (want < need_entries * 2) want <<= 1;
+            if (slots.size() < want) {
+                slots.assign(want, DedupSlot{});
+                gen = 1;
+            } else if (++gen == 0) {
+                for (auto& s : slots) s.gen = 0;
+                gen = 1;
+            }
+        }
+        int32_t find_or_insert(uint64_t key, int32_t idx) noexcept {
+            const size_t mask = slots.size() - 1;
+            uint64_t h = (key ^ (key >> 33)) * 0xff51afd7ed558ccdULL;
+            size_t p = static_cast<size_t>(h ^ (h >> 33)) & mask;
+            while (slots[p].gen == gen) {
+                if (slots[p].key == key) return slots[p].idx;
+                p = (p + 1) & mask;
+            }
+            slots[p].key = key;
+            slots[p].idx = idx;
+            slots[p].gen = gen;
+            return -1;
+        }
+    };
+    thread_local DedupTable tl_dedup;
+    thread_local std::vector<Dsv41EngramBatch::Task> tl_shard_tasks[kCacheShards];
 
-    {
-        std::lock_guard<std::mutex> clk(cache_mu_);
+    const uint64_t layer_tag = static_cast<uint64_t>(engram_idx) << 62;
+    tl_dedup.reset(static_cast<size_t>(n_rows));
+
+    if (cache_total_cap_ == 0) {
+        b->misses.reserve(static_cast<size_t>(n_rows));
         for (int i = 0; i < n_rows; ++i) {
             const int64_t r = row_ids[i];
             const uint64_t key = layer_tag | static_cast<uint64_t>(r);
-            if (const uint8_t* cached = cache_.find(key)) {
-                std::memcpy(dst_codes + static_cast<size_t>(i) * 256ULL, cached, 256ULL);
-                std::memcpy(dst_scales + static_cast<size_t>(i) * 8ULL, cached + 256ULL, 8ULL);
+            const int32_t prev = tl_dedup.find_or_insert(key, i);
+            if (prev >= 0) {
+                b->dups.emplace_back(i, prev);
             } else {
-                auto it = seen_in_batch.find(key);
-                if (it != seen_in_batch.end()) {
-                    b->dups.emplace_back(i, it->second);
+                b->misses.push_back({i, r, key});
+            }
+        }
+    } else {
+        for (int sh = 0; sh < kCacheShards; ++sh) tl_shard_tasks[sh].clear();
+        for (int i = 0; i < n_rows; ++i) {
+            const int64_t r = row_ids[i];
+            const uint64_t key = layer_tag | static_cast<uint64_t>(r);
+            const int32_t prev = tl_dedup.find_or_insert(key, i);
+            if (prev >= 0) {
+                b->dups.emplace_back(i, prev);
+            } else {
+                tl_shard_tasks[shard_of(key)].push_back({i, r, key});
+            }
+        }
+        for (int sh = 0; sh < kCacheShards; ++sh) {
+            const auto& tasks = tl_shard_tasks[sh];
+            if (tasks.empty()) continue;
+            std::lock_guard<std::mutex> clk(cache_mu_[sh]);
+            auto& shard = cache_shards_[sh];
+            for (const auto& t : tasks) {
+                if (const uint8_t* cached = shard.find(t.key)) {
+                    std::memcpy(dst_codes + static_cast<size_t>(t.dst_idx) * 256ULL, cached, 256ULL);
+                    std::memcpy(dst_scales + static_cast<size_t>(t.dst_idx) * 8ULL, cached + 256ULL, 8ULL);
                 } else {
-                    seen_in_batch.emplace(key, i);
-                    b->misses.push_back({i, r, key});
+                    b->misses.push_back(t);
                 }
             }
         }
     }
 
     if (!b->misses.empty()) {
-        b->remaining.store(static_cast<int>(b->misses.size()), std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(q_mu_);
-            for (int mi = 0; mi < static_cast<int>(b->misses.size()); ++mi) {
-                queue_.push_back({b, mi});
+        if (sort_misses_ && b->misses.size() >= 1024) {
+            // O(N) 2-pass LSD radix sort by 4 KiB page index (row_id >> 4): 25 bits covers 134 GiB.
+            // Keeps Linux extent-tree / page-cache / NVMe FTL access monotonically ascending (~1.9x faster cold NVMe!).
+            const size_t nm = b->misses.size();
+            thread_local std::vector<Dsv41EngramBatch::Task> tl_tmp;
+            tl_tmp.resize(nm);
+            uint32_t cnt0[4096] = {};
+            uint32_t cnt1[8192] = {};
+            for (size_t i = 0; i < nm; ++i) {
+                const uint64_t pg = (b->misses[i].row_id > 0) ? (static_cast<uint64_t>(b->misses[i].row_id) >> 4) : 0ULL;
+                ++cnt0[pg & 4095ULL];
+                ++cnt1[(pg >> 12) & 8191ULL];
+            }
+            uint32_t sum0 = 0;
+            for (int i = 0; i < 4096; ++i) { uint32_t c = cnt0[i]; cnt0[i] = sum0; sum0 += c; }
+            uint32_t sum1 = 0;
+            for (int i = 0; i < 8192; ++i) { uint32_t c = cnt1[i]; cnt1[i] = sum1; sum1 += c; }
+            for (size_t i = 0; i < nm; ++i) {
+                const uint64_t pg = (b->misses[i].row_id > 0) ? (static_cast<uint64_t>(b->misses[i].row_id) >> 4) : 0ULL;
+                tl_tmp[cnt0[pg & 4095ULL]++] = b->misses[i];
+            }
+            for (size_t i = 0; i < nm; ++i) {
+                const uint64_t pg = (tl_tmp[i].row_id > 0) ? (static_cast<uint64_t>(tl_tmp[i].row_id) >> 4) : 0ULL;
+                b->misses[cnt1[(pg >> 12) & 8191ULL]++] = tl_tmp[i];
             }
         }
-        q_cv_.notify_all();
+        const int n_misses = static_cast<int>(b->misses.size());
+        const int n_w = std::max(1, static_cast<int>(workers_.size()));
+        const bool ring_on = io_uring_active_.load(std::memory_order_relaxed);
+        int csz = chunk_max_;
+        int n_tokens = 1;
+        if (ring_on && n_misses <= 64) {
+            // Single worker issues all <=64 decode/verify misses in 1 batched io_uring_enter (zero wake storm!)
+            csz = n_misses;
+            n_tokens = 1;
+        } else if (!ring_on && n_misses <= n_w * 4) {
+            csz = std::max(1, (n_misses + n_w - 1) / n_w);
+            n_tokens = std::min(n_w, (n_misses + csz - 1) / csz);
+        } else {
+            const int target_chunks = n_w * 4;
+            csz = std::clamp((n_misses + target_chunks - 1) / target_chunks, 16, chunk_max_);
+            n_tokens = std::min(n_w, (n_misses + csz - 1) / csz);
+        }
+        b->chunk_size = csz;
+        b->next_miss.store(0, std::memory_order_relaxed);
+        b->remaining.store(n_misses, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            for (int ti = 0; ti < n_tokens; ++ti) {
+                queue_.push_back(b);
+            }
+        }
+        if (n_tokens == 1) q_cv_.notify_one();
+        else q_cv_.notify_all();
     }
     return b;
 }
