@@ -229,6 +229,37 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
             slot_kv_cap_ = ff_cfg_.frame_cap();
             ff_layer_stride_tokens_ = static_cast<size_t>(max_batch_slots_) * static_cast<size_t>(slot_kv_cap_);
         } else {
+            // Auto-clamp max_seq_len so global KV + SWA/conv/scratch + reserved drafter bytes fit inside arena_.
+            if (opts_.reserve_drafter_bytes > 0) {
+                const int n_swa = static_cast<int>(schedule_.size()) - n_global_layers_;
+                const size_t swa_ring_per_slot =
+                    static_cast<size_t>(n_swa) * 2ULL *
+                    static_cast<size_t>(cfg.sliding_window_size + opts_.max_chunk_tokens) *
+                    static_cast<size_t>(H_kv) * static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+                const size_t non_kv_est =
+                    static_cast<size_t>(max_batch_slots_ + NUM_PREFIX_SNAPS) * swa_ring_per_slot +
+                    (1400ULL << 20) + opts_.reserve_drafter_bytes;
+                const size_t avail_for_kv = (arena_.capacity() > arena_.used() + non_kv_est)
+                    ? (arena_.capacity() - arena_.used() - non_kv_est) : 0ULL;
+                const int kv_v_bits = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+                const size_t kvarn_tile_b = kvarn::KVarNTileLayout::make(128, 4, kv_v_bits).tile_bytes;
+                const size_t bytes_per_tok = use_kvarn_global
+                    ? (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * kvarn_tile_b / 128ULL + 4ULL)
+                    : (opts_.int8_global_kv
+                        ? (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * (2ULL * D + 16ULL + (sparse_global_kv_ ? 8ULL : 0ULL)))
+                        : (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * 2ULL * D * sizeof(__nv_bfloat16)));
+                if (bytes_per_tok > 0 && avail_for_kv > 0) {
+                    const int slot_align = use_kvarn_global ? 128 : 64;
+                    const int align = slot_align * std::max(1, max_batch_slots_);
+                    const int max_fit = static_cast<int>((avail_for_kv / bytes_per_tok) & ~static_cast<size_t>(align - 1));
+                    if (max_fit >= align && max_fit < opts_.max_seq_len) {
+                        std::printf("[Inkling2Engine] Clamping max_seq_len %d -> %d to reserve %.0f MiB for drafter\n",
+                                    opts_.max_seq_len, max_fit,
+                                    double(opts_.reserve_drafter_bytes) / (1024.0 * 1024.0));
+                        opts_.max_seq_len = max_fit;
+                    }
+                }
+            }
             const int slot_align = use_kvarn_global ? 128 : 64;
             slot_kv_cap_ = (max_batch_slots_ > 1) ? ((opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1)) : opts_.max_seq_len;
         }

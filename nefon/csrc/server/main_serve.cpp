@@ -869,6 +869,20 @@ int main(int argc, char** argv) {
                 const size_t total = weights_est + kv_est + scratch_est + drafter_est + headroom;
                 iopt.vram_budget_bytes = (total + ((256ULL << 20) - 1)) & ~((256ULL << 20) - 1);
             }
+            {
+                std::error_code ec;
+                const bool has_embedded_dspark =
+                    (!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model));
+                if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
+                    std::getenv("NEFON_DSPARK") == nullptr &&
+                    std::filesystem::exists(df2_path, ec)) {
+                    iopt.reserve_drafter_bytes = 640ULL << 20;
+                } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
+                           (std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec) ||
+                            has_embedded_dspark)) {
+                    iopt.reserve_drafter_bytes = 1280ULL << 20;
+                }
+            }
             engine.init(resolved_model, iopt);
 
             inkling2::DSparkDrafter dspark;
@@ -1144,7 +1158,9 @@ int main(int argc, char** argv) {
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);
         g_server.store(&server, std::memory_order_release);
-        print_startup_banner(opt, "qwen4", engine.total_context_capacity(), "gaad/mtp", false);
+        const char* qwen4_drafter = engine.has_dflash2() ? "dflash2"
+                                  : (engine.has_mtp() ? "gaad/mtp" : "none");
+        print_startup_banner(opt, "qwen4", engine.total_context_capacity(), qwen4_drafter, engine.has_photon());
 #if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
 #endif

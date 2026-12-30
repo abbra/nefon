@@ -1209,9 +1209,21 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
     };
 
     prec_ = WeightPrec::Q8;
+#if defined(__HIP_PLATFORM_AMD__)
+    {
+        int dev_id = 0;
+        cudaDeviceProp p_df{};
+        if (cudaGetDevice(&dev_id) == cudaSuccess &&
+            cudaGetDeviceProperties(&p_df, dev_id) == cudaSuccess &&
+            p_df.integrated != 0 && p_df.multiProcessorCount <= 16) {
+            prec_ = WeightPrec::Q4;
+        }
+    }
+#endif
     if (const char* ps = std::getenv("HF_DFLASH2_PREC")) {
         std::string s(ps);
         if (s == "q4" || s == "Q4") prec_ = WeightPrec::Q4;
+        else if (s == "q8" || s == "Q8") prec_ = WeightPrec::Q8;
         else if (s == "bf16" || s == "BF16") prec_ = WeightPrec::BF16;
     }
 
