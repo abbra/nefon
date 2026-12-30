@@ -5026,7 +5026,9 @@ void moe_top8_build_worklist_fused_kernel(
     float* __restrict__ shared_scale,          // [M]
     MoEExpertWorkItem* __restrict__ items,     // [M * 8]
     int32_t* __restrict__ num_items,           // [1]
-    int M_act = M_CAP
+    int M_act = M_CAP,
+    unsigned long long* __restrict__ d_fanout_sum = nullptr, // optional [17] unique-expert sum per M
+    unsigned long long* __restrict__ d_fanout_cnt = nullptr  // optional [17] call count per M
 ) {
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
@@ -5166,9 +5168,15 @@ void moe_top8_build_worklist_fused_kernel(
         it.count = cnt;
     }
     if (tid == 0) {
-        *num_items = static_cast<int32_t>(
+        const uint32_t tot_uniq =
             s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3] +
-            s_warp_cnt[4] + s_warp_cnt[5] + s_warp_cnt[6] + s_warp_cnt[7]);
+            s_warp_cnt[4] + s_warp_cnt[5] + s_warp_cnt[6] + s_warp_cnt[7];
+        *num_items = static_cast<int32_t>(tot_uniq);
+        if (d_fanout_sum != nullptr && d_fanout_cnt != nullptr &&
+            M_act >= 0 && M_act <= MoeVerifyFanoutStats::MAX_M) {
+            atomicAdd(d_fanout_sum + M_act, static_cast<unsigned long long>(tot_uniq));
+            atomicAdd(d_fanout_cnt + M_act, 1ULL);
+        }
     }
 }
 
@@ -6836,6 +6844,102 @@ static void launch_moe_shared_expert_with_lora(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+namespace {
+struct MoeFanoutDeviceCounters {
+    bool enabled = false;
+    bool initialized_env = false;
+    unsigned long long* d_sum = nullptr; // [17]
+    unsigned long long* d_cnt = nullptr; // [17]
+
+    void ensure_env() {
+        if (!initialized_env) {
+            const char* s = std::getenv("NEFON_MOE_FANOUT_TELEMETRY");
+            enabled = (s != nullptr && *s != '\0' && std::atoi(s) != 0);
+            initialized_env = true;
+        }
+    }
+    void ensure_alloc() {
+        if (d_sum == nullptr) {
+            constexpr size_t N = static_cast<size_t>(MoeVerifyFanoutStats::MAX_M + 1);
+            HF_CUDA_CHECK(cudaMalloc(&d_sum, N * sizeof(unsigned long long)));
+            HF_CUDA_CHECK(cudaMalloc(&d_cnt, N * sizeof(unsigned long long)));
+            HF_CUDA_CHECK(cudaMemset(d_sum, 0, N * sizeof(unsigned long long)));
+            HF_CUDA_CHECK(cudaMemset(d_cnt, 0, N * sizeof(unsigned long long)));
+        }
+    }
+};
+MoeFanoutDeviceCounters g_moe_fanout{};
+} // namespace
+
+bool moe_verify_fanout_telemetry_enabled() {
+    g_moe_fanout.ensure_env();
+    return g_moe_fanout.enabled;
+}
+
+void set_moe_verify_fanout_telemetry(bool enabled) {
+    g_moe_fanout.initialized_env = true;
+    g_moe_fanout.enabled = enabled;
+    if (enabled) g_moe_fanout.ensure_alloc();
+}
+
+void reset_moe_verify_fanout_stats() {
+    if (g_moe_fanout.d_sum != nullptr && g_moe_fanout.d_cnt != nullptr) {
+        constexpr size_t N = static_cast<size_t>(MoeVerifyFanoutStats::MAX_M + 1);
+        HF_CUDA_CHECK(cudaMemset(g_moe_fanout.d_sum, 0, N * sizeof(unsigned long long)));
+        HF_CUDA_CHECK(cudaMemset(g_moe_fanout.d_cnt, 0, N * sizeof(unsigned long long)));
+    }
+}
+
+__global__ __launch_bounds__(256)
+void moe_fanout_record_counts_kernel(
+    const int32_t* __restrict__ expert_counts,
+    int M_act,
+    unsigned long long* __restrict__ d_fanout_sum,
+    unsigned long long* __restrict__ d_fanout_cnt
+) {
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ uint32_t s_warp_cnt[8];
+    const bool active = (expert_counts[tid] > 0);
+    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, active);
+    if (lane == 0) s_warp_cnt[warp] = __popc(ballot);
+    __syncthreads();
+    if (tid == 0 && M_act >= 0 && M_act <= MoeVerifyFanoutStats::MAX_M) {
+        const uint32_t tot = s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3] +
+                             s_warp_cnt[4] + s_warp_cnt[5] + s_warp_cnt[6] + s_warp_cnt[7];
+        atomicAdd(d_fanout_sum + M_act, static_cast<unsigned long long>(tot));
+        atomicAdd(d_fanout_cnt + M_act, 1ULL);
+    }
+}
+
+void record_moe_verify_fanout_from_counts(const int32_t* d_expert_counts, int M, cudaStream_t stream) {
+    if (!moe_verify_fanout_telemetry_enabled() || M <= 0 || M > MoeVerifyFanoutStats::MAX_M) return;
+    g_moe_fanout.ensure_alloc();
+    moe_fanout_record_counts_kernel<<<1, 256, 0, stream>>>(
+        d_expert_counts, M, g_moe_fanout.d_sum, g_moe_fanout.d_cnt);
+}
+
+MoeVerifyFanoutStats get_moe_verify_fanout_stats() {
+    MoeVerifyFanoutStats st{};
+    g_moe_fanout.ensure_env();
+    st.enabled = g_moe_fanout.enabled;
+    if (g_moe_fanout.d_sum != nullptr && g_moe_fanout.d_cnt != nullptr) {
+        constexpr int N = MoeVerifyFanoutStats::MAX_M + 1;
+        unsigned long long h_sum[N] = {};
+        unsigned long long h_cnt[N] = {};
+        HF_CUDA_CHECK(cudaMemcpy(h_sum, g_moe_fanout.d_sum, N * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(h_cnt, g_moe_fanout.d_cnt, N * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < N; ++m) {
+            st.calls[m] = static_cast<uint64_t>(h_cnt[m]);
+            st.unique_experts_sum[m] = static_cast<uint64_t>(h_sum[m]);
+            st.total_calls += st.calls[m];
+            st.total_unique_experts += st.unique_experts_sum[m];
+        }
+    }
+    return st;
+}
+
 void launch_moe_decode_verify(
     const half* x,
     const MoEWeights& moe,
@@ -7040,18 +7144,24 @@ void launch_moe_decode_verify(
         }
     }
 
+    unsigned long long* d_fanout_sum = nullptr;
+    unsigned long long* d_fanout_cnt = nullptr;
+    if (moe_verify_fanout_telemetry_enabled()) {
+        g_moe_fanout.ensure_alloc();
+        d_fanout_sum = g_moe_fanout.d_sum;
+        d_fanout_cnt = g_moe_fanout.d_cnt;
+    }
+
     auto dispatch_router_worklist = [&]<int MCAP>() {
         moe_router_gemv_batch_splitk_kernel<MCAP><<<dim3(2, 257), 128, 0, stream>>>(
             x, moe.router_gate, moe.shared_expert_gate, router_partials, M);
         moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
-            router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M);
+            router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M,
+            d_fanout_sum, d_fanout_cnt);
     };
     switch (M) {
         case 1: dispatch_router_worklist.template operator()<2>(); break;
         case 2: dispatch_router_worklist.template operator()<2>(); break;
-        case 15: dispatch_router_worklist.template operator()<2>(); break;
-        case 25: dispatch_router_worklist.template operator()<2>(); break;
-        case 35: dispatch_router_worklist.template operator()<2>(); break;
         case 3: dispatch_router_worklist.template operator()<3>(); break;
         case 4: dispatch_router_worklist.template operator()<4>(); break;
         case 5: dispatch_router_worklist.template operator()<5>(); break;

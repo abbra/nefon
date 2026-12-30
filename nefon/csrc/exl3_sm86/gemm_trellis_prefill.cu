@@ -3406,6 +3406,9 @@ void launch_moe_prefill(
     // 2. Top-8 softmax + histogram -> task list -> scatter token pairs
     moe_prefill_topk_hist_kernel<<<M, 256, 0, stream>>>(
         router_logits, topk_ids, topk_weights, expert_counts, out_f32, M);
+    if (M <= MoeVerifyFanoutStats::MAX_M && moe_verify_fanout_telemetry_enabled()) {
+        record_moe_verify_fanout_from_counts(expert_counts, M, stream);
+    }
     moe_prefill_build_tasks_kernel<<<1, 256, 0, stream>>>(
         expert_counts, expert_offsets, expert_cursors, tasks, num_tasks, moe_tile_m);
     moe_prefill_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(

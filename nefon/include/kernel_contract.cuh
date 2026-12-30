@@ -871,4 +871,22 @@ void launch_qsa_select_top512_blocks_spinor(
     cudaStream_t stream
 );
 
+// Issue #34: Optional Unique Routed-Expert Fan-Out Telemetry for MoE Verify (`M = 1..16`).
+// Disabled by default (`NEFON_MOE_FANOUT_TELEMETRY=0`) for zero runtime overhead; when enabled,
+// tracks exact unique active routed experts per verify width M across all MoE layers.
+struct MoeVerifyFanoutStats {
+    static constexpr int MAX_M = 16;
+    bool enabled = false;
+    uint64_t calls[MAX_M + 1] = {};
+    uint64_t unique_experts_sum[MAX_M + 1] = {};
+    uint64_t total_calls = 0;
+    uint64_t total_unique_experts = 0;
+};
+
+bool moe_verify_fanout_telemetry_enabled();
+void set_moe_verify_fanout_telemetry(bool enabled);
+void reset_moe_verify_fanout_stats();
+MoeVerifyFanoutStats get_moe_verify_fanout_stats();
+void record_moe_verify_fanout_from_counts(const int32_t* d_expert_counts, int M, cudaStream_t stream);
+
 } // namespace hf

@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "spec_tree_pruner.hpp"
 #include "eval_logits.hpp"
 #include "photon_dsa_selector.hpp"
 #include "lsa_rope_utils.hpp"
@@ -7413,32 +7414,64 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
                         branch_b_toks, branch_b_confs,
                         params.top_p, params.top_k);
                 }
-                // Marginal-throughput pruning: choose nb in [0..rolled] maximizing exp_tok / cost_ms(M)
+                // Bandwidth-bounded expert-coalesced tree pruning (Issue #34):
+                // bounds (nd_a, nd_b) by cumulative confidence prod(p_draft) >= tau_ctx and
+                // MoE unique-expert fan-out cost (`NEFON_TREE_TAU_CTX=0` disables pruning).
                 if (rolled > 0) {
-                    const float* confs_a = dflash2_.last_slot_confs();
-                    float cp = 1.0f, exp_a = 1.0f;
-                    for (int i = 0; i < nd_a; ++i) {
-                        cp *= std::max(0.0f, std::min(1.0f, confs_a[i]));
-                        exp_a += cp;
-                    }
-                    const float base_ms = 13.0f + tree_step_ms * float(1 + nd_a);
-                    float best_rate = exp_a / base_ms;
-                    int best_nb = 0;
-                    float b_cum = best_reach;
-                    float exp_tot = exp_a;
-                    for (int j = 0; j < rolled; ++j) {
-                        b_cum *= std::max(0.0f, std::min(1.0f, branch_b_confs[j]));
-                        exp_tot += b_cum;
-                        const float rate = exp_tot / (base_ms + tree_step_ms * float(j + 1));
-                        if (rate > best_rate) {
-                            best_rate = rate;
-                            best_nb = j + 1;
+                    const float tau_ctx = spec_tree_tau_ctx_env();
+                    if (tau_ctx > 0.0f || spec_tree_max_unique_experts_env() > 0) {
+                        SpecTreePruneConfig pcfg{};
+                        pcfg.tau_ctx = tau_ctx;
+                        pcfg.max_tree_m = tree_max_m;
+                        pcfg.max_unique_experts = spec_tree_max_unique_experts_env();
+                        pcfg.bw.base_verify_ms = 13.0f;
+                        pcfg.bw.ms_per_unique_expert = tree_step_ms * 0.12f;
+                        const auto dec = prune_spec_tree_bandwidth_bounded(
+                            dflash2_.last_slot_confs(), nd_a, fork_d,
+                            branch_b_confs, rolled, pcfg);
+                        nd_a = dec.nd_a;
+                        nd_b = dec.nd_b;
+                        branch_b_idx = (nd_b > 0) ? (nd_a + 1) : 0;
+                    } else {
+                        const float* confs_a = dflash2_.last_slot_confs();
+                        float cp = 1.0f, exp_a = 1.0f;
+                        for (int i = 0; i < nd_a; ++i) {
+                            cp *= std::max(0.0f, std::min(1.0f, confs_a[i]));
+                            exp_a += cp;
                         }
+                        const float base_ms = 13.0f + tree_step_ms * float(1 + nd_a);
+                        float best_rate = exp_a / base_ms;
+                        int best_nb = 0;
+                        float b_cum = best_reach;
+                        float exp_tot = exp_a;
+                        for (int j = 0; j < rolled; ++j) {
+                            b_cum *= std::max(0.0f, std::min(1.0f, branch_b_confs[j]));
+                            exp_tot += b_cum;
+                            const float rate = exp_tot / (base_ms + tree_step_ms * float(j + 1));
+                            if (rate > best_rate) {
+                                best_rate = rate;
+                                best_nb = j + 1;
+                            }
+                        }
+                        nd_b = best_nb;
                     }
-                    nd_b = best_nb;
                 }
                 if (nd_b <= 0) branch_b_idx = 0;
             }
+        }
+    }
+    // Single-branch cumulative-confidence bandwidth pruning for Branch A when no Branch B was added
+    if (nd_b == 0 && nd_a > 1) {
+        const float tau_ctx = spec_tree_tau_ctx_env();
+        const int max_ue = spec_tree_max_unique_experts_env();
+        if (tau_ctx > 0.0f || max_ue > 0) {
+            SpecTreePruneConfig pcfg{};
+            pcfg.tau_ctx = tau_ctx;
+            pcfg.max_tree_m = std::max(2, 1 + nd_a);
+            pcfg.max_unique_experts = max_ue;
+            const auto dec = prune_spec_tree_bandwidth_bounded(
+                dflash2_.last_slot_confs(), nd_a, 0, nullptr, 0, pcfg);
+            nd_a = std::max(1, dec.nd_a);
         }
     }
 

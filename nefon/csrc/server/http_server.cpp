@@ -1546,6 +1546,26 @@ void OpenAiHttpServer::run() {
                 {"forks_total", s.cow_forks.load(std::memory_order_relaxed)},
                 {"shared_tokens_total", s.cow_shared_tokens.load(std::memory_order_relaxed)}
             }},
+            {"moe_verify_fanout", [&]() {
+                const auto f = get_moe_verify_fanout_stats();
+                nlohmann::json by_m = nlohmann::json::object();
+                for (int m = 1; m <= MoeVerifyFanoutStats::MAX_M; ++m) {
+                    if (f.calls[m] > 0) {
+                        by_m[std::to_string(m)] = {
+                            {"calls", f.calls[m]},
+                            {"mean_unique_experts", std::round(100.0 * double(f.unique_experts_sum[m]) / double(f.calls[m])) / 100.0}
+                        };
+                    }
+                }
+                return nlohmann::json{
+                    {"enabled", f.enabled},
+                    {"total_calls", f.total_calls},
+                    {"mean_unique_experts", f.total_calls > 0
+                        ? (std::round(100.0 * double(f.total_unique_experts) / double(f.total_calls)) / 100.0)
+                        : 0.0},
+                    {"by_width", std::move(by_m)}
+                };
+            }()},
             {"drafter", drafter},
             {"photon_enabled", engine_.has_photon()},
             {"lora_enabled", engine_.has_lora()},
