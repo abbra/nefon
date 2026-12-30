@@ -3,10 +3,12 @@
 #include "http_server.hpp"
 #include "http_common.hpp"
 #include "muse_glimmer_chat.hpp"
+#include "muse_draft_tree.hpp"
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_mtp1.cuh"
 #include "muse_glimmer_vision.hpp"
+#include "ngram_draft_matcher.hpp"
 #include "web_ui.hpp"
 
 #include <atomic>
@@ -243,6 +245,9 @@ private:
     std::atomic<int> active_seq_len_{-1};
     std::atomic<int> active_kv_used_tokens_{0};
     std::chrono::steady_clock::time_point active_start_{};
+    hf::NgramDraftMatcher solo_ngram_;
+    MuseDraftPlanner solo_planner_;
+    std::shared_ptr<const CorpusDraftIndex> draft_corpus_;
 };
 
 } // namespace muse_glimmer

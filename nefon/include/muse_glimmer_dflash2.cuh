@@ -141,7 +141,9 @@ private:
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32(const std::string& name, size_t expected_elems);
-    void run_draft_layers(int B_slots, int K_per_slot, int total_B, int past_len_hint, bool use_graph, bool compute_top2);
+    void linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M, int N, int K);
+    void linear_bf16_in(const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M, int N, int K, __nv_bfloat16* y_bf16_scratch = nullptr);
+    void run_draft_layers(int B_slots, int K_per_slot, int total_B, int past_len_hint, bool use_graph, bool compute_top2, bool lattice_only = false);
 
     GgufLoader gguf_;
     StaticGpuArena arena_;
@@ -194,7 +196,11 @@ private:
     int32_t* d_group_past_len_ = nullptr; // d_step_args_ + 64 [16]
     int32_t* d_tap_rows_       = nullptr; // d_step_args_ + 80 [16]
     cudaGraphExec_t draft_graph_ = nullptr;
+    cudaGraphExec_t lattice_graph_ = nullptr;
     std::unordered_map<int, cudaGraphExec_t> batched_graphs_;
+    std::unordered_map<uint64_t, cudaGraphExec_t> accept_graphs_;
+    int32_t* h_pinned_sel_ids_ = nullptr;
+    float* h_pinned_sel_lattice_ = nullptr;
     float* d_x_          = nullptr; // [16, H]
     float* d_x_norm_     = nullptr; // [16, H]
     float* d_dyn_        = nullptr; // [16, 1664]

@@ -13663,6 +13663,7 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn64_bk256_q8in_impl(
             const float ds = hdr_cur.x;
             const float dm = hdr_cur.y;
             wmma_i32x8_t iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+            wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -13672,13 +13673,22 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn64_bk256_q8in_impl(
                 w0.z = int(q.z & 0x0F0F0F0Fu); w0.w = int(q.w & 0x0F0F0F0Fu);
                 w1.x = int((q.x >> 4) & 0x0F0F0F0Fu); w1.y = int((q.y >> 4) & 0x0F0F0F0Fu);
                 w1.z = int((q.z >> 4) & 0x0F0F0F0Fu); w1.w = int((q.w >> 4) & 0x0F0F0F0Fu);
+                const wmma_iu8x16_t b0 = __builtin_bit_cast(wmma_iu8x16_t, w0);
+                const wmma_iu8x16_t b1 = __builtin_bit_cast(wmma_iu8x16_t, w1);
                 const wmma_iu8x16_t a0 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 0]));
                 const wmma_iu8x16_t a1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 16]));
-                iacc = wmma_iu8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, w0), iacc);
-                iacc = wmma_iu8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, w1), iacc);
+                iacc = wmma_iu8_16x16x16(a0, b0, iacc);
+                iacc = wmma_iu8_16x16x16(a1, b1, iacc);
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                }
             }
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
-            for (int i = 0; i < (MAX_M / 2); ++i) {
+            for (int i = 0; i < TILE0_N; ++i) {
                 const int m_idx = 2 * i + hi;
                 const float xs128 = smem.s.xsc[cur][m_idx][wk * 4].x;
                 const float xsum4 = smem.s.xsc[cur][m_idx][wk * 4 + 0].y
@@ -13687,12 +13697,25 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn64_bk256_q8in_impl(
                                   + smem.s.xsc[cur][m_idx][wk * 4 + 3].y;
                 acc[i] += (xs128 * ds) * float(iacc[i]) - dm * xsum4;
             }
+            if constexpr (MAX_M > 16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m_idx = 16 + 2 * i + hi;
+                    const float xs128 = smem.s.xsc[cur][m_idx][wk * 4].x;
+                    const float xsum4 = smem.s.xsc[cur][m_idx][wk * 4 + 0].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 1].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 2].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 3].y;
+                    acc[8 + i] += (xs128 * ds) * float(iacc1[i]) - dm * xsum4;
+                }
+            }
         } else if constexpr (U16) {
             const float ds = hdr_cur.x;
             const float dm = hdr_cur.y;
             float sb_acc[MAX_M / 2];
             #pragma unroll
             for (int i = 0; i < (MAX_M / 2); ++i) sb_acc[i] = 0.0f;
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -13711,9 +13734,21 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn64_bk256_q8in_impl(
                 iacc = wmma_iu8_16x16x16(a0, b0, iacc);
                 iacc = wmma_iu8_16x16x16(a1, b1, iacc);
                 #pragma unroll
-                for (int i = 0; i < (MAX_M / 2); ++i) {
+                for (int i = 0; i < TILE0_N; ++i) {
                     const int m_idx = 2 * i + hi;
                     sb_acc[i] += smem.s.xsc[cur][m_idx][g].x * float(iacc[i]);
+                }
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 16 + 2 * i + hi;
+                        sb_acc[8 + i] += smem.s.xsc[cur][m_idx][g].x * float(iacc1[i]);
+                    }
                 }
             }
             #pragma unroll
@@ -13729,6 +13764,7 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn64_bk256_q8in_impl(
             const float d    = fp16_bits_to_f32(uint16_t(hdr_cur.x & 0xFFFFu));
             const float dmin = fp16_bits_to_f32(uint16_t(hdr_cur.x >> 16));
             const uint32_t sc_u[3] = {hdr_cur.y, hdr_cur.z, hdr_cur.w};
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -13752,10 +13788,23 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn64_bk256_q8in_impl(
                 iacc = wmma_iu8_16x16x16(a0, b0, iacc);
                 iacc = wmma_iu8_16x16x16(a1, b1, iacc);
                 #pragma unroll
-                for (int i = 0; i < (MAX_M / 2); ++i) {
+                for (int i = 0; i < TILE0_N; ++i) {
                     const int m_idx = 2 * i + hi;
                     const float2 xsc = smem.s.xsc[cur][m_idx][g];
                     acc[i] += (xsc.x * ds) * float(iacc[i]) - dm * xsc.y;
+                }
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 16 + 2 * i + hi;
+                        const float2 xsc = smem.s.xsc[cur][m_idx][g];
+                        acc[8 + i] += (xsc.x * ds) * float(iacc1[i]) - dm * xsc.y;
+                    }
                 }
             }
         }
@@ -13832,12 +13881,18 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
     const int a_r = tid >> 3; // 0..15
     const int a_g = tid & 7;  // 0..7 (all 128 threads active!)
     const int m_clamped = min(a_r, M - 1);
+    const int m_clamped1 = min(a_r + 16, M - 1);
     const int ng_tot = K >> 5;
     const int8_t* x_row = X_i8 + size_t(m_clamped) * size_t(K);
     const float* xs_row = X_scale + size_t(m_clamped) * size_t(ng_tot);
     const float* xsum_row = X_sum + size_t(m_clamped) * size_t(ng_tot);
+    const int8_t* x_row1 = X_i8 + size_t(m_clamped1) * size_t(K);
+    const float* xs_row1 = X_scale + size_t(m_clamped1) * size_t(ng_tot);
+    const float* xsum_row1 = X_sum + size_t(m_clamped1) * size_t(ng_tot);
 
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc[MAX_M / 2];
+    #pragma unroll
+    for (int i = 0; i < (MAX_M / 2); ++i) acc[i] = 0.0f;
 
     const int n_sb = K >> 8;
     int sb_start = 0, sb_end = n_sb;
@@ -13869,6 +13924,12 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 0);
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 16);
             smem.s.xsc[buf][a_r][a_g] = make_float2(xs_row[sb * 8 + a_g], xsum_row[sb * 8 + a_g]);
+        }
+        if constexpr (MAX_M > 16) {
+            const int r1 = a_r + 16;
+            *reinterpret_cast<uint4*>(&smem.s.A[buf][r1][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row1 + sb * 256 + a_g * 32 + 0);
+            *reinterpret_cast<uint4*>(&smem.s.A[buf][r1][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row1 + sb * 256 + a_g * 32 + 16);
+            smem.s.xsc[buf][r1][a_g] = make_float2(xs_row1[sb * 8 + a_g], xsum_row1[sb * 8 + a_g]);
         }
     };
 
@@ -13912,6 +13973,7 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
             const float ds = hdr_cur.x;
             const float dm = hdr_cur.y;
             wmma_i32x8_t iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+            wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -13921,13 +13983,22 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
                 w0.z = int(q.z & 0x0F0F0F0Fu); w0.w = int(q.w & 0x0F0F0F0Fu);
                 w1.x = int((q.x >> 4) & 0x0F0F0F0Fu); w1.y = int((q.y >> 4) & 0x0F0F0F0Fu);
                 w1.z = int((q.z >> 4) & 0x0F0F0F0Fu); w1.w = int((q.w >> 4) & 0x0F0F0F0Fu);
+                const wmma_iu8x16_t b0 = __builtin_bit_cast(wmma_iu8x16_t, w0);
+                const wmma_iu8x16_t b1 = __builtin_bit_cast(wmma_iu8x16_t, w1);
                 const wmma_iu8x16_t a0 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 0]));
                 const wmma_iu8x16_t a1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 16]));
-                iacc = wmma_iu8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, w0), iacc);
-                iacc = wmma_iu8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, w1), iacc);
+                iacc = wmma_iu8_16x16x16(a0, b0, iacc);
+                iacc = wmma_iu8_16x16x16(a1, b1, iacc);
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                }
             }
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
-            for (int i = 0; i < (MAX_M / 2); ++i) {
+            for (int i = 0; i < TILE0_N; ++i) {
                 const int m_idx = 2 * i + hi;
                 const float xs128 = smem.s.xsc[cur][m_idx][wk * 4].x;
                 const float xsum4 = smem.s.xsc[cur][m_idx][wk * 4 + 0].y
@@ -13936,12 +14007,25 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
                                   + smem.s.xsc[cur][m_idx][wk * 4 + 3].y;
                 acc[i] += (xs128 * ds) * float(iacc[i]) - dm * xsum4;
             }
+            if constexpr (MAX_M > 16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m_idx = 16 + 2 * i + hi;
+                    const float xs128 = smem.s.xsc[cur][m_idx][wk * 4].x;
+                    const float xsum4 = smem.s.xsc[cur][m_idx][wk * 4 + 0].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 1].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 2].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 3].y;
+                    acc[8 + i] += (xs128 * ds) * float(iacc1[i]) - dm * xsum4;
+                }
+            }
         } else if constexpr (U16) {
             const float ds = hdr_cur.x;
             const float dm = hdr_cur.y;
             float sb_acc[MAX_M / 2];
             #pragma unroll
             for (int i = 0; i < (MAX_M / 2); ++i) sb_acc[i] = 0.0f;
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -13960,9 +14044,21 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
                 iacc = wmma_iu8_16x16x16(a0, b0, iacc);
                 iacc = wmma_iu8_16x16x16(a1, b1, iacc);
                 #pragma unroll
-                for (int i = 0; i < (MAX_M / 2); ++i) {
+                for (int i = 0; i < TILE0_N; ++i) {
                     const int m_idx = 2 * i + hi;
                     sb_acc[i] += smem.s.xsc[cur][m_idx][g].x * float(iacc[i]);
+                }
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 16 + 2 * i + hi;
+                        sb_acc[8 + i] += smem.s.xsc[cur][m_idx][g].x * float(iacc1[i]);
+                    }
                 }
             }
             #pragma unroll
@@ -13978,6 +14074,7 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
             const float d    = fp16_bits_to_f32(uint16_t(hdr_cur.x & 0xFFFFu));
             const float dmin = fp16_bits_to_f32(uint16_t(hdr_cur.x >> 16));
             const uint32_t sc_u[3] = {hdr_cur.y, hdr_cur.z, hdr_cur.w};
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -14001,10 +14098,23 @@ __device__ __forceinline__ void ggml_linear_q4k_t16_bn32_bk256_q8in_impl(
                 iacc = wmma_iu8_16x16x16(a0, b0, iacc);
                 iacc = wmma_iu8_16x16x16(a1, b1, iacc);
                 #pragma unroll
-                for (int i = 0; i < (MAX_M / 2); ++i) {
+                for (int i = 0; i < TILE0_N; ++i) {
                     const int m_idx = 2 * i + hi;
                     const float2 xsc = smem.s.xsc[cur][m_idx][g];
                     acc[i] += (xsc.x * ds) * float(iacc[i]) - dm * xsc.y;
+                }
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 16 + 2 * i + hi;
+                        const float2 xsc = smem.s.xsc[cur][m_idx][g];
+                        acc[8 + i] += (xsc.x * ds) * float(iacc1[i]) - dm * xsc.y;
+                    }
                 }
             }
         }
@@ -14820,7 +14930,7 @@ bool launch_ggml_q4k_t16_linear_q8_in(
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y_f32, int M, int N, int K, cudaStream_t stream, bool kmaj, bool u16, bool x128)
 {
-    if (M <= 0 || M > 16 || (N & 15) != 0 || (K & 255) != 0 ||
+    if (M <= 0 || M > 32 || (N & 15) != 0 || (K & 255) != 0 ||
         ((reinterpret_cast<uintptr_t>(W_t16_dev) & 15u) != 0)) {
         return false;
     }
@@ -14850,8 +14960,8 @@ bool launch_ggml_q4k_t16_linear_q8_in(
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return true;
     }
-    const bool use_bn64 = (std::getenv("NEFON_T16_BN64") != nullptr) ||
-                          (M > 8 && N >= 65536 && std::getenv("NEFON_NO_LMHEAD_BN64") == nullptr);
+    const bool use_bn64 = (M <= 16) && ((std::getenv("NEFON_T16_BN64") != nullptr) ||
+                          (M > 8 && N >= 65536 && std::getenv("NEFON_NO_LMHEAD_BN64") == nullptr));
     if (!use_bn64) {
         const int gx32 = (N + 31) / 32;
         static const bool allow_sk3_wgp48 = []() -> bool {
@@ -14876,8 +14986,8 @@ bool launch_ggml_q4k_t16_linear_q8_in(
             std::getenv("NEFON_NO_SK3") == nullptr) {
             sk = 3;
         }
-        const bool use_bk512 = (!use_x128 && K >= 16384 && std::getenv("NEFON_NO_BK512") == nullptr) ||
-                               (std::getenv("NEFON_T16_BK512") != nullptr);
+        const bool use_bk512 = (M <= 16) && ((!use_x128 && K >= 16384 && std::getenv("NEFON_NO_BK512") == nullptr) ||
+                               (std::getenv("NEFON_T16_BK512") != nullptr));
         auto dispatch_bn32_bk256 = [&](auto tag_sk, auto tag_km, auto tag_mode) {
             constexpr bool SK = decltype(tag_sk)::value;
             constexpr bool KM = decltype(tag_km)::value;
@@ -14886,8 +14996,11 @@ bool launch_ggml_q4k_t16_linear_q8_in(
             if (M <= 8) {
                 ggml_linear_q4k_t16_bn32_bk256_q8in_gfx11_kernel<SK, 8, KM, MD><<<grid, 128, 0, stream>>>(
                     static_cast<const uint8_t*>(W_t16_dev), x_i8, x_scale, x_sum, y_f32, M, N, K);
-            } else {
+            } else if (M <= 16) {
                 ggml_linear_q4k_t16_bn32_bk256_q8in_gfx11_kernel<SK, 16, KM, MD><<<grid, 128, 0, stream>>>(
+                    static_cast<const uint8_t*>(W_t16_dev), x_i8, x_scale, x_sum, y_f32, M, N, K);
+            } else {
+                ggml_linear_q4k_t16_bn32_bk256_q8in_gfx11_kernel<SK, 32, KM, MD><<<grid, 128, 0, stream>>>(
                     static_cast<const uint8_t*>(W_t16_dev), x_i8, x_scale, x_sum, y_f32, M, N, K);
             }
         };
@@ -14969,7 +15082,7 @@ bool launch_ggml_q4k_t16_quad_q8_in(
     float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
     int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream, bool kmaj, bool u16, bool x128)
 {
-    if (M <= 0 || M > 16 || (K & 255) != 0 || ((N0 | N1 | N2 | N3) & 15) != 0 ||
+    if (M <= 0 || M > 32 || (K & 255) != 0 || ((N0 | N1 | N2 | N3) & 15) != 0 ||
         (std::getenv("NEFON_NO_Q8IN") != nullptr) || (std::getenv("NEFON_NO_Q4K_T16") != nullptr) ||
         ((reinterpret_cast<uintptr_t>(W0_dev) & 15u) != 0) ||
         ((reinterpret_cast<uintptr_t>(W1_dev) & 15u) != 0) ||
@@ -14997,7 +15110,7 @@ bool launch_ggml_q4k_t16_quad_q8_in(
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return true;
     }
-    if (std::getenv("NEFON_T16_BN64") == nullptr) {
+    if (M > 16 || std::getenv("NEFON_T16_BN64") == nullptr) {
         for (int i = 0; i < 4; ++i) spec.cta_off[i + 1] = spec.cta_off[i] + (spec.n[i] + 31) / 32;
         dim3 grid(spec.cta_off[4]);
         auto launch_q = [&](auto tag_km, auto tag_mode) {
@@ -15005,8 +15118,10 @@ bool launch_ggml_q4k_t16_quad_q8_in(
             constexpr int MD  = decltype(tag_mode)::value;
             if (M <= 8) {
                 ggml_linear_q4k_t16_quad_bn32_bk256_q8in_gfx11_kernel<8, KM, MD><<<grid, 128, 0, stream>>>(spec, x_i8, x_scale, x_sum, M, K);
-            } else {
+            } else if (M <= 16) {
                 ggml_linear_q4k_t16_quad_bn32_bk256_q8in_gfx11_kernel<16, KM, MD><<<grid, 128, 0, stream>>>(spec, x_i8, x_scale, x_sum, M, K);
+            } else {
+                ggml_linear_q4k_t16_quad_bn32_bk256_q8in_gfx11_kernel<32, KM, MD><<<grid, 128, 0, stream>>>(spec, x_i8, x_scale, x_sum, M, K);
             }
         };
         if (kmaj) {
@@ -15419,7 +15534,7 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
     };
 
     auto load_a_sb = [&](int buf, int sb) {
-        if (tid < 128 && a_r < MAX_M) {
+        if (a_r < MAX_M) {
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 0])  = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 0);
             *reinterpret_cast<uint4*>(&smem.s.A[buf][a_r][a_g * 32 + 16]) = *reinterpret_cast<const uint4*>(x_row + sb * 256 + a_g * 32 + 16);
             smem.s.xsc[buf][a_r][a_g] = make_float2(xs_row[sb * 8 + a_g], xsum_row[sb * 8 + a_g]);
@@ -15466,6 +15581,7 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
             const float ds = hdr_cur.x;
             const float dm = hdr_cur.y;
             wmma_i32x8_t iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+            wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -15475,13 +15591,22 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
                 w0.z = int(q.z & 0x0F0F0F0Fu); w0.w = int(q.w & 0x0F0F0F0Fu);
                 w1.x = int((q.x >> 4) & 0x0F0F0F0Fu); w1.y = int((q.y >> 4) & 0x0F0F0F0Fu);
                 w1.z = int((q.z >> 4) & 0x0F0F0F0Fu); w1.w = int((q.w >> 4) & 0x0F0F0F0Fu);
+                const wmma_iu8x16_t b0 = __builtin_bit_cast(wmma_iu8x16_t, w0);
+                const wmma_iu8x16_t b1 = __builtin_bit_cast(wmma_iu8x16_t, w1);
                 const wmma_iu8x16_t a0 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 0]));
                 const wmma_iu8x16_t a1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][l16][g * 32 + 16]));
-                iacc = wmma_iu8_16x16x16(a0, __builtin_bit_cast(wmma_iu8x16_t, w0), iacc);
-                iacc = wmma_iu8_16x16x16(a1, __builtin_bit_cast(wmma_iu8x16_t, w1), iacc);
+                iacc = wmma_iu8_16x16x16(a0, b0, iacc);
+                iacc = wmma_iu8_16x16x16(a1, b1, iacc);
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                }
             }
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
-            for (int i = 0; i < (MAX_M / 2); ++i) {
+            for (int i = 0; i < TILE0_N; ++i) {
                 const int m_idx = 2 * i + hi;
                 const float xs128 = smem.s.xsc[cur][m_idx][wk * 4].x;
                 const float xsum4 = smem.s.xsc[cur][m_idx][wk * 4 + 0].y
@@ -15490,12 +15615,25 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
                                   + smem.s.xsc[cur][m_idx][wk * 4 + 3].y;
                 acc[i] += (xs128 * ds) * float(iacc[i]) - dm * xsum4;
             }
+            if constexpr (MAX_M > 16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m_idx = 16 + 2 * i + hi;
+                    const float xs128 = smem.s.xsc[cur][m_idx][wk * 4].x;
+                    const float xsum4 = smem.s.xsc[cur][m_idx][wk * 4 + 0].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 1].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 2].y
+                                      + smem.s.xsc[cur][m_idx][wk * 4 + 3].y;
+                    acc[8 + i] += (xs128 * ds) * float(iacc1[i]) - dm * xsum4;
+                }
+            }
         } else if constexpr (U16) {
             const float ds = hdr_cur.x;
             const float dm = hdr_cur.y;
             float sb_acc[MAX_M / 2];
             #pragma unroll
             for (int i = 0; i < (MAX_M / 2); ++i) sb_acc[i] = 0.0f;
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -15514,9 +15652,21 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
                 iacc = wmma_iu8_16x16x16(a0, b0, iacc);
                 iacc = wmma_iu8_16x16x16(a1, b1, iacc);
                 #pragma unroll
-                for (int i = 0; i < (MAX_M / 2); ++i) {
+                for (int i = 0; i < TILE0_N; ++i) {
                     const int m_idx = 2 * i + hi;
                     sb_acc[i] += smem.s.xsc[cur][m_idx][g].x * float(iacc[i]);
+                }
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 16 + 2 * i + hi;
+                        sb_acc[8 + i] += smem.s.xsc[cur][m_idx][g].x * float(iacc1[i]);
+                    }
                 }
             }
             #pragma unroll
@@ -15532,6 +15682,7 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
             const float d    = fp16_bits_to_f32(uint16_t(hdr_cur.x & 0xFFFFu));
             const float dmin = fp16_bits_to_f32(uint16_t(hdr_cur.x >> 16));
             const uint32_t sc_u[3] = {hdr_cur.y, hdr_cur.z, hdr_cur.w};
+            constexpr int TILE0_N = (MAX_M > 16) ? 8 : (MAX_M / 2);
             #pragma unroll
             for (int sg = 0; sg < 4; ++sg) {
                 const int g = wk * 4 + sg;
@@ -15555,10 +15706,23 @@ void ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel(
                 iacc = wmma_iu8_16x16x16(a0, b0, iacc);
                 iacc = wmma_iu8_16x16x16(a1, b1, iacc);
                 #pragma unroll
-                for (int i = 0; i < (MAX_M / 2); ++i) {
+                for (int i = 0; i < TILE0_N; ++i) {
                     const int m_idx = 2 * i + hi;
                     const float2 xsc = smem.s.xsc[cur][m_idx][g];
                     acc[i] += (xsc.x * ds) * float(iacc[i]) - dm * xsc.y;
+                }
+                if constexpr (MAX_M > 16) {
+                    const wmma_iu8x16_t a0_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 0]));
+                    const wmma_iu8x16_t a1_1 = __builtin_bit_cast(wmma_iu8x16_t, *reinterpret_cast<const int4*>(&smem.s.A[cur][16 + l16][g * 32 + 16]));
+                    wmma_i32x8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc1 = wmma_iu8_16x16x16(a0_1, b0, iacc1);
+                    iacc1 = wmma_iu8_16x16x16(a1_1, b1, iacc1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m_idx = 16 + 2 * i + hi;
+                        const float2 xsc = smem.s.xsc[cur][m_idx][g];
+                        acc[8 + i] += (xsc.x * ds) * float(iacc1[i]) - dm * xsc.y;
+                    }
                 }
             }
         }
@@ -15609,7 +15773,7 @@ bool launch_ggml_q4k_t16_gate_up_silu_q8_in(
     int8_t* out_i8, float* out_scale, float* out_sum,
     int M, int N, int K, cudaStream_t stream, bool kmaj, bool u16, bool x128)
 {
-    if (M <= 0 || M > 16 || (N & 31) != 0 || (K & 255) != 0 ||
+    if (M <= 0 || M > 32 || (N & 31) != 0 || (K & 255) != 0 ||
         (std::getenv("NEFON_NO_Q8IN") != nullptr) || (std::getenv("NEFON_NO_Q4K_T16") != nullptr) ||
         ((reinterpret_cast<uintptr_t>(W_gate_t16) & 15u) != 0) ||
         ((reinterpret_cast<uintptr_t>(W_up_t16) & 15u) != 0)) {
@@ -15656,14 +15820,20 @@ bool launch_ggml_q4k_t16_gate_up_silu_q8_in(
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return true;
     }
-    if (std::getenv("NEFON_T16_BN64") == nullptr) {
+    if (M > 16 || std::getenv("NEFON_T16_BN64") == nullptr) {
         dim3 grid((N + 31) / 32);
         auto launch_m16 = [&](auto tag_km, auto tag_mode) {
             constexpr bool KM = decltype(tag_km)::value;
             constexpr int MD  = decltype(tag_mode)::value;
-            ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel<16, KM, MD><<<grid, 256, 0, stream>>>(
-                static_cast<const uint8_t*>(W_gate_t16), static_cast<const uint8_t*>(W_up_t16),
-                x_i8, x_scale, x_sum, out_i8, out_scale, out_sum, M, N, K);
+            if (M <= 16) {
+                ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel<16, KM, MD><<<grid, 256, 0, stream>>>(
+                    static_cast<const uint8_t*>(W_gate_t16), static_cast<const uint8_t*>(W_up_t16),
+                    x_i8, x_scale, x_sum, out_i8, out_scale, out_sum, M, N, K);
+            } else {
+                ggml_q4k_t16_gate_up_silu_bn32_w8_q8in_gfx11_kernel<32, KM, MD><<<grid, 256, 0, stream>>>(
+                    static_cast<const uint8_t*>(W_gate_t16), static_cast<const uint8_t*>(W_up_t16),
+                    x_i8, x_scale, x_sum, out_i8, out_scale, out_sum, M, N, K);
+            }
         };
         if (kmaj) {
             if (use_x128) launch_m16(std::true_type{}, std::integral_constant<int, 2>{});

@@ -137,6 +137,14 @@ public:
     void set_tree_mode(bool enabled);
     void set_dynamic_tree(const uint32_t* masks, const int32_t* depths, int n_nodes);
     bool tree_mode() const { return tree_mode_; }
+    bool supports_verify_b32() const {
+        return !is_exl3_ && !layers_.empty() &&
+               layers_[0].wq.is_q4k_t16 && layers_[0].wgate.is_q4k_t16 &&
+               layers_[0].wk.is_q4k_t16 && layers_[0].wv.is_q4k_t16 &&
+               layers_[0].wo.is_q4k_t16 && layers_[0].ffn_gate.is_q4k_t16 &&
+               layers_[0].ffn_up.is_q4k_t16 && layers_[0].ffn_down.is_q4k_t16 &&
+               w_output_.is_q4k_t16;
+    }
     void commit_tree_slots(
         int base_pos, const int* slots, int k_acc,
         const int64_t* accepted_tokens, float* d_taps, int taps_stride,
@@ -641,22 +649,23 @@ private:
     bool use_m1_graph_ = true;
     cudaGraphExec_t m1_graph_argmax_ = nullptr;
     cudaGraphExec_t m1_graph_logits_ = nullptr;
-    cudaGraphExec_t verify_graph_      = nullptr;
-    cudaGraphExec_t verify_topk_graph_ = nullptr;
-    float* verify_graph_taps_          = nullptr;
-    int verify_graph_b_                = 0;
-    int verify_graph_slot_             = -1;
-    float* verify_topk_taps_           = nullptr;
-    int verify_topk_b_                 = 0;
-    int verify_topk_slot_              = -1;
-    cudaGraphExec_t verify_tree_graph_      = nullptr;
-    cudaGraphExec_t verify_topk_tree_graph_ = nullptr;
-    float* verify_tree_graph_taps_          = nullptr;
-    int verify_tree_graph_b_                = 0;
-    int verify_tree_graph_slot_             = -1;
-    float* verify_topk_tree_taps_           = nullptr;
-    int verify_topk_tree_b_                 = 0;
-    int verify_topk_tree_slot_              = -1;
+    // Bucketed verify graphs: [0] for B <= 8, [1] for 9 <= B <= 16, [2] for 17 <= B <= 32.
+    cudaGraphExec_t verify_graph_[3]      = {};
+    cudaGraphExec_t verify_topk_graph_[3] = {};
+    float* verify_graph_taps_[3]          = {};
+    int verify_graph_b_[3]                = {};
+    int verify_graph_slot_[3]             = {-1, -1, -1};
+    float* verify_topk_taps_[3]           = {};
+    int verify_topk_b_[3]                 = {};
+    int verify_topk_slot_[3]              = {-1, -1, -1};
+    cudaGraphExec_t verify_tree_graph_[3]      = {};
+    cudaGraphExec_t verify_topk_tree_graph_[3] = {};
+    float* verify_tree_graph_taps_[3]          = {};
+    int verify_tree_graph_b_[3]                = {};
+    int verify_tree_graph_slot_[3]             = {-1, -1, -1};
+    float* verify_topk_tree_taps_[3]           = {};
+    int verify_topk_tree_b_[3]                 = {};
+    int verify_topk_tree_slot_[3]              = {-1, -1, -1};
     bool tree_mode_                         = false;
     bool verify_tree_active_                = false;
     bool tree_tables_uploaded_              = false;

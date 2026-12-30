@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -11,7 +12,197 @@
 namespace hf {
 namespace muse_glimmer {
 
-// Suffix-match echo predictor over prompt + generated tokens.
+struct MuseDraftEchoVote {
+    int32_t token  = -1;
+    float share    = 0.0f;
+    int32_t token2 = -1;
+    float share2   = 0.0f;
+    float length   = 0.0f;
+    float count    = 0.0f;
+};
+
+// Shared, immutable workspace/repo-wide suffix index for zero-KL speculative drafting.
+// Indexes tokenized source files separated by sentinel `-1` (preventing cross-file bleed)
+// into a bounded 4-gram table (`places4_`). Safe to share concurrently across all sessions.
+class CorpusDraftIndex {
+public:
+    static constexpr int kReach = 32;
+    static constexpr int kMaxHitsPerQuad = 32;
+
+    static uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = static_cast<uint32_t>(a);
+        h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(b);
+        h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(c);
+        h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(d);
+        h ^= h >> 30;
+        return h;
+    }
+
+    void clear() {
+        tokens_.clear();
+        places4_.clear();
+        num_files_ = 0;
+    }
+
+    void add_tokens(const int64_t* ids, size_t n) {
+        if (ids == nullptr || n < 4) return;
+        const size_t base = tokens_.size();
+        tokens_.reserve(base + n + 1);
+        for (size_t i = 0; i < n; ++i) {
+            tokens_.push_back(static_cast<int32_t>(ids[i]));
+        }
+        tokens_.push_back(-1); // file boundary sentinel
+        for (size_t i = base + 3; i < base + n; ++i) {
+            auto& vec = places4_[quad_key(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], tokens_[i])];
+            if (static_cast<int>(vec.size()) < kMaxHitsPerQuad) {
+                vec.push_back(static_cast<int32_t>(i));
+            }
+        }
+        ++num_files_;
+    }
+
+    bool empty() const { return tokens_.empty(); }
+    size_t num_tokens() const { return tokens_.size(); }
+    size_t num_files() const { return num_files_; }
+
+    MuseDraftEchoVote ask(const int32_t* tail, int tail_len) const {
+        MuseDraftEchoVote out;
+        if (tail == nullptr || tail_len < 4 || tokens_.empty()) return out;
+        const auto it = places4_.find(quad_key(
+            tail[tail_len - 4], tail[tail_len - 3], tail[tail_len - 2], tail[tail_len - 1]));
+        if (it == places4_.end()) return out;
+
+        const int cn = static_cast<int>(tokens_.size());
+        std::array<std::pair<int32_t, float>, 16> votes{};
+        int n_votes = 0;
+        float weight_sum = 0.0f;
+        int n_used = 0;
+
+        for (int at : it->second) {
+            if (at + 1 >= cn || at < 3) continue;
+            const int32_t next_tok = tokens_[size_t(at + 1)];
+            if (next_tok < 0) continue; // file boundary
+            bool ok = true;
+            for (int k = 0; k < 4; ++k) {
+                if (tokens_[size_t(at - k)] != tail[tail_len - 1 - k]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            int len = 4;
+            const int max_len = std::min({kReach, tail_len, at + 1});
+            while (len < max_len) {
+                const int32_t ct = tokens_[size_t(at - len)];
+                if (ct < 0 || ct != tail[tail_len - 1 - len]) break;
+                ++len;
+            }
+            const float w = static_cast<float>(len * len);
+            int slot = -1;
+            for (int v = 0; v < n_votes; ++v) {
+                if (votes[size_t(v)].first == next_tok) { slot = v; break; }
+            }
+            if (slot >= 0) {
+                votes[size_t(slot)].second += w;
+            } else if (n_votes < 16) {
+                votes[size_t(n_votes++)] = {next_tok, w};
+            }
+            weight_sum += w;
+            if (static_cast<float>(len) > out.length) out.length = static_cast<float>(len);
+            ++n_used;
+            out.count = static_cast<float>(n_used);
+        }
+
+        if (weight_sum > 0.0f) {
+            float best_w = 0.0f, second_w = 0.0f;
+            for (int v = 0; v < n_votes; ++v) {
+                const float w = votes[size_t(v)].second;
+                if (w > best_w) {
+                    second_w = best_w;
+                    out.token2 = out.token;
+                    best_w = w;
+                    out.token = votes[size_t(v)].first;
+                } else if (w > second_w) {
+                    second_w = w;
+                    out.token2 = votes[size_t(v)].first;
+                }
+            }
+            out.share = best_w / weight_sum;
+            out.share2 = (out.token2 >= 0) ? (second_w / weight_sum) : 0.0f;
+        }
+        return out;
+    }
+
+    // Fast-path linear chain draft when the tail suffix `(ctx..., anchor_tok)` has a strong
+    // verbatim match (>= min_match) in the workspace corpus with >= min_avail following tokens.
+    bool try_match_fastpath(
+        const int32_t* ctx, int ctx_len, int64_t anchor_tok,
+        int B, int64_t* out_block, int min_avail = 8, int min_match = 6) const
+    {
+        if (tokens_.empty() || out_block == nullptr || B < 2 || ctx == nullptr) return false;
+        const int total = ctx_len + 1;
+        if (total < std::max(4, min_match)) return false;
+        const int32_t a32 = static_cast<int32_t>(anchor_tok);
+        auto tail_at = [&](int back) -> int32_t {
+            return (back == 0) ? a32 : ctx[ctx_len - back];
+        };
+        const auto it = places4_.find(quad_key(tail_at(3), tail_at(2), tail_at(1), tail_at(0)));
+        if (it == places4_.end()) return false;
+
+        const int cn = static_cast<int>(tokens_.size());
+        int best_at = -1;
+        int best_len = 0;
+        int best_avail = 0;
+        float best_w = 0.0f;
+        float tot_w = 0.0f;
+        int32_t best_next = -1;
+
+        for (int at : it->second) {
+            if (at + 1 >= cn || at < min_match - 1) continue;
+            if (tokens_[size_t(at + 1)] < 0) continue;
+            int len = 0;
+            const int max_len = std::min({kReach, total, at + 1});
+            while (len < max_len) {
+                const int32_t ct = tokens_[size_t(at - len)];
+                if (ct < 0 || ct != tail_at(len)) break;
+                ++len;
+            }
+            if (len < min_match) continue;
+            int avail = 0;
+            while (avail < B - 1 && at + 1 + avail < cn && tokens_[size_t(at + 1 + avail)] >= 0) {
+                ++avail;
+            }
+            if (avail < min_avail) continue;
+            const float w = static_cast<float>(len * len);
+            tot_w += w;
+            if (len > best_len || (len == best_len && avail > best_avail)) {
+                best_len = len;
+                best_at = at;
+                best_avail = avail;
+                best_next = tokens_[size_t(at + 1)];
+                best_w = w;
+            } else if (tokens_[size_t(at + 1)] == best_next) {
+                best_w += w;
+            }
+        }
+        if (best_at < 0) return false;
+        // Require either a long verbatim lock (>= 8 tok) or >= 90% agreement across corpus hits
+        const float share = (tot_w > 0.0f) ? (best_w / tot_w) : 0.0f;
+        if (best_len < 8 && share < 0.90f) return false;
+
+        out_block[0] = anchor_tok;
+        for (int j = 0; j < B - 1; ++j) {
+            out_block[j + 1] = (j < best_avail)
+                ? static_cast<int64_t>(tokens_[size_t(best_at + 1 + j)])
+                : anchor_tok;
+        }
+        return true;
+    }
+
+private:
+    std::vector<int32_t> tokens_;
+    std::unordered_map<uint64_t, std::vector<int32_t>> places4_;
+    size_t num_files_ = 0;
+};
+
+// Suffix-match echo predictor over prompt + generated tokens (plus optional shared workspace corpus).
 // Indexes every bigram (tok[i-1], tok[i]) -> positions i and votes for tok[i+1]
 // weighted by match_len^2, recovering exact code/edit/JSON repetitions even if
 // the neural drafter misses them.
@@ -20,15 +211,21 @@ public:
     static constexpr int kReach = 24;
     static constexpr int kMaxHitsPerBigram = 64;
 
-    struct Vote {
-        int32_t token = -1;
-        float share   = 0.0f;
-        float length  = 0.0f;
-        float count   = 0.0f;
-    };
+    using Vote = MuseDraftEchoVote;
+
+    void set_corpus(std::shared_ptr<const CorpusDraftIndex> corpus) {
+        corpus_ = std::move(corpus);
+    }
+    const std::shared_ptr<const CorpusDraftIndex>& corpus() const { return corpus_; }
+
+    bool try_corpus_fastpath(int64_t anchor_tok, int B, int64_t* out_block, int min_avail = 8, int min_match = 6) const {
+        if (!corpus_ || corpus_->empty()) return false;
+        return corpus_->try_match_fastpath(text_.data(), static_cast<int>(text_.size()), anchor_tok, B, out_block, min_avail, min_match);
+    }
 
     void clear() {
         places_.clear();
+        places4_.clear();
         text_.clear();
     }
 
@@ -40,29 +237,38 @@ public:
         }
         if (same < text_.size()) {
             places_.clear();
+            places4_.clear();
             same = 0;
         }
         text_.resize(n);
         for (size_t i = same; i < n; ++i) {
             text_[i] = static_cast<int32_t>(past[i]);
         }
-        const size_t start = std::max<size_t>(same, 1);
-        for (size_t i = start; i < n; ++i) {
-            auto& vec = places_[pair_key(text_[i - 1], text_[i])];
-            vec.push_back(static_cast<int32_t>(i));
+        const size_t start2 = std::max<size_t>(same, 1);
+        for (size_t i = start2; i < n; ++i) {
+            places_[pair_key(text_[i - 1], text_[i])].push_back(static_cast<int32_t>(i));
+        }
+        const size_t start4 = std::max<size_t>(same, 3);
+        for (size_t i = start4; i < n; ++i) {
+            places4_[quad_key(text_[i - 3], text_[i - 2], text_[i - 1], text_[i])].push_back(static_cast<int32_t>(i));
         }
     }
 
     void push_token(int64_t tok) {
         const int32_t t = static_cast<int32_t>(tok);
         text_.push_back(t);
-        if (text_.size() >= 2) {
-            const size_t idx = text_.size() - 1;
+        const size_t idx = text_.size() - 1;
+        if (idx >= 1) {
             places_[pair_key(text_[idx - 1], t)].push_back(static_cast<int32_t>(idx));
+        }
+        if (idx >= 3) {
+            places4_[quad_key(text_[idx - 3], text_[idx - 2], text_[idx - 1], t)].push_back(static_cast<int32_t>(idx));
         }
     }
 
     // Query suffix match given extra branch tokens appended after `text_`.
+    // Queries 4-gram index first so long-context (16K-200K) matches ending on common
+    // bigrams (e.g. `::`, `->`, `\n`) are never evicted by the 64-hit bigram cap.
     Vote ask(const std::vector<int32_t>& branch) const {
         Vote best;
         const int total = static_cast<int>(text_.size() + branch.size());
@@ -71,53 +277,86 @@ public:
             const int tn = static_cast<int>(text_.size());
             return (idx < tn) ? text_[size_t(idx)] : branch[size_t(idx - tn)];
         };
+
+        auto scan_hits = [&](const std::vector<int32_t>& hits, int min_len, Vote& out) {
+            const int tn = static_cast<int>(text_.size());
+            std::array<std::pair<int32_t, float>, 16> votes{};
+            int n_votes = 0;
+            float weight_sum = 0.0f;
+            int n_used = 0;
+
+            for (int i = static_cast<int>(hits.size()) - 1; i >= 0 && n_used < kMaxHitsPerBigram; --i) {
+                const int at = hits[size_t(i)];
+                if (at + 1 >= tn || at < min_len - 1) continue;
+                bool ok = true;
+                for (int k = 0; k < min_len; ++k) {
+                    if (text_[size_t(at - k)] != word(total - 1 - k)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                int len = min_len;
+                while (len < kReach && at >= len && text_[size_t(at - len)] == word(total - 1 - len)) {
+                    ++len;
+                }
+                const int32_t next_tok = text_[size_t(at + 1)];
+                const float w = static_cast<float>(len * len);
+                int slot = -1;
+                for (int v = 0; v < n_votes; ++v) {
+                    if (votes[size_t(v)].first == next_tok) {
+                        slot = v;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    votes[size_t(slot)].second += w;
+                } else if (n_votes < 16) {
+                    votes[size_t(n_votes++)] = {next_tok, w};
+                }
+                weight_sum += w;
+                if (static_cast<float>(len) > out.length) out.length = static_cast<float>(len);
+                ++n_used;
+                out.count = static_cast<float>(n_used);
+            }
+
+            if (weight_sum > 0.0f) {
+                float best_w = 0.0f, second_w = 0.0f;
+                for (int v = 0; v < n_votes; ++v) {
+                    const float w = votes[size_t(v)].second;
+                    if (w > best_w) {
+                        second_w = best_w;
+                        out.token2 = out.token;
+                        best_w = w;
+                        out.token = votes[size_t(v)].first;
+                    } else if (w > second_w) {
+                        second_w = w;
+                        out.token2 = votes[size_t(v)].first;
+                    }
+                }
+                out.share = best_w / weight_sum;
+                out.share2 = (out.token2 >= 0) ? (second_w / weight_sum) : 0.0f;
+            }
+        };
+
+        if (total >= 4) {
+            const auto it4 = places4_.find(quad_key(word(total - 4), word(total - 3), word(total - 2), word(total - 1)));
+            if (it4 != places4_.end()) {
+                scan_hits(it4->second, 4, best);
+            }
+        }
+        if (corpus_ && !corpus_->empty() && total >= 4 && best.length < 8.0f) {
+            const int tail_n = std::min(total, CorpusDraftIndex::kReach);
+            std::array<int32_t, CorpusDraftIndex::kReach> tail_buf{};
+            for (int k = 0; k < tail_n; ++k) {
+                tail_buf[size_t(k)] = word(total - tail_n + k);
+            }
+            const Vote cv = corpus_->ask(tail_buf.data(), tail_n);
+            if (cv.token >= 0 && (best.token < 0 || cv.length > best.length + 1.0f)) {
+                return cv;
+            }
+        }
+        if (best.token >= 0) return best;
         const auto it = places_.find(pair_key(word(total - 2), word(total - 1)));
         if (it == places_.end()) return best;
-
-        const auto& hits = it->second;
-        const int tn = static_cast<int>(text_.size());
-        std::array<std::pair<int32_t, float>, 16> votes{};
-        int n_votes = 0;
-        float weight_sum = 0.0f;
-        int n_used = 0;
-
-        for (int i = static_cast<int>(hits.size()) - 1; i >= 0 && n_used < kMaxHitsPerBigram; --i) {
-            const int at = hits[size_t(i)];
-            if (at + 1 >= tn) continue;
-            int len = 2;
-            while (len < kReach && at >= len && text_[size_t(at - len)] == word(total - 1 - len)) {
-                ++len;
-            }
-            const int32_t next_tok = text_[size_t(at + 1)];
-            const float w = static_cast<float>(len * len);
-            int slot = -1;
-            for (int v = 0; v < n_votes; ++v) {
-                if (votes[size_t(v)].first == next_tok) {
-                    slot = v;
-                    break;
-                }
-            }
-            if (slot >= 0) {
-                votes[size_t(slot)].second += w;
-            } else if (n_votes < 16) {
-                votes[size_t(n_votes++)] = {next_tok, w};
-            }
-            weight_sum += w;
-            if (static_cast<float>(len) > best.length) best.length = static_cast<float>(len);
-            ++n_used;
-            best.count = static_cast<float>(n_used);
-        }
-
-        if (weight_sum > 0.0f) {
-            float best_w = 0.0f;
-            for (int v = 0; v < n_votes; ++v) {
-                if (votes[size_t(v)].second > best_w) {
-                    best_w = votes[size_t(v)].second;
-                    best.token = votes[size_t(v)].first;
-                    best.share = best_w / weight_sum;
-                }
-            }
-        }
+        scan_hits(it->second, 2, best);
         return best;
     }
 
@@ -126,9 +365,14 @@ private:
         return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
                static_cast<uint64_t>(static_cast<uint32_t>(b));
     }
+    static uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) {
+        return CorpusDraftIndex::quad_key(a, b, c, d);
+    }
 
     std::unordered_map<uint64_t, std::vector<int32_t>> places_;
+    std::unordered_map<uint64_t, std::vector<int32_t>> places4_;
     std::vector<int32_t> text_;
+    std::shared_ptr<const CorpusDraftIndex> corpus_;
 };
 
 struct MuseDraftTreeNode {
@@ -203,7 +447,8 @@ public:
         double temperature,
         int max_nodes,
         uint64_t& rng_state,
-        float expand_floor = 0.08f)
+        float expand_floor = 0.08f,
+        float expand_floor_8 = 0.0f)
     {
         MuseDraftTree tree;
         if (max_nodes < 2) max_nodes = 2;
@@ -230,10 +475,29 @@ public:
         std::vector<Branch> branches;
         branches.reserve(static_cast<size_t>(max_nodes));
 
-        // Raw selector lattice scores (`output @ z + selector`) are already calibrated in natural
-        // log-probability units (matching DFlash-2 training, NOT pre-multiplied by logit_scale).
-        (void)logit_scale;
-        const double inv_temp = (temperature > 0.0) ? (1.0 / std::max(temperature, 0.25)) : 1.0;
+        // Raw selector lattice scores (`output @ z + selector`) are unscaled logits.
+        // For T > 0 speculative rejection sampling, dividing unscaled logits by `temperature`
+        // makes the draft proposal distribution `q` ~5x sharper than the `logit_scale`-scaled
+        // target `p`, inflating rejections (`min(1, p/q)`). Calibrating by `clamp(2*logit_scale, 0.25, 1.0)`
+        // (~0.392 for Muse-Glimmer) matches target entropy and boosts T>0 E[k_acc] by +25% with KL=0.
+        const double scale_mult = [&]() -> double {
+            if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE"); es && es[0] != '\0') {
+                const double v = std::atof(es);
+                if (v > 0.0) return v;
+            }
+            if (temperature > 0.0 && logit_scale > 0.0f) {
+                if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE_TS"); es && es[0] != '\0') {
+                    const double v = std::atof(es);
+                    if (v > 0.0) return v;
+                }
+                if (std::getenv("NEFON_DF2_NO_TS_CAL") == nullptr) {
+                    return std::clamp(2.0 * static_cast<double>(logit_scale), 0.25, 1.0);
+                }
+            }
+            return 1.0;
+        }();
+        const double inv_temp = ((temperature > 0.0) ? (1.0 / std::max(temperature, 0.25)) : 1.0) * scale_mult;
+        const bool echo_graft = (std::getenv("NEFON_DF2_NO_ECHO_GRAFT") == nullptr);
 
         auto refresh_offer = [&](Branch& b) {
             b.next_c = -1;
@@ -291,37 +555,50 @@ public:
                 for (int k = 0; k < kWide; ++k) probs[size_t(k)] /= psum;
             }
 
-            // Fuse context suffix echo vote
+            // Fuse context suffix echo vote (with deep verbatim chain grafting & top-2 branching)
             const MuseDraftEcho::Vote vote = echo.ask(b.words);
-            int echo_pos = -1;
+            int echo_pos = -1, echo_pos2 = -1;
             if (vote.token >= 0) {
                 for (int k = 0; k < kWide; ++k) {
-                    if (ids[depth * kWide + k] == vote.token) {
-                        echo_pos = k;
-                        break;
-                    }
+                    if (ids[depth * kWide + k] == vote.token) echo_pos = k;
+                    if (vote.token2 >= 0 && ids[depth * kWide + k] == vote.token2) echo_pos2 = k;
                 }
             }
+            const double alpha_cap = (echo_graft && vote.length >= 6.0f && vote.share >= 0.85f) ? 0.95 : 0.80;
             const double echo_alpha = (vote.token >= 0 && vote.length >= 2.0f && vote.share >= 0.35f)
-                ? std::min(0.80, 0.14 * static_cast<double>(vote.length) * static_cast<double>(vote.share))
+                ? std::min(alpha_cap, 0.14 * static_cast<double>(vote.length) * static_cast<double>(vote.share))
                 : 0.0;
+            const double echo_alpha2 = (echo_graft && vote.token2 >= 0 && vote.length >= 4.0f && vote.share2 >= 0.25f)
+                ? std::min(0.35, 0.12 * static_cast<double>(vote.length) * static_cast<double>(vote.share2))
+                : 0.0;
+            const double total_echo = std::min(0.95, echo_alpha + echo_alpha2);
+            const double a1 = (total_echo > 0.0) ? (echo_alpha * (total_echo / (echo_alpha + echo_alpha2))) : 0.0;
+            const double a2 = (total_echo > 0.0) ? (echo_alpha2 * (total_echo / (echo_alpha + echo_alpha2))) : 0.0;
 
             b.children.clear();
-            b.children.reserve(kWide + 1);
+            b.children.reserve(kWide + 2);
             for (int k = 0; k < kWide; ++k) {
                 Child c;
                 c.token = ids[depth * kWide + k];
                 c.cand_idx = k;
-                c.prob = probs[size_t(k)] * (1.0 - echo_alpha);
-                if (k == echo_pos) c.prob += echo_alpha;
+                c.prob = probs[size_t(k)] * (1.0 - total_echo);
+                if (k == echo_pos) c.prob += a1;
+                if (k == echo_pos2) c.prob += a2;
                 b.children.push_back(c);
             }
-            if (echo_alpha > 0.0 && echo_pos < 0) {
+            if (a1 > 0.0 && echo_pos < 0) {
                 Child ec;
                 ec.token = vote.token;
                 ec.cand_idx = -1;
-                ec.prob = echo_alpha;
+                ec.prob = a1;
                 b.children.push_back(ec);
+            }
+            if (a2 > 0.0 && echo_pos2 < 0) {
+                Child ec2;
+                ec2.token = vote.token2;
+                ec2.cand_idx = -1;
+                ec2.prob = a2;
+                b.children.push_back(ec2);
             }
 
             // Proposal distribution `draw` for T > 0 speculative rejection sampling:
@@ -357,8 +634,8 @@ public:
             b.reach = reach;
             if (parent >= 0) {
                 b.words = branches[size_t(parent)].words;
-                b.words.push_back(tok);
             }
+            b.words.push_back(tok);
             if (node.depth < kRows) {
                 weigh_branch(b, node.depth, before_idx);
                 refresh_offer(b);
@@ -379,6 +656,7 @@ public:
                 }
             }
             if (best_at < 0 || best_worth <= 0.0f) break;
+            if (count == 8 && expand_floor_8 > 0.0f && best_worth <= expand_floor_8) break;
             if (count == 16 && best_worth <= expand_floor) break;
 
             Branch& b = branches[size_t(best_at)];

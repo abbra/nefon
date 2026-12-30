@@ -85,21 +85,35 @@ void MuseGlimmerEngine::release() {
         cudaGraphExecDestroy(m1_graph_logits_);
         m1_graph_logits_ = nullptr;
     }
-    if (verify_graph_) {
-        cudaGraphExecDestroy(verify_graph_);
-        verify_graph_ = nullptr;
-    }
-    if (verify_topk_graph_) {
-        cudaGraphExecDestroy(verify_topk_graph_);
-        verify_topk_graph_ = nullptr;
-    }
-    if (verify_tree_graph_) {
-        cudaGraphExecDestroy(verify_tree_graph_);
-        verify_tree_graph_ = nullptr;
-    }
-    if (verify_topk_tree_graph_) {
-        cudaGraphExecDestroy(verify_topk_tree_graph_);
-        verify_topk_tree_graph_ = nullptr;
+    for (int bi = 0; bi < 3; ++bi) {
+        if (verify_graph_[bi]) {
+            (void)cudaGraphExecDestroy(verify_graph_[bi]);
+            verify_graph_[bi] = nullptr;
+        }
+        if (verify_topk_graph_[bi]) {
+            (void)cudaGraphExecDestroy(verify_topk_graph_[bi]);
+            verify_topk_graph_[bi] = nullptr;
+        }
+        if (verify_tree_graph_[bi]) {
+            (void)cudaGraphExecDestroy(verify_tree_graph_[bi]);
+            verify_tree_graph_[bi] = nullptr;
+        }
+        if (verify_topk_tree_graph_[bi]) {
+            (void)cudaGraphExecDestroy(verify_topk_tree_graph_[bi]);
+            verify_topk_tree_graph_[bi] = nullptr;
+        }
+        verify_graph_taps_[bi] = nullptr;
+        verify_topk_taps_[bi] = nullptr;
+        verify_tree_graph_taps_[bi] = nullptr;
+        verify_topk_tree_taps_[bi] = nullptr;
+        verify_graph_b_[bi] = 0;
+        verify_topk_b_[bi] = 0;
+        verify_tree_graph_b_[bi] = 0;
+        verify_topk_tree_b_[bi] = 0;
+        verify_graph_slot_[bi] = -1;
+        verify_topk_slot_[bi] = -1;
+        verify_tree_graph_slot_[bi] = -1;
+        verify_topk_tree_slot_[bi] = -1;
     }
     for (int i = 0; i < 17; ++i) {
         if (batched_graphs_[i]) {
@@ -113,14 +127,6 @@ void MuseGlimmerEngine::release() {
         batched_graph_taps_[i] = nullptr;
         batched_graph_topk_taps_[i] = nullptr;
     }
-    verify_graph_taps_ = nullptr;
-    verify_topk_taps_ = nullptr;
-    verify_tree_graph_taps_ = nullptr;
-    verify_topk_tree_taps_ = nullptr;
-    verify_graph_slot_ = -1;
-    verify_topk_slot_ = -1;
-    verify_tree_graph_slot_ = -1;
-    verify_topk_tree_slot_ = -1;
     tree_tables_uploaded_ = false;
     if (h_dma_bounce_) {
         cudaFreeHost(h_dma_bounce_);
@@ -169,7 +175,7 @@ void MuseGlimmerEngine::linear_f32(const QuantWeight& w, const float* d_x, float
         return;
     }
     if (w.is_q4k_t16) {
-        if (M <= 16) {
+        if (M <= 32) {
             const bool x128 = w.is_q4k_uniform && w.is_q4k_t16_kmaj && (std::getenv("NEFON_NO_X128") == nullptr);
             launch_mg_f32_to_i8(d_x, d_x_i8_, d_x_scale_, d_x_sum_, M, w.cols, stream_, x128);
             if (ggml_q::launch_ggml_q4k_t16_linear_q8_in(w.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_y, M, w.rows, w.cols, stream_, w.is_q4k_t16_kmaj, w.is_q4k_uniform, x128)) {
@@ -483,9 +489,9 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 #endif
     }();
 
-    const size_t partial_elems = 16ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2);
+    const size_t partial_elems = 32ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2);
     const int logits_stride = std::max(cfg_.vocab_size, lm_head_rows);
-    const size_t logits_elems = size_t(std::max(16, max_batch_slots_)) * size_t(logits_stride);
+    const size_t logits_elems = size_t(std::max(32, max_batch_slots_)) * size_t(logits_stride);
     const size_t exl3_scratch_bytes = is_exl3_
         ? ((64ULL << 20) + size_t(max_chunk_) * size_t(max_act) * sizeof(__half) + 4096ULL)
         : 0ULL;
@@ -497,7 +503,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     max_pages_per_slot_ = fixed_frame_global_
         ? ((fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE)
         : ((max_seq_len_ + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE);
-    const int dosa_max_m = std::max(16, max_batch_slots_);
+    const int dosa_max_m = std::max(32, max_batch_slots_);
     const size_t dosa_scratch_bytes = (dosa_topk_ > 0)
         ? (size_t(dosa_max_m) * (size_t(max_pages_per_slot_) * (sizeof(int32_t) + sizeof(float) + sizeof(uint8_t)) +
                                  3ULL * size_t(KVD) * sizeof(float) + sizeof(int32_t) + sizeof(float)) + 8192ULL)
@@ -774,7 +780,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             const int rot_pages = std::max(1, std::min(16, max_chunk_ / MG_KV_PAGE_SIZE));
             d_kvarn_rot_scratch_   = arena_.alloc_typed<float>(size_t(rot_pages) * size_t(cfg_.num_kv_heads) * size_t(MG_KV_PAGE_SIZE) * size_t(cfg_.head_dim), "mg_kvarn_rot", 256);
             if (dosa_topk_ > 0) {
-                const int dosa_max_m = std::max(16, max_batch_slots_);
+                const int dosa_max_m = std::max(32, max_batch_slots_);
                 d_global_kvarn_page_keys_ = arena_.alloc_typed<__half>(n_glob * size_t(num_global_pages_) * kv_dim, "mg_dosa_pkeys", 256);
                 if (dosa_far_field_) {
                     d_global_kvarn_page_vals_ = arena_.alloc_typed<__half>(n_glob * size_t(num_global_pages_) * kv_dim, "mg_dosa_pvals", 256);
@@ -820,8 +826,8 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     d_tok_ids_      = arena_.alloc_typed<int32_t>(size_t(max_chunk_), "mg_tok", 256);
     d_argmax_       = arena_.alloc_typed<int32_t>(32, "mg_argmax", 256);
-    d_topk_ids_     = arena_.alloc_typed<int32_t>(16ULL * 64ULL, "mg_topk_ids", 256);
-    d_topk_vals_    = arena_.alloc_typed<float>(16ULL * 64ULL, "mg_topk_vals", 256);
+    d_topk_ids_     = arena_.alloc_typed<int32_t>(32ULL * 64ULL, "mg_topk_ids", 256);
+    d_topk_vals_    = arena_.alloc_typed<float>(32ULL * 64ULL, "mg_topk_vals", 256);
     d_cur_pos_      = arena_.alloc_typed<int32_t>(1, "mg_curpos", 256);
     d_swa_cur_pos_  = arena_.alloc_typed<int32_t>(1, "mg_swacurpos", 256);
     d_tree_mask_    = arena_.alloc_typed<uint32_t>(32, "mg_tmask", 256);
@@ -830,7 +836,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     d_batch_slots_  = arena_.alloc_typed<int32_t>(32, "mg_bslots", 256);
     d_batch_pos_    = arena_.alloc_typed<int32_t>(32, "mg_bpos", 256);
     d_swa_batch_pos_= arena_.alloc_typed<int32_t>(32, "mg_swabpos", 256);
-    d_attn_partial_ = arena_.alloc_typed<float>(16ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2), "mg_partial", 256);
+    d_attn_partial_ = arena_.alloc_typed<float>(32ULL * size_t(cfg_.num_heads) * 32ULL * size_t(cfg_.head_dim + 2), "mg_partial", 256);
     d_x_            = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(H), "mg_x", 256);
     d_x_norm_   = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(H), "mg_xnorm", 256);
     d_res_      = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(H), "mg_res", 256);
@@ -3270,7 +3276,7 @@ int32_t MuseGlimmerEngine::forward_chunk(
         }
     }
 
-    const bool do_prof = ((M == 16 || M >= 256) && d_past_len == nullptr && std::getenv("NEFON_MUSE_PROFILE") != nullptr);
+    const bool do_prof = ((M == 8 || M == 16 || M == 32 || M >= 256) && d_past_len == nullptr && std::getenv("NEFON_MUSE_PROFILE") != nullptr);
     double prof_qkv = 0, prof_attn = 0, prof_wo = 0, prof_ffn_gu = 0, prof_ffn_dn = 0;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr, ev4 = nullptr, ev5 = nullptr;
     if (do_prof) {
@@ -3394,7 +3400,8 @@ void MuseGlimmerEngine::forward_layer_impl(
     const auto& lw = layers_[size_t(l)];
     if (do_prof) cudaEventRecord(ev0, stream_);
 
-        const bool use_q8in = ((M >= (lw.wq.is_q4k_t16 ? 1 : 2)) && M <= 16 && (H & 255) == 0 &&
+        const int qkv_q8_max_m = (lw.wq.is_q4k_t16 && lw.wgate.is_q4k_t16 && lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16) ? 32 : 16;
+        const bool use_q8in = ((M >= (lw.wq.is_q4k_t16 ? 1 : 2)) && M <= qkv_q8_max_m && (H & 255) == 0 &&
                                lw.wq.type == uint32_t(GgmlType::Q4_K) &&
                                lw.wgate.type == uint32_t(GgmlType::Q4_K) &&
                                lw.wk.type == uint32_t(GgmlType::Q4_K) &&
@@ -3702,7 +3709,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 const int32_t* eff_d_pos = nullptr;
                 bool pt_by_m = false;
                 bool dosa_ran = false;
-                const int dosa_max_m = std::max(16, max_batch_slots_);
+                const int dosa_max_m = std::max(32, max_batch_slots_);
                 if (pkeys != nullptr && dosa_topk_ > 0 && M <= dosa_max_m &&
                     std::getenv("NEFON_NO_DOSA_BATCHED") == nullptr) {
                     MgDosaOptions dosa_opts{};
@@ -3779,7 +3786,7 @@ void MuseGlimmerEngine::forward_layer_impl(
             int eff_past = past_len;
             const int32_t* eff_d_past = d_past_len;
             bool dosa_ran = false;
-            const bool dosa_allow_m = (M <= 16) || (M <= 1024 && std::getenv("NEFON_NO_DOSA_PREFILL") == nullptr);
+            const bool dosa_allow_m = (M <= 32) || (M <= 1024 && std::getenv("NEFON_NO_DOSA_PREFILL") == nullptr);
             if (pkeys != nullptr && dosa_topk_ > 0 && dosa_allow_m &&
                 (d_past_len != nullptr || ((past_len + M) >> 7) > dosa_topk_)) {
                 const bool use_ak = (dosa_adaptive_k_ && M <= 16);
@@ -3816,7 +3823,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 const bool wo_iq = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && (QD & 255) == 0 &&
                                     std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                     ggml_q::supports_iq_linear_q8_in(lw.wo.type));
-                const bool wo_q4k = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && M <= 16 && (QD & 255) == 0 &&
+                const bool wo_q4k = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && M <= (lw.wo.is_q4k_t16 ? 32 : 16) && (QD & 255) == 0 &&
                                      std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                      lw.wo.type == uint32_t(GgmlType::Q4_K));
                 if (wo_q4k || wo_iq) {
@@ -3936,7 +3943,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                    d_batch_pos_, d_batch_slots_, slot_kv_stride, slot_s_stride,
                                                    M, HQ, HKV, lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                                    page_table, page_table_stride,
-                                                   (M <= 16) ? d_attn_partial_ : nullptr);
+                                                   (M <= 32) ? d_attn_partial_ : nullptr);
                 const bool wo_iq = (!is_exl3_ && M >= 2 && (QD & 255) == 0 &&
                                     std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                     ggml_q::supports_iq_linear_q8_in(lw.wo.type));
@@ -3965,7 +3972,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                     const bool wo_iq = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && (QD & 255) == 0 &&
                                         std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                         ggml_q::supports_iq_linear_q8_in(lw.wo.type));
-                    const bool wo_q4k = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && M <= 16 && (QD & 255) == 0 &&
+                    const bool wo_q4k = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && M <= (lw.wo.is_q4k_t16 ? 32 : 16) && (QD & 255) == 0 &&
                                          std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                          lw.wo.type == uint32_t(GgmlType::Q4_K));
                     if (wo_q4k || wo_iq) {
@@ -4035,7 +4042,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                 layer_d_batch_pos, d_batch_slots_, slot_kv_stride,
                                                 M, HQ, HKV, lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
                                                 page_table, page_table_stride,
-                                                (M <= 16) ? d_attn_partial_ : nullptr,
+                                                (M <= 32) ? d_attn_partial_ : nullptr,
                                                 fused_i8 ? d_x_i8_ : nullptr,
                                                 fused_i8 ? d_x_scale_ : nullptr,
                                                 fused_i8 ? d_x_sum_ : nullptr,
@@ -4074,7 +4081,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                     const bool wo_iq = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && (QD & 255) == 0 &&
                                         std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                         ggml_q::supports_iq_linear_q8_in(lw.wo.type));
-                    const bool wo_q4k = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && M <= 16 && (QD & 255) == 0 &&
+                    const bool wo_q4k = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && M <= (lw.wo.is_q4k_t16 ? 32 : 16) && (QD & 255) == 0 &&
                                          std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                          lw.wo.type == uint32_t(GgmlType::Q4_K));
                     if (wo_q4k || wo_iq) {
@@ -4165,7 +4172,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                                               d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_, gu_x128);
             bool gu_ok = false;
             if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
-                if (M <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
+                if (M <= 32 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
                     gu_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                         d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_, lw.ffn_gate.is_q4k_t16_kmaj, gu_unif, gu_x128);
@@ -4395,7 +4402,8 @@ void MuseGlimmerEngine::forward_layer_impl(
         if (l + 1 < cfg_.num_layers && !is_exl3_ &&
             std::getenv("NEFON_NO_FUSED_INTERLAYER_NORM") == nullptr) {
             const auto& nlw = layers_[size_t(l + 1)];
-            const bool next_q8in = ((M >= (nlw.wq.is_q4k_t16 ? 1 : 2)) && M <= 16 && (H & 255) == 0 &&
+            const int next_q8_max_m = (nlw.wq.is_q4k_t16 && nlw.wgate.is_q4k_t16 && nlw.wk.is_q4k_t16 && nlw.wv.is_q4k_t16) ? 32 : 16;
+            const bool next_q8in = ((M >= (nlw.wq.is_q4k_t16 ? 1 : 2)) && M <= next_q8_max_m && (H & 255) == 0 &&
                                     nlw.wq.type == uint32_t(GgmlType::Q4_K) &&
                                     nlw.wgate.type == uint32_t(GgmlType::Q4_K) &&
                                     nlw.wk.type == uint32_t(GgmlType::Q4_K) &&
@@ -4470,7 +4478,7 @@ void MuseGlimmerEngine::verify_block_impl(
     int slot)
 {
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
-    if (B <= 0 || B > 16 || B > max_chunk_ || slot < 0 || slot >= max_batch_slots_) {
+    if (B <= 0 || B > 32 || B > max_chunk_ || slot < 0 || slot >= max_batch_slots_) {
         throw std::runtime_error("MuseGlimmerEngine::verify_block: invalid block size or slot");
     }
     static constexpr int kTapLayers[5] = {2, 14, 26, 38, 50};
@@ -4486,6 +4494,7 @@ void MuseGlimmerEngine::verify_block_impl(
     auto run_out_proj = [&](bool allow_q8) {
         const float ls = (cfg_.logit_scale > 0.0f) ? cfg_.logit_scale : 1.0f;
         if (allow_q8 && w_output_.type == uint32_t(GgmlType::Q4_K) && (H & 255) == 0 &&
+            (B <= 16 || w_output_.is_q4k_t16) &&
             std::getenv("NEFON_NO_Q8IN") == nullptr) {
             const bool out_x128 = w_output_.is_q4k_t16 && w_output_.is_q4k_t16_kmaj && w_output_.is_q4k_uniform &&
                                   (std::getenv("NEFON_NO_X128") == nullptr);
@@ -4516,29 +4525,30 @@ void MuseGlimmerEngine::verify_block_impl(
         }
     };
 
-    const bool use_tree = tree_mode_ && (B == 16) && (cur_slot_pos >= 64) &&
+    const bool use_tree = tree_mode_ && (B == 8 || B == 16 || B == 32) && (cur_slot_pos >= 64) &&
                           (!use_kvarn_global_ || ((cur_slot_pos & 127) + B < 128));
 
-    if (use_m1_graph_ && B >= 4 && B <= 16 && h_logits_all == nullptr && h_argmax_all != nullptr &&
+    if (use_m1_graph_ && B >= 4 && B <= 32 && h_logits_all == nullptr && h_argmax_all != nullptr &&
         cur_slot_pos >= 64 && cur_slot_pos + B <= max_seq_len_ &&
         (!use_kvarn_global_ || ((cur_slot_pos & 127) + B < 128))) {
+        const int g_idx = (B <= 8) ? 0 : ((B <= 16) ? 1 : 2);
         cudaGraphExec_t& g_exec = use_tree
-            ? (want_topk ? verify_topk_tree_graph_ : verify_tree_graph_)
-            : (want_topk ? verify_topk_graph_ : verify_graph_);
+            ? (want_topk ? verify_topk_tree_graph_[g_idx] : verify_tree_graph_[g_idx])
+            : (want_topk ? verify_topk_graph_[g_idx] : verify_graph_[g_idx]);
         float*& g_taps = use_tree
-            ? (want_topk ? verify_topk_tree_taps_ : verify_tree_graph_taps_)
-            : (want_topk ? verify_topk_taps_ : verify_graph_taps_);
+            ? (want_topk ? verify_topk_tree_taps_[g_idx] : verify_tree_graph_taps_[g_idx])
+            : (want_topk ? verify_topk_taps_[g_idx] : verify_graph_taps_[g_idx]);
         int& g_b = use_tree
-            ? (want_topk ? verify_topk_tree_b_ : verify_tree_graph_b_)
-            : (want_topk ? verify_topk_b_ : verify_graph_b_);
+            ? (want_topk ? verify_topk_tree_b_[g_idx] : verify_tree_graph_b_[g_idx])
+            : (want_topk ? verify_topk_b_[g_idx] : verify_graph_b_[g_idx]);
         int& g_slot = use_tree
-            ? (want_topk ? verify_topk_tree_slot_ : verify_tree_graph_slot_)
-            : (want_topk ? verify_topk_slot_ : verify_graph_slot_);
+            ? (want_topk ? verify_topk_tree_slot_[g_idx] : verify_tree_graph_slot_[g_idx])
+            : (want_topk ? verify_topk_slot_[g_idx] : verify_graph_slot_[g_idx]);
         if (g_exec != nullptr && (g_taps != d_taps_out || g_b != B || g_slot != slot)) {
             (void)cudaGraphExecDestroy(g_exec);
             g_exec = nullptr;
         }
-        int32_t tok32[16];
+        int32_t tok32[32];
         for (int i = 0; i < B; ++i) {
             int64_t t = h_tokens[i];
             if (slot == 0) history_ids_.push_back(t);
@@ -4606,7 +4616,7 @@ void MuseGlimmerEngine::verify_block_impl(
         slot_swa_pos_[size_t(slot)] += B;
     }
     verify_tree_active_ = false;
-    run_out_proj(B >= 4 && B <= 16);
+    run_out_proj(B >= 4 && B <= 32);
 
     if (want_topk) {
         launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_, logits_stride());
