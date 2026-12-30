@@ -343,17 +343,31 @@ private:
 // inside DSML parameter values (paths, old_str/new_str, commands).
 // ============================================================================
 struct WorkspaceSymbolMatcher {
-    enum { kWin = 131072, kMask3 = 131071, kMask2 = 65535 };
+    enum { kWin = 131072, kMask3 = 131071, kMask2 = 65535, kMask8 = 65535 };
     std::vector<int32_t> hist;
     std::vector<int32_t> head3;
     std::vector<int32_t> prev3;
     std::vector<int32_t> head2;
     std::vector<int32_t> prev2;
+    std::vector<int32_t> head8;
+    std::vector<int32_t> prev8;
     bool enabled = false;
     int min_n = 4;
     int max_k = 7;
+    int wide_max_k = 31;
+    bool wide_enabled = true;
+    int full_copy_streak = 0;
     int cooldown = 0;
     int last_hit = 0;
+
+    static inline uint32_t h8(const int32_t* tail7, int32_t cur) noexcept {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(cur)) * 0x9E3779B185EBCA87ULL;
+        for (int i = 0; i < 7; ++i) {
+            x ^= static_cast<uint64_t>(static_cast<uint32_t>(tail7[i])) + 0x9E3779B185EBCA87ULL + (x << 6) + (x >> 2);
+            x *= 0xBF58476D1CE4E5B9ULL;
+        }
+        return static_cast<uint32_t>((x ^ (x >> 32)) & kMask8);
+    }
 
     static inline uint32_t h3(int32_t a, int32_t b, int32_t c) noexcept {
         uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B185EBCA87ULL;
@@ -370,8 +384,8 @@ struct WorkspaceSymbolMatcher {
 
     void init(const std::vector<int32_t>& prompt, bool en) {
         enabled = en;
-        hist.clear(); prev3.clear(); prev2.clear();
-        cooldown = 0; last_hit = 0;
+        hist.clear(); prev3.clear(); prev2.clear(); prev8.clear();
+        cooldown = 0; last_hit = 0; full_copy_streak = 0;
         if (!en) return;
         if (const char* mn = std::getenv("NEFON_DSV41_SUFFIX_MIN_N"); mn && mn[0] != '\0') {
             min_n = std::atoi(mn);
@@ -379,15 +393,23 @@ struct WorkspaceSymbolMatcher {
             min_n = std::clamp(min_n, 2, 12);
         }
         if (const char* mk = std::getenv("NEFON_DSV41_SUFFIX_MAX_K"); mk && mk[0] >= '1' && mk[0] <= '9') {
-            max_k = std::clamp(std::atoi(mk), 2, 12);
+            max_k = std::clamp(std::atoi(mk), 2, 31);
+        }
+        if (const char* wc = std::getenv("NEFON_DSV41_WIDECOPY"); wc && wc[0] == '0') {
+            wide_enabled = false;
+        }
+        if (const char* wmk = std::getenv("NEFON_DSV41_WIDECOPY_MAX_K"); wmk && wmk[0] >= '1' && wmk[0] <= '9') {
+            wide_max_k = std::clamp(std::atoi(wmk), max_k, 31);
         }
         head3.assign(kMask3 + 1, -1);
         head2.assign(kMask2 + 1, -1);
+        head8.assign(kMask8 + 1, -1);
         const size_t start = (prompt.size() > static_cast<size_t>(kWin)) ? (prompt.size() - kWin) : 0;
         const size_t cap = (prompt.size() - start) + 1024;
         hist.reserve(cap);
         prev3.reserve(cap);
         prev2.reserve(cap);
+        prev8.reserve(cap);
         for (size_t i = start; i < prompt.size(); ++i) push(prompt[i]);
     }
 
@@ -397,6 +419,7 @@ struct WorkspaceSymbolMatcher {
         hist.push_back(tok);
         prev3.push_back(-1);
         prev2.push_back(-1);
+        prev8.push_back(-1);
         if (idx >= 1) {
             const uint32_t b2 = h2(hist[idx - 1], tok);
             prev2[idx] = head2[b2];
@@ -407,12 +430,42 @@ struct WorkspaceSymbolMatcher {
             prev3[idx] = head3[b3];
             head3[b3] = idx;
         }
+        if (idx >= 7) {
+            const uint32_t b8 = h8(&hist[idx - 7], tok);
+            prev8[idx] = head8[b8];
+            head8[b8] = idx;
+        }
+    }
+
+    void record_outcome(int drafted_k, int accepted_k, bool allow_wide) {
+        last_hit = (accepted_k > 0) ? (accepted_k + 1) : 0;
+        if (!allow_wide || !wide_enabled || drafted_k <= 0) {
+            full_copy_streak = 0;
+            return;
+        }
+        if (drafted_k >= 5 && accepted_k == drafted_k) {
+            full_copy_streak = std::min(full_copy_streak + 1, 6);
+        } else if (drafted_k >= 11 && accepted_k * 4 >= drafted_k * 3) {
+            // Preserve current wide tier across isolated 1-2 token edits inside a verbatim copy block
+            full_copy_streak = std::max(full_copy_streak, 1);
+        } else {
+            full_copy_streak = 0;
+        }
+    }
+
+    int effective_wide_k(bool allow_wide) const noexcept {
+        if (!allow_wide || !wide_enabled || full_copy_streak <= 0) return max_k;
+        // Aligned to exact tp4_graph_bucket M={8,12,16,24,32} -> K={7,11,15,23,31} (zero padding!)
+        static constexpr int kLadder[5] = {7, 11, 15, 23, 31};
+        const int idx = std::min(full_copy_streak, 4);
+        return std::min(wide_max_k, std::max(max_k, kLadder[idx]));
     }
 
     int draft(
         int32_t cur_tok, int32_t eos_id, int max_rem,
         std::vector<int32_t>& out, std::vector<float>& out_c,
-        bool in_param_value = false
+        bool in_param_value = false,
+        bool allow_wide = false
     ) {
         out.clear(); out_c.clear();
         if (!enabled || cooldown > 0 || max_rem < 2) {
@@ -421,12 +474,36 @@ struct WorkspaceSymbolMatcher {
         }
         const int n = static_cast<int>(hist.size());
         if (n < 3) return 0;
-        const int want_k = std::min(max_k, max_rem);
+        const int eff_cap_k = effective_wide_k(allow_wide);
+        const int want_k = std::min(eff_cap_k, max_rem);
 
-        // 1. Primary 3-gram lookup
+        // 0. O(1) 8-gram index lookup first: jumps directly past common 3-gram collisions (e.g. JSON/code boilerplate)
         int best_p = -1, best_len = 0;
+        if (n >= 8 && !head8.empty()) {
+            const uint32_t b8 = h8(&hist[n - 7], cur_tok);
+            int probes = 0;
+            for (int p = head8[b8]; p >= 7 && probes < 16; p = prev8[p], ++probes) {
+                if (p >= n - 1) continue;
+                if (hist[p] != cur_tok) continue;
+                bool eq = true;
+                for (int j = 1; j < 8; ++j) {
+                    if (hist[p - j] != hist[n - j]) { eq = false; break; }
+                }
+                if (!eq) continue;
+                int ml = 8;
+                const int lim = std::min({48, p, n - 1});
+                while (ml < lim && hist[p - ml] == hist[n - ml]) ++ml;
+                if (ml > best_len) {
+                    best_len = ml;
+                    best_p = p;
+                    if (best_len >= 16) break;
+                }
+            }
+        }
+
+        // 1. Primary 3-gram lookup (skipped if 8-gram already found a >=12-token match)
         const int eff_min = in_param_value ? std::min(min_n, 3) : ((last_hit >= 3) ? std::max(3, min_n - 1) : min_n);
-        if (n >= 4) {
+        if (best_len < 12 && n >= 4) {
             const uint32_t b = h3(hist[n - 2], hist[n - 1], cur_tok);
             int probes = 0;
             for (int p = head3[b]; p >= 2 && probes < 32; p = prev3[p], ++probes) {
@@ -508,15 +585,19 @@ struct WorkspaceSymbolMatcher {
             best_len = cand_ml[win];
         }
 
+        // Only widen past max_k (7) on proven verbatim copy regions (best_len >= 8 && full_copy_streak >= 1)
+        const int wide_allowed_k = (best_len >= 8 && full_copy_streak >= 1 && allow_wide && wide_enabled)
+            ? eff_cap_k : max_k;
         const int take_k = std::min(want_k,
-            (best_len >= 7 || last_hit >= 4) ? max_k
+            (best_len >= 8 && full_copy_streak >= 1 && allow_wide && wide_enabled) ? wide_allowed_k
+            : ((best_len >= 7 || last_hit >= 4) ? max_k
             : ((best_len >= 5) ? std::min(max_k, 6)
-            : ((best_len >= 3) ? std::min(max_k, 5) : std::min(max_k, 4))));
+            : ((best_len >= 3) ? std::min(max_k, 5) : std::min(max_k, 4)))));
         const float base_conf = (best_len >= 8) ? 0.96f : ((best_len >= 5) ? 0.90f : ((best_len >= 3) ? 0.84f : 0.78f));
         for (int j = 1; j <= take_k && (best_p + j) < n; ++j) {
             const int32_t tk = hist[best_p + j];
             out.push_back(tk);
-            out_c.push_back(std::max(0.55f, base_conf - 0.03f * (j - 1)));
+            out_c.push_back(std::max(0.55f, base_conf - 0.015f * (j - 1)));
             if (tk == eos_id) break;
         }
         if (static_cast<int>(out.size()) < 2) { out.clear(); out_c.clear(); return 0; }

@@ -607,6 +607,11 @@ Dsv41HttpServer::Dsv41HttpServer(
     if (const char* tn = std::getenv("NEFON_DSV41_TREE_MAX_NODES"); tn && tn[0] >= '3' && tn[0] <= '8') {
         tree_max_nodes_.store(std::clamp(std::atoi(tn), 3, 8), std::memory_order_relaxed);
     }
+    if (const char* wc = std::getenv("NEFON_DSV41_WIDECOPY"); wc && wc[0] == '0') {
+        widecopy_max_k_.store(7, std::memory_order_relaxed);
+    } else if (const char* wmk = std::getenv("NEFON_DSV41_WIDECOPY_MAX_K"); wmk && wmk[0] >= '1' && wmk[0] <= '9') {
+        widecopy_max_k_.store(std::clamp(std::atoi(wmk), 7, Dsv41KvState::kMaxSpecBackup - 1), std::memory_order_relaxed);
+    }
 }
 
 static uint64_t fnv1a_str(const std::string& s) noexcept {
@@ -1644,6 +1649,8 @@ void Dsv41HttpServer::batch_loop() {
         int n_ds = 0;
 
         const int base_k_cap = std::min(7, std::max(0, (32 / B) - 1));
+        const int widecopy_cap = std::clamp(widecopy_max_k_.load(std::memory_order_relaxed), base_k_cap, Dsv41KvState::kMaxSpecBackup - 1);
+        const bool allow_wide_step = (B == 1) && (widecopy_cap > base_k_cap);
         int budget_rem = 32 - B;
 
         const auto td0 = std::chrono::steady_clock::now();
@@ -1753,12 +1760,16 @@ void Dsv41HttpServer::batch_loop() {
                 }
             }
             if (!drafted) {
-                const int sfx_ml = job->suffix.draft(job->cur_tok, eos_id, rem_toks, in.drafts, in.confs,
-                                                     job->dsml_tracker.in_param_value);
+                const bool allow_wide_b = allow_wide_step && !grammar_spec_b[b];
+                const int sfx_k_cap = allow_wide_b
+                    ? std::min({widecopy_cap, Dsv41KvState::kMaxSpecBackup - 1, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)})
+                    : max_k_b;
+                const int sfx_ml = job->suffix.draft(job->cur_tok, eos_id, std::min(rem_toks, sfx_k_cap), in.drafts, in.confs,
+                                                     job->dsml_tracker.in_param_value, allow_wide_b);
                 if (sfx_ml > 0 && !in.drafts.empty()) {
-                    if (static_cast<int>(in.drafts.size()) > max_k_b) {
-                        in.drafts.resize(max_k_b);
-                        in.confs.resize(max_k_b);
+                    if (static_cast<int>(in.drafts.size()) > sfx_k_cap) {
+                        in.drafts.resize(sfx_k_cap);
+                        in.confs.resize(sfx_k_cap);
                     }
                     used_suffix_b[b] = true;
                     drafted = true;
@@ -1886,9 +1897,9 @@ void Dsv41HttpServer::batch_loop() {
             }
 
             if (used_suffix_b[b]) {
-                job->suffix.last_hit = (spec_out[b].accepted > 0) ? (spec_out[b].accepted + 1) : 0;
+                job->suffix.record_outcome(K_b, spec_out[b].accepted, allow_wide_step && !grammar_spec_b[b]);
             } else {
-                job->suffix.last_hit = 0;
+                job->suffix.record_outcome(0, 0, false);
             }
             job->suffix.push(job->cur_tok);
 
@@ -2398,6 +2409,9 @@ void Dsv41HttpServer::run() {
             if (body.contains("pf_cpu_ratio") && body["pf_cpu_ratio"].is_number()) {
                 engine_.set_pf_cpu_ratio(std::clamp(body["pf_cpu_ratio"].get<float>(), -1.0f, 4.0f));
             }
+            if (body.contains("widecopy_max_k") && body["widecopy_max_k"].is_number_integer()) {
+                widecopy_max_k_.store(std::clamp(body["widecopy_max_k"].get<int>(), 7, Dsv41KvState::kMaxSpecBackup - 1), std::memory_order_relaxed);
+            }
             if (body.contains("clear_prefix_cache") && body["clear_prefix_cache"].is_boolean() && body["clear_prefix_cache"].get<bool>()) {
                 engine_.clear_prefix_cache();
             }
@@ -2425,7 +2439,8 @@ void Dsv41HttpServer::run() {
             {"cpu_cold_credit", engine_.cpu_cold_credit()},
             {"pf_cpu_max_t", engine_.pf_cpu_max_t()},
             {"pf_cpu_max_m", engine_.pf_cpu_max_m()},
-            {"pf_cpu_ratio", engine_.pf_cpu_ratio()}
+            {"pf_cpu_ratio", engine_.pf_cpu_ratio()},
+            {"widecopy_max_k", widecopy_max_k_.load(std::memory_order_relaxed)}
         }), "application/json");
     });
 

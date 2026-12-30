@@ -151,7 +151,7 @@ struct Dsv41KvState {
     int dspark_gpu = 0;
     float* dspark_ring_kv[3] = {};
 
-    static constexpr int kMaxSpecBackup = 16;
+    static constexpr int kMaxSpecBackup = 32;
     int bak_pos = 0;
     int bak_clen[kNumKvSrc] = {};
     bool bak_has_half[kNumKvSrc] = {};

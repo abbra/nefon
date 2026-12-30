@@ -183,6 +183,54 @@ int main() {
               "C05 WorkspaceSymbolMatcher 2-gram boost inside DSML param value");
     }
 
+    // 7. NEF-07 WideCopy: O(1) 8-gram collision bypass + adaptive widening ladder {7,11,15,23,31} + strict guards
+    {
+        WorkspaceSymbolMatcher sm;
+        std::vector<int32_t> prompt;
+        // True verbatim block of 80 tokens starting with a common 3-gram (100,101,102)
+        for (int i = 0; i < 80; ++i) prompt.push_back(100 + i);
+        // Flood 40 distracting copies of the same 3-gram (100,101,102) followed by noise (>32 probes!)
+        for (int c = 0; c < 40; ++c) {
+            prompt.push_back(100); prompt.push_back(101); prompt.push_back(102);
+            prompt.push_back(5000 + c); prompt.push_back(6000 + c);
+        }
+        sm.init(prompt, true);
+
+        // Push 7 tokens of the verbatim block (100..106) and draft at cur_tok=107 -> must hit O(1) 8-gram despite 40 3-gram collisions!
+        for (int i = 0; i < 7; ++i) sm.push(100 + i);
+        std::vector<int32_t> d; std::vector<float> c;
+        int ml0 = sm.draft(107, 0, 31, d, c, false, true);
+        check(ml0 == 8 && d.size() == 7 && d[0] == 108 && d[6] == 114,
+              "NEF-07 8-gram bypasses 40 3-gram collisions and starts safely at K=7");
+
+        // Full accept on K=7 widens to K=11 (M=12 bucket) on lone stream (allow_wide=true), stays K=7 if allow_wide=false
+        sm.record_outcome(7, 7, true);
+        for (int i = 7; i < 15; ++i) sm.push(100 + i);
+        int ml_batch = sm.draft(115, 0, 31, d, c, false, false);
+        check(ml_batch >= 8 && d.size() == 7, "NEF-07 allow_wide=false (B>1) stays capped at K=7");
+        int ml1 = sm.draft(115, 0, 31, d, c, false, true);
+        check(ml1 >= 8 && d.size() == 11 && d[0] == 116 && d[10] == 126,
+              "NEF-07 streak=1 widens to K=11 (M=12 bucket)");
+
+        // Climb ladder: streak=2 -> K=15, streak=3 -> K=23, streak=4 -> K=31 (M=32 bucket)
+        sm.record_outcome(11, 11, true);
+        int ml2 = sm.draft(115, 0, 31, d, c, false, true);
+        check(ml2 >= 8 && d.size() == 15, "NEF-07 streak=2 widens to K=15 (M=16 bucket)");
+        sm.record_outcome(15, 15, true);
+        int ml3 = sm.draft(115, 0, 31, d, c, false, true);
+        check(ml3 >= 8 && d.size() == 23, "NEF-07 streak=3 widens to K=23 (M=24 bucket)");
+        sm.record_outcome(23, 23, true);
+        int ml4 = sm.draft(115, 0, 31, d, c, false, true);
+        check(ml4 >= 8 && d.size() == 31 && d[0] == 116 && d[30] == 146,
+              "NEF-07 streak=4 widens to K=31 (M=32 bucket)");
+
+        // Rejection resets streak immediately back to K=7
+        sm.record_outcome(31, 4, true);
+        int ml_reset = sm.draft(115, 0, 31, d, c, false, true);
+        check(ml_reset >= 8 && d.size() == 7 && sm.full_copy_streak == 0,
+              "NEF-07 rejection immediately resets WideCopy streak to K=7");
+    }
+
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
