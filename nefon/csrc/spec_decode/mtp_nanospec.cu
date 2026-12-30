@@ -835,8 +835,10 @@ void launch_mtp_nanospec_argmax(
 
 namespace {
 
-// Multi-row INT8 __dp4a GEMM for DFlash-2 sub-vocab logits:
-//   Grid: (ceil(active_count / 16), M), Block: 256 (8 warps x 2 rows/warp).
+// Multi-row INT8 __dp4a GEMM for DFlash-2 sub-vocab logits (1 <= M <= 7):
+//   Grid: (ceil(active_count / 16)), Block: 256 (8 warps x 2 rows/warp).
+//   Reads each INT8 weight row ONCE across all M tokens (Mx less DRAM traffic!).
+template <int MAX_M = 7>
 __global__ __launch_bounds__(256)
 void nanospec_gemm_m_logits_kernel(
     const int8_t* __restrict__ d_x_i8,    // [M, K]
@@ -845,55 +847,81 @@ void nanospec_gemm_m_logits_kernel(
     const float* __restrict__ d_scales,   // [cap]
     float* __restrict__ d_logits_sub,     // [M, active_count]
     int active_count,
-    int K
+    int K,
+    int M
 ) {
-    const int m         = blockIdx.y;
     const int tid       = threadIdx.x;
     const int warp      = tid >> 5;
     const int lane      = tid & 31;
     const int num_vec16 = K >> 4;
-    const bool x_in_smem = (num_vec16 <= (NANOSPEC_MAX_SMEM_K >> 4));
+    const bool x_in_smem = (num_vec16 <= 128); // 7 * 128 * 16 B = 14 KiB LDS (exact for K=2048)
 
-    __shared__ int4 s_x_i4[NANOSPEC_MAX_SMEM_K >> 4];
-    const int4* x_row_i4 = reinterpret_cast<const int4*>(d_x_i8 + static_cast<size_t>(m) * K);
+    __shared__ int4  s_x_i4[MAX_M][128];
+    __shared__ float s_x_sc[MAX_M];
+    const int4* x_base_i4 = reinterpret_cast<const int4*>(d_x_i8);
+    if (tid < M) s_x_sc[tid] = __ldg(d_x_scale + tid);
     if (x_in_smem) {
-        if (tid < num_vec16) s_x_i4[tid] = __ldg(x_row_i4 + tid);
-        __syncthreads();
+        const int total_v = M * num_vec16;
+        for (int idx = tid; idx < total_v; idx += 256) {
+            const int mm = idx / num_vec16;
+            const int vv = idx - mm * num_vec16;
+            s_x_i4[mm][vv] = __ldg(x_base_i4 + idx);
+        }
     }
+    __syncthreads();
 
-    const float x_scale = __ldg(d_x_scale + m);
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = blockIdx.x * 16 + r * 8 + warp;
         if (row < active_count) {
             const int4* w_row_i4 = reinterpret_cast<const int4*>(d_w_i8 + static_cast<size_t>(row) * K);
-            int acc = 0;
+            int acc[MAX_M];
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) acc[m] = 0;
+
             if (x_in_smem) {
                 for (int v = lane; v < num_vec16; v += 32) {
                     const int4 wv = __ldg(w_row_i4 + v);
-                    const int4 xv = s_x_i4[v];
-                    acc = __dp4a(wv.x, xv.x, acc);
-                    acc = __dp4a(wv.y, xv.y, acc);
-                    acc = __dp4a(wv.z, xv.z, acc);
-                    acc = __dp4a(wv.w, xv.w, acc);
+                    #pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < M) {
+                            const int4 xv = s_x_i4[m][v];
+                            acc[m] = __dp4a(wv.x, xv.x, acc[m]);
+                            acc[m] = __dp4a(wv.y, xv.y, acc[m]);
+                            acc[m] = __dp4a(wv.z, xv.z, acc[m]);
+                            acc[m] = __dp4a(wv.w, xv.w, acc[m]);
+                        }
+                    }
                 }
             } else {
                 for (int v = lane; v < num_vec16; v += 32) {
                     const int4 wv = __ldg(w_row_i4 + v);
-                    const int4 xv = __ldg(x_row_i4 + v);
-                    acc = __dp4a(wv.x, xv.x, acc);
-                    acc = __dp4a(wv.y, xv.y, acc);
-                    acc = __dp4a(wv.z, xv.z, acc);
-                    acc = __dp4a(wv.w, xv.w, acc);
+                    #pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < M) {
+                            const int4 xv = __ldg(x_base_i4 + static_cast<size_t>(m) * num_vec16 + v);
+                            acc[m] = __dp4a(wv.x, xv.x, acc[m]);
+                            acc[m] = __dp4a(wv.y, xv.y, acc[m]);
+                            acc[m] = __dp4a(wv.z, xv.z, acc[m]);
+                            acc[m] = __dp4a(wv.w, xv.w, acc[m]);
+                        }
+                    }
                 }
             }
+            const float r_scale = __ldg(d_scales + row);
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-            }
-            if (lane == 0) {
-                d_logits_sub[static_cast<size_t>(m) * active_count + row] =
-                    static_cast<float>(acc) * x_scale * __ldg(d_scales + row);
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    int a = acc[m];
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+                    }
+                    if (lane == 0) {
+                        d_logits_sub[static_cast<size_t>(m) * active_count + row] =
+                            static_cast<float>(a) * s_x_sc[m] * r_scale;
+                    }
+                }
             }
         }
     }
@@ -1013,8 +1041,8 @@ void launch_mtp_nanospec_topk16(
             d_x_i8 + static_cast<size_t>(m) * K, d_x_scale + m, K);
     }
 
-    nanospec_gemm_m_logits_kernel<<<dim3(num_blocks, M), 256, 0, stream>>>(
-        d_x_i8, d_x_scale, head.d_w_i8, head.d_scales, d_logits_sub, active_count, K);
+    nanospec_gemm_m_logits_kernel<7><<<num_blocks, 256, 0, stream>>>(
+        d_x_i8, d_x_scale, head.d_w_i8, head.d_scales, d_logits_sub, active_count, K, M);
 
     nanospec_topk16_mapped_kernel<<<M, 256, 0, stream>>>(
         d_logits_sub, head.d_active_to_global, d_cand_ids, d_cand_vals, active_count);
