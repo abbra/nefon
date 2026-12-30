@@ -64,8 +64,10 @@ public:
 
     // High-bandwidth DMA-backed canonical FP32 AllReduce/Broadcast for large prefill chunks (T > 16).
     // MUST be called concurrently by all 4 rank threads (e.g. inside run_tp4_parallel).
+    // When h2d_stream != nullptr (distinct from stream) and BF16 is enabled for T >= 1024, pipelines
+    // D2H of tile k+1 on `stream` concurrently with AVX2 sum + H2D of tile k on `h2d_stream` (full-duplex PCIe).
     void allreduce_large_host_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
-                                  void* d_bf16_scratch = nullptr);
+                                  void* d_bf16_scratch = nullptr, cudaStream_t h2d_stream = nullptr);
     void broadcast_large_host_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream);
     void allgather_large_host_bytes(int rank, const void* d_src, void* d_dst,
                                     const size_t rank_offs[kRanks], const size_t rank_bytes[kRanks],

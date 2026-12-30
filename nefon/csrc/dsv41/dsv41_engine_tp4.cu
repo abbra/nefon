@@ -16,6 +16,7 @@
 #include <cstring>
 #include <stdexcept>
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -330,12 +331,78 @@ void Dsv41Engine::init_tp4() {
     const int T_attn = std::min(T_act, std::max(64, opts_.attn_tile_t));
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
-    const int nh_r = cfg.num_attention_heads / ng; // 16
-    const int og_r = cfg.o_groups / ng;            // 2
+    const int hpg = cfg.num_attention_heads / cfg.o_groups; // 8 heads per o_group
     const int max_seq = opts_.max_seq_len;
 
     int gpu_arr[4] = {gpus[0], gpus[1], gpus[2], gpus[3]};
     tp4_comm_.init(gpu_arr, T_act);
+
+    // Power-aware TP4 prefill token split weights (for sharded wq_a/wkv/indexer).
+    // Symmetric GPUs keep [25,25,25,25]; severely power-capped GPUs (<65% of max power limit) get weight 0.
+    tp4_prefill_w_[0] = tp4_prefill_w_[1] = tp4_prefill_w_[2] = tp4_prefill_w_[3] = 25;
+    unsigned int pl_mw[4] = {0, 0, 0, 0};
+    bool custom_pw = false;
+    if (const char* epw = std::getenv("NEFON_DSV41_TP4_PREFILL_WEIGHTS"); epw && epw[0]) {
+        int w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        if (std::sscanf(epw, "%d,%d,%d,%d", &w0, &w1, &w2, &w3) == 4 &&
+            w0 >= 0 && w1 >= 0 && w2 >= 0 && w3 >= 0 && (w0 + w1 + w2 + w3) > 0) {
+            tp4_prefill_w_[0] = w0; tp4_prefill_w_[1] = w1;
+            tp4_prefill_w_[2] = w2; tp4_prefill_w_[3] = w3;
+            custom_pw = true;
+        }
+    }
+#if defined(__linux__)
+    if (!custom_pw) {
+        if (void* nvml = dlopen("libnvidia-ml.so.1", RTLD_LAZY)) {
+            using fn_init_t = int (*)();
+            using fn_shut_t = int (*)();
+            using fn_by_pci_t = int (*)(const char*, void**);
+            using fn_pl_t = int (*)(void*, unsigned int*);
+            auto f_init = reinterpret_cast<fn_init_t>(dlsym(nvml, "nvmlInit_v2"));
+            auto f_shut = reinterpret_cast<fn_shut_t>(dlsym(nvml, "nvmlShutdown"));
+            auto f_pci  = reinterpret_cast<fn_by_pci_t>(dlsym(nvml, "nvmlDeviceGetHandleByPciBusId_v2"));
+            auto f_pl   = reinterpret_cast<fn_pl_t>(dlsym(nvml, "nvmlDeviceGetEnforcedPowerLimit"));
+            if (!f_pl) f_pl = reinterpret_cast<fn_pl_t>(dlsym(nvml, "nvmlDeviceGetPowerManagementLimit"));
+            if (f_init && f_shut && f_pci && f_pl && f_init() == 0) {
+                unsigned int max_pl = 0;
+                for (int r = 0; r < ng; ++r) {
+                    char bus[32] = {};
+                    void* dev = nullptr;
+                    if (cudaDeviceGetPCIBusId(bus, sizeof(bus), gpus[r]) == cudaSuccess &&
+                        f_pci(bus, &dev) == 0 && f_pl(dev, &pl_mw[r]) == 0) {
+                        max_pl = std::max(max_pl, pl_mw[r]);
+                    }
+                }
+                f_shut();
+                if (max_pl > 0) {
+                    bool full_p[4] = {};
+                    int n_full = 0;
+                    for (int r = 0; r < ng; ++r) {
+                        full_p[r] = (pl_mw[r] == 0) || (static_cast<uint64_t>(pl_mw[r]) * 100ULL >= static_cast<uint64_t>(max_pl) * 65ULL);
+                        if (full_p[r]) ++n_full;
+                    }
+                    if (n_full > 0 && n_full < ng) {
+                        const int base = 100 / n_full;
+                        int rem = 100 - base * n_full;
+                        int last_full = -1;
+                        for (int r = 0; r < ng; ++r) {
+                            tp4_prefill_w_[r] = full_p[r] ? base : 0;
+                            if (full_p[r]) last_full = r;
+                        }
+                        if (last_full >= 0) tp4_prefill_w_[last_full] += rem;
+                    }
+                }
+            }
+            dlclose(nvml);
+        }
+    }
+#endif
+    if (opts_.verbose) {
+        std::printf("[Dsv41Engine TP=4] Prefill token weights: [%d,%d,%d,%d] (power caps: %uW,%uW,%uW,%uW%s)\n",
+                    tp4_prefill_w_[0], tp4_prefill_w_[1], tp4_prefill_w_[2], tp4_prefill_w_[3],
+                    pl_mw[0] / 1000u, pl_mw[1] / 1000u, pl_mw[2] / 1000u, pl_mw[3] / 1000u,
+                    custom_pw ? ", custom" : "");
+    }
 
     ws_.resize(ng);
     gb_.resize(ng);
@@ -392,6 +459,8 @@ void Dsv41Engine::init_tp4() {
         auto& b = gb_[r];
         b.device_id = gpus[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
 
         HF_CUDA_CHECK(cudaMalloc(&b.h,       static_cast<size_t>(T_act) * hc * H * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.pre,     static_cast<size_t>(T_act) * hc * sizeof(float)));
@@ -2165,8 +2234,7 @@ void Dsv41Engine::run_layer_range_tp4(
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
-    const int nh_r = cfg.num_attention_heads / 4; // 16
-    const int og_r = cfg.o_groups / 4;            // 2
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int T_attn = std::min(T, opts_.attn_tile_t);
 
     // Submit Engram reads once on main thread (or reuse in-flight early prefetch!)
@@ -2260,6 +2328,8 @@ void Dsv41Engine::run_layer_range_tp4(
         auto& b = gb_[r];
         auto& kv = tp_kv_[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         if (l_begin == 0) ws_[r].step_dirty_mask = 0u;
         if (T <= 32 && ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != ep_val) {
             *ws_[r].h_exact_prefix = ep_val;
@@ -3799,8 +3869,7 @@ void Dsv41Engine::dspark_draft_tp4(
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int T = cfg.dspark_block_size;
-    const int nh_r = cfg.num_attention_heads / 4;
-    const int og_r = cfg.o_groups / 4;
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int nl = cfg.num_hidden_layers;
 
     std::memcpy(h_embed_stage_, weights_.host_embed_weight() + static_cast<size_t>(prev_tok) * H,
@@ -3811,6 +3880,8 @@ void Dsv41Engine::dspark_draft_tp4(
         auto& b = gb_[r];
         auto& kv = tp_kv_[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, static_cast<size_t>(H) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
         launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.d_ds_h, b.d_ds_pre, 1, H, hc, s);
         for (int t = 1; t < T; ++t) {
@@ -4001,8 +4072,7 @@ void Dsv41Engine::dspark_draft_tree_tp4(
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int T = cfg.dspark_block_size; // 5
-    const int nh_r = cfg.num_attention_heads / 4;
-    const int og_r = cfg.o_groups / 4;
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int nl = cfg.num_hidden_layers;
     const int p0 = (slot == active_slot_) ? kv_.pos : batch_slots_[slot].pos;
 
@@ -4014,6 +4084,8 @@ void Dsv41Engine::dspark_draft_tree_tp4(
         auto& b = gb_[r];
         auto& kv = (slot == active_slot_) ? tp_kv_[r] : batch_slots_[slot].tp_kv[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, static_cast<size_t>(H) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
         launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.d_ds_h, b.d_ds_pre, 1, H, hc, s);
         for (int t = 1; t < T; ++t) {
@@ -4467,8 +4539,7 @@ void Dsv41Engine::decode_batch_tp4(
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
-    const int nh_r = cfg.num_attention_heads / 4;
-    const int og_r = cfg.o_groups / 4;
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
 
     auto get_kv = [&](int slot, int r) -> Dsv41KvState& {
         return (slot == active_slot_) ? tp_kv_[r] : batch_slots_[slot].tp_kv[r];
@@ -4541,6 +4612,8 @@ void Dsv41Engine::decode_batch_tp4(
     run_tp4_parallel([&](int r) {
         auto& b = gb_[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         ws_[r].step_dirty_mask = 0u;
         if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != B) {
             *ws_[r].h_exact_prefix = B;
@@ -4857,8 +4930,7 @@ void Dsv41Engine::dspark_draft_batch_tp4(
     const int hc = cfg.hc_mult;
     const int T_ds = (B_ds <= 6) ? cfg.dspark_block_size : std::min(cfg.dspark_block_size, 4);
     const int M_ds = B_ds * T_ds; // <= 32!
-    const int nh_r = cfg.num_attention_heads / 4;
-    const int og_r = cfg.o_groups / 4;
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int nl = cfg.num_hidden_layers;
 
     auto get_kv = [&](int slot, int r) -> Dsv41KvState& {
@@ -4877,6 +4949,8 @@ void Dsv41Engine::dspark_draft_batch_tp4(
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_embed_in, h_embed_stage_,
                                       static_cast<size_t>(B_ds) * H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
         HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_ds_prev_toks, prev_toks,
@@ -5085,8 +5159,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
-    const int nh_r = cfg.num_attention_heads / 4;
-    const int og_r = cfg.o_groups / 4;
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int nl = cfg.num_hidden_layers;
 
     auto get_kv = [&](int slot, int r) -> Dsv41KvState& {
@@ -5444,6 +5517,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         ws_[r].step_dirty_mask = 0u;
         if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != ep_val_d) {
             *ws_[r].h_exact_prefix = ep_val_d;
@@ -6357,8 +6432,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
-    const int nh_r = cfg.num_attention_heads / 4;
-    const int og_r = cfg.o_groups / 4;
+    const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int nl = cfg.num_hidden_layers;
     const int max_chunk = std::max(128 + 18 * 127, opts_.prefill_chunk);
 
@@ -6712,10 +6786,15 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
         }
     };
     const bool pf_prof_cpu = (std::getenv("NEFON_DSV41_PREFILL_PROF") && std::getenv("NEFON_DSV41_PREFILL_PROF")[0] == '1');
+    static const bool pprof = (std::getenv("NEFON_DSV41_PREFILL_PROF") && std::getenv("NEFON_DSV41_PREFILL_PROF")[0] == '1');
+    const auto pp_t0 = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    double pp_eg[4] = {}, pp_apre[4] = {}, pp_idx[4] = {}, pp_attn[4] = {}, pp_aar[4] = {}, pp_moe[4] = {}, pp_mar[4] = {};
 
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
+        const int og_r = Dsv41Weights::tp_og_size(r);
+        const int nh_r = og_r * hpg;
         ws_[r].step_dirty_mask = 0u;
         if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != 999) {
             *ws_[r].h_exact_prefix = 999;
@@ -6821,6 +6900,14 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             }
 
             // Shared Engram on L1 & L14 across all M_cur tokens
+            auto pp_mark = [&](double& acc, std::chrono::steady_clock::time_point& ts) {
+                if (!pprof) return;
+                HF_CUDA_CHECK(cudaStreamSynchronize(s));
+                auto now = std::chrono::steady_clock::now();
+                acc += std::chrono::duration<double, std::milli>(now - ts).count();
+                ts = now;
+            };
+            auto pp_ts = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (li == 1 || li == 14) {
                 const int ei = (li == 1) ? 0 : 1;
                 const int owner = Dsv41Weights::tp_engram_owner(ei);
@@ -6837,28 +6924,129 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 }
                 if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) tp4_comm_.broadcast_f32(r, owner, gb.h, gb.h, M_cur * hc * H, s);
                 else tp4_comm_.broadcast_large_host_f32(r, owner, gb.h, gb.h, M_cur * hc * H, s);
+                pp_mark(pp_eg[r], pp_ts);
             }
-
-            // Shared attn_pre across all M_cur tokens!
-            launch_dsv41_hc_mix_split(gb.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                                      cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                                      M_cur, H, hc, gb.a_pre, gb.a_post, gb.a_comb, s,
-                                      reinterpret_cast<float*>(ws_[r].exl3_scratch));
-            launch_dsv41_hc_pre_rmsnorm(gb.h, gb.pre, lw.attn_norm, cfg.rms_norm_eps, M_cur, H, hc, gb.x_f32, gb.x_f16, s);
-            for (int m0 = 0; m0 < M_cur; m0 += T_attn) {
-                const int mb = std::min(T_attn, M_cur - m0);
-                launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wq_a,
-                                   gb.qr + static_cast<size_t>(m0) * cfg.q_lora_rank, nullptr, mb, s);
-                launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wkv,
-                                   gb.kv + static_cast<size_t>(m0) * cfg.head_dim, nullptr, mb, s);
-            }
-            launch_dsv41_finish(gb.qr, lw.q_norm, cfg.rms_norm_eps, M_cur, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
-                                Dsv41QuantMode::NONE, gb.qr_f16, s);
 
             const int ratio = cfg.ratio_for_layer(li);
             const float* fc = reinterpret_cast<const float*>(ratio ? gb.rope_comp : gb.rope_win);
             const bool comp_cand_layer = (li == cfg.candidate_source_layer_id);
             const bool use_cand_layer  = (li > cfg.candidate_source_layer_id);
+
+            auto split_weighted = [&](int total_n, int rr, int& out_t0, int& out_t1) {
+                const int w_sum = tp4_prefill_w_[0] + tp4_prefill_w_[1] + tp4_prefill_w_[2] + tp4_prefill_w_[3];
+                int p0 = 0;
+                for (int i = 0; i < rr; ++i) p0 += tp4_prefill_w_[i];
+                const int p1 = p0 + tp4_prefill_w_[rr];
+                out_t0 = (total_n * p0) / w_sum;
+                out_t1 = (total_n * p1) / w_sum;
+            };
+
+            static const bool no_shard_idx = (std::getenv("NEFON_DSV41_NO_SHARD_IDX") && std::getenv("NEFON_DSV41_NO_SHARD_IDX")[0] == '1');
+            static const bool allow_shard_apre = !(std::getenv("NEFON_DSV41_SHARD_APRE") && std::getenv("NEFON_DSV41_SHARD_APRE")[0] == '0');
+
+            // Shared attn_pre across all M_cur tokens!
+            // When M_cur >= 1024 and gb.qr is either unused or consumed only on rank r's own shard_idx slice,
+            // shard replicated wq_a + wkv + q_norm (+ bit-exact BF16-packed FP8 kv_norm/RoPE for K==1) across GPUs.
+            launch_dsv41_hc_mix_split(gb.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                      cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
+                                      M_cur, H, hc, gb.a_pre, gb.a_post, gb.a_comb, s,
+                                      reinterpret_cast<float*>(ws_[r].exl3_scratch));
+            launch_dsv41_hc_pre_rmsnorm(gb.h, gb.pre, lw.attn_norm, cfg.rms_norm_eps, M_cur, H, hc, gb.x_f32, gb.x_f16, s);
+
+            bool will_shard_idx0 = false;
+            if (K == 1 && lw.indexer.present && ratio > 0 && !no_shard_idx && cur_len[0] >= 64 && active_kv_src >= 0) {
+                const auto& cb0 = get_kv(reqs[0].slot, r).comp[active_kv_src];
+                int pred_new = 0;
+                if (lw.compressor.present) {
+                    pred_new = (ratio == 1) ? cur_len[0] : ((cur_len[0] + (cb0.has_half ? 1 : 0)) / 2);
+                }
+                // Stride invariant: indexer writes rows at stride cur_topk_cnt = min(index_topk, clen), while
+                // shard_idx AllGather + sparse_attn slice by cfg.index_topk -> require clen >= cfg.index_topk!
+                will_shard_idx0 = (cb0.clen + pred_new >= cfg.index_topk);
+            }
+            const bool shard_apre = allow_shard_apre && (M_cur >= 1024) &&
+                ((!lw.indexer.present || ratio == 0) || (K == 1 && will_shard_idx0));
+            bool kv_finished_in_apre = false;
+            if (shard_apre) {
+                int ap_t0 = 0, ap_t1 = 0;
+                split_weighted(M_cur, r, ap_t0, ap_t1);
+                const int ap_len = ap_t1 - ap_t0;
+                if (ap_len > 0) {
+                    for (int m0 = ap_t0; m0 < ap_t1; m0 += T_attn) {
+                        const int mb = std::min(T_attn, ap_t1 - m0);
+                        launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wq_a,
+                                           gb.qr + static_cast<size_t>(m0) * cfg.q_lora_rank, nullptr, mb, s);
+                        launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wkv,
+                                           gb.kv + static_cast<size_t>(m0) * cfg.head_dim, nullptr, mb, s);
+                    }
+                    launch_dsv41_finish(gb.qr + static_cast<size_t>(ap_t0) * cfg.q_lora_rank, lw.q_norm,
+                                        cfg.rms_norm_eps, ap_len, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
+                                        Dsv41QuantMode::NONE, gb.qr_f16 + static_cast<size_t>(ap_t0) * cfg.q_lora_rank, s);
+                }
+                size_t qoffs[4], qbytes[4];
+                for (int rr = 0; rr < 4; ++rr) {
+                    int rt0 = 0, rt1 = 0;
+                    split_weighted(M_cur, rr, rt0, rt1);
+                    qoffs[rr]  = static_cast<size_t>(rt0) * cfg.q_lora_rank * sizeof(half);
+                    qbytes[rr] = static_cast<size_t>(rt1 - rt0) * cfg.q_lora_rank * sizeof(half);
+                }
+                tp4_comm_.allgather_large_host_bytes(
+                    r, gb.qr_f16 + static_cast<size_t>(ap_t0) * cfg.q_lora_rank, gb.qr_f16, qoffs, qbytes, s);
+
+                if (K == 1) {
+                    // FP8_E4M3 * 2^k values are 100% bit-exact in BF16 (7 >= 3 mantissa bits, identical 8-bit exp),
+                    // halving kv AllGather PCIe bytes (16 -> 8 MiB at 8K) with 0 ULP error!
+                    kv_finished_in_apre = true;
+                    auto* kv_bf16 = reinterpret_cast<__nv_bfloat16*>(gb.comp_scr16);
+                    if (ap_len > 0) {
+                        launch_dsv41_finish_pos(gb.kv + static_cast<size_t>(ap_t0) * cfg.head_dim, lw.kv_norm,
+                                                cfg.rms_norm_eps, ap_len, cfg.head_dim, cfg.qk_rope_head_dim,
+                                                fc, nullptr, cur_pos0[0] + ap_t0, 1, 1, false,
+                                                Dsv41QuantMode::FP8_E4M3, nullptr, s);
+                        launch_dsv41_f32_to_bf16(gb.kv + static_cast<size_t>(ap_t0) * cfg.head_dim,
+                                                 kv_bf16 + static_cast<size_t>(ap_t0) * cfg.head_dim,
+                                                 static_cast<size_t>(ap_len) * cfg.head_dim, s);
+                    }
+                    size_t koffs[4], kbytes[4];
+                    for (int rr = 0; rr < 4; ++rr) {
+                        int rt0 = 0, rt1 = 0;
+                        split_weighted(M_cur, rr, rt0, rt1);
+                        koffs[rr]  = static_cast<size_t>(rt0) * cfg.head_dim * sizeof(__nv_bfloat16);
+                        kbytes[rr] = static_cast<size_t>(rt1 - rt0) * cfg.head_dim * sizeof(__nv_bfloat16);
+                    }
+                    tp4_comm_.allgather_large_host_bytes(
+                        r, kv_bf16 + static_cast<size_t>(ap_t0) * cfg.head_dim, kv_bf16, koffs, kbytes, s);
+                    if (ap_t0 > 0) {
+                        launch_dsv41_bf16_to_f32(kv_bf16, gb.kv, static_cast<size_t>(ap_t0) * cfg.head_dim, s);
+                    }
+                    if (ap_t1 < M_cur) {
+                        launch_dsv41_bf16_to_f32(kv_bf16 + static_cast<size_t>(ap_t1) * cfg.head_dim,
+                                                 gb.kv + static_cast<size_t>(ap_t1) * cfg.head_dim,
+                                                 static_cast<size_t>(M_cur - ap_t1) * cfg.head_dim, s);
+                    }
+                } else {
+                    size_t koffs[4], kbytes[4];
+                    for (int rr = 0; rr < 4; ++rr) {
+                        int rt0 = 0, rt1 = 0;
+                        split_weighted(M_cur, rr, rt0, rt1);
+                        koffs[rr]  = static_cast<size_t>(rt0) * cfg.head_dim * sizeof(float);
+                        kbytes[rr] = static_cast<size_t>(rt1 - rt0) * cfg.head_dim * sizeof(float);
+                    }
+                    tp4_comm_.allgather_large_host_bytes(
+                        r, gb.kv + static_cast<size_t>(ap_t0) * cfg.head_dim, gb.kv, koffs, kbytes, s);
+                }
+            } else {
+                for (int m0 = 0; m0 < M_cur; m0 += T_attn) {
+                    const int mb = std::min(T_attn, M_cur - m0);
+                    launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wq_a,
+                                       gb.qr + static_cast<size_t>(m0) * cfg.q_lora_rank, nullptr, mb, s);
+                    launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wkv,
+                                       gb.kv + static_cast<size_t>(m0) * cfg.head_dim, nullptr, mb, s);
+                }
+                launch_dsv41_finish(gb.qr, lw.q_norm, cfg.rms_norm_eps, M_cur, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
+                                    Dsv41QuantMode::NONE, gb.qr_f16, s);
+            }
+            pp_mark(pp_apre[r], pp_ts);
 
             // Per-request KV compress, RoPE, tiled indexer, sparse attention, wo_a/wo_b -> gb.y_f32 + off*H, ring write
             for (int k = 0; k < K; ++k) {
@@ -6928,9 +7116,11 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 }
 
                 float* kv_k = gb.kv + static_cast<size_t>(off) * cfg.head_dim;
-                launch_dsv41_finish_pos(kv_k, lw.kv_norm, cfg.rms_norm_eps, len, cfg.head_dim,
-                                        cfg.qk_rope_head_dim, fc, nullptr, p0, 1, 1, false,
-                                        Dsv41QuantMode::FP8_E4M3, nullptr, s);
+                if (!kv_finished_in_apre) {
+                    launch_dsv41_finish_pos(kv_k, lw.kv_norm, cfg.rms_norm_eps, len, cfg.head_dim,
+                                            cfg.qk_rope_head_dim, fc, nullptr, p0, 1, 1, false,
+                                            Dsv41QuantMode::FP8_E4M3, nullptr, s);
+                }
                 if (lw.indexer.present && ratio > 0) cur_topk_cnt[k] = std::min(cfg.index_topk, cur_clen);
                 else if (active_kv_src >= 0 && ratio > 0 && cur_topk_cnt[k] == 0) cur_topk_cnt[k] = std::min(cfg.index_topk, cur_clen);
 
@@ -6940,11 +7130,11 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 const half* d_qbmax  = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_bmax : nullptr;
                 const half* d_qb2min = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_min : nullptr;
                 const half* d_qb2max = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_max : nullptr;
-                const bool shard_idx = lw.indexer.present && ratio > 0 && cur_topk_cnt[k] > 0 && (len >= 64) && (cur_clen > 512) &&
-                    !(std::getenv("NEFON_DSV41_NO_SHARD_IDX") && std::getenv("NEFON_DSV41_NO_SHARD_IDX")[0] == '1');
+                // Require cur_clen >= cfg.index_topk so cur_topk_cnt[k] == cfg.index_topk (exact topk_idx row stride!)
+                const bool shard_idx = lw.indexer.present && ratio > 0 && cur_topk_cnt[k] == cfg.index_topk && (len >= 64) && (cur_clen >= cfg.index_topk) && !no_shard_idx;
                 if (shard_idx) {
-                    const int my_t0 = (len * r) / 4;
-                    const int my_t1 = (len * (r + 1)) / 4;
+                    int my_t0 = 0, my_t1 = 0;
+                    split_weighted(len, r, my_t0, my_t1);
                     for (int q0 = my_t0; q0 < my_t1; q0 += T_attn) {
                         const int qb = std::min(T_attn, my_t1 - q0);
                         launch_dsv41_indexer_topk_pos(
@@ -6963,7 +7153,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                     }
                     size_t toffs[4], tbytes[4];
                     for (int rr = 0; rr < 4; ++rr) {
-                        const int rt0 = (len * rr) / 4, rt1 = (len * (rr + 1)) / 4;
+                        int rt0 = 0, rt1 = 0;
+                        split_weighted(len, rr, rt0, rt1);
                         toffs[rr]  = static_cast<size_t>(rt0) * cfg.index_topk * sizeof(int32_t);
                         tbytes[rr] = static_cast<size_t>(rt1 - rt0) * cfg.index_topk * sizeof(int32_t);
                     }
@@ -6973,7 +7164,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                     if (comp_cand_layer) {
                         size_t coffs[4], cbytes[4];
                         for (int rr = 0; rr < 4; ++rr) {
-                            const int rt0 = (len * rr) / 4, rt1 = (len * (rr + 1)) / 4;
+                            int rt0 = 0, rt1 = 0;
+                            split_weighted(len, rr, rt0, rt1);
                             coffs[rr]  = static_cast<size_t>(rt0) * gb.cand_stride;
                             cbytes[rr] = static_cast<size_t>(rt1 - rt0) * gb.cand_stride;
                         }
@@ -6981,6 +7173,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                             r, gb.cand_mask + static_cast<size_t>(off + my_t0) * gb.cand_stride,
                             gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride, coffs, cbytes, s);
                     }
+                    pp_mark(pp_idx[r], pp_ts);
                 }
                 for (int t0 = 0; t0 < len; t0 += T_attn) {
                     const int tb = std::min(T_attn, len - t0);
@@ -7070,12 +7263,14 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             }
 
             // Shared attn AllReduce + HC post across all M_cur tokens!
+            pp_mark(pp_attn[r], pp_ts);
             if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.a_post, gb.a_comb, M_cur, hc, s);
             } else {
-                tp4_comm_.allreduce_large_host_f32(r, gb.y_f32, gb.y_f32, M_cur, s, gb.x_f32);
+                tp4_comm_.allreduce_large_host_f32(r, gb.y_f32, gb.y_f32, M_cur, s, gb.x_f32, ws_[r].copy_stream);
                 launch_dsv41_hc_post(gb.y_f32, gb.h, gb.a_post, gb.a_comb, M_cur, H, hc, gb.h, s);
             }
+            pp_mark(pp_aar[r], pp_ts);
 
             // Shared MoE across ALL K requests at once (amortizes 100% of cold-expert DDR4 DMA!)
             if (ws_[r].dev_moe_ready) {
@@ -7141,16 +7336,18 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, gb.x_f16, gb.y_f32, M_cur, H, 0.25f,
                                         0.0f, (any_unbound_batch && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s);
             }
+            pp_mark(pp_moe[r], pp_ts);
             if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_cur, hc, s);
             } else {
-                tp4_comm_.allreduce_large_host_f32(r, gb.y_f32, gb.y_f32, M_cur, s, gb.x_f32);
+                tp4_comm_.allreduce_large_host_f32(r, gb.y_f32, gb.y_f32, M_cur, s, gb.x_f32, ws_[r].copy_stream);
                 launch_dsv41_hc_post(gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_cur, H, hc, gb.h, s);
             }
             if (any_unbound_batch && unbound_sidecar_.loaded) {
                 apply_dsv41_sidecar_unbound_proj(unbound_sidecar_, r, li, gb.h, M_cur, H, hc, 0.0f, gb.d_row_alphas, s);
             }
             HF_CUDA_CHECK(cudaMemcpyAsync(gb.pre, gb.f_pre, static_cast<size_t>(M_cur) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            pp_mark(pp_mar[r], pp_ts);
         }
 
         if (r == 0) {
@@ -7164,6 +7361,18 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                      static_cast<unsigned long long>(pf_bar.total_cpu_exp),
                      static_cast<unsigned long long>(pf_bar.total_gpu_exp),
                      pf_bar.total_cpu_wait_ms);
+        std::fflush(stderr);
+    }
+    if (pprof) {
+        const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+        std::fprintf(stderr,
+            "[PREFILL_PROF] M_tot=%d K=%d l21=%d tot=%.1fms (%.1f tok/s) | r0: eg=%.0f apre=%.0f idx=%.0f attn=%.0f aar=%.0f moe=%.0f mar=%.0f | apre=[%.0f,%.0f,%.0f,%.0f] attn=[%.0f,%.0f,%.0f,%.0f] moe=[%.0f,%.0f,%.0f,%.0f] aar+mar=[%.0f,%.0f,%.0f,%.0f]\n",
+            M_tot, K, any_l21 ? 1 : 0, tot_ms, (tot_ms > 0 ? M_tot * 1000.0 / tot_ms : 0.0),
+            pp_eg[0], pp_apre[0], pp_idx[0], pp_attn[0], pp_aar[0], pp_moe[0], pp_mar[0],
+            pp_apre[0], pp_apre[1], pp_apre[2], pp_apre[3],
+            pp_attn[0], pp_attn[1], pp_attn[2], pp_attn[3],
+            pp_moe[0], pp_moe[1], pp_moe[2], pp_moe[3],
+            pp_aar[0] + pp_mar[0], pp_aar[1] + pp_mar[1], pp_aar[2] + pp_mar[2], pp_aar[3] + pp_mar[3]);
         std::fflush(stderr);
     }
 

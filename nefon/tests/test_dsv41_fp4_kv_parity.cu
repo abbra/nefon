@@ -163,10 +163,11 @@ int main() {
         cudaFree(dqc); cudaFree(dqs); cudaFree(dkc); cudaFree(dks); cudaFree(dcand);
     }
 
-    // 3. Sparse attention FP4_E4M3 packed vs FP32 (scalar, split-k, WMMA H=16 & H=64)
-    for (int mode = 0; mode < 4; ++mode) {
+    // 3. Sparse attention FP4_E4M3 packed vs FP32 (scalar, split-k, WMMA H=8, H=16, H=24 & H=64)
+    for (int mode = 0; mode < 6; ++mode) {
         const int T = (mode < 2) ? 4 : 20;
-        const int H = (mode == 2) ? 16 : 64;
+        const int H_arr[6] = {64, 64, 8, 16, 24, 64};
+        const int H = H_arr[mode];
         const int D = 512, win = 128, n_ckv = 600, topk_cnt = 128;
         std::vector<float> hq(T * H * D), hkw(win * D), hckv(n_ckv * D), hsink(H);
         for (float& v : hq) v = nd(rng) * 0.2f;
@@ -209,10 +210,24 @@ int main() {
         HF_CUDA_CHECK(cudaMemcpy(ofp.data(), do_fp4, hq.size() * 4, cudaMemcpyDeviceToHost));
         float md = 0.0f;
         for (size_t i = 0; i < orf.size(); ++i) md = std::max(md, std::fabs(orf[i] - ofp[i]));
-        const char* names[4] = {"scalar", "splitk", "wmma-H16", "wmma-H64"};
+        const char* names[6] = {"scalar", "splitk", "wmma-H8", "wmma-H16", "wmma-H24", "wmma-H64"};
         char msg[128];
         std::snprintf(msg, sizeof(msg), "SparseAttn %s FP4 vs FP32 bit-exact (max_diff=%.2e)", names[mode], md);
         check(md == 0.0f, msg);
+        if (mode == 2 || mode == 4) {
+            // Also verify non-16-aligned WMMA (H=8, H=24) against scalar FP32 reference!
+            setenv("NEFON_DSV41_NO_WMMA", "1", 1);
+            launch_dsv41_sparse_attn_fast(dq, dkw, dckv, dsink, dtk, topk_cnt, T, H, D, 200, 0, win,
+                                          sc, do_fp4, true, -1, nullptr, nullptr, 0, s);
+            HF_CUDA_CHECK(cudaStreamSynchronize(s));
+            unsetenv("NEFON_DSV41_NO_WMMA");
+            std::vector<float> osc(hq.size());
+            HF_CUDA_CHECK(cudaMemcpy(osc.data(), do_fp4, hq.size() * 4, cudaMemcpyDeviceToHost));
+            float mds = 0.0f;
+            for (size_t i = 0; i < orf.size(); ++i) mds = std::max(mds, std::fabs(orf[i] - osc[i]));
+            std::snprintf(msg, sizeof(msg), "SparseAttn %s WMMA vs scalar FP32 parity (max_diff=%.2e)", names[mode], mds);
+            check(mds < 5e-4f, msg);
+        }
         cudaFree(dq); cudaFree(dkw); cudaFree(dckv); cudaFree(dsink);
         cudaFree(do_ref); cudaFree(do_fp4); cudaFree(dcc); cudaFree(dcs); cudaFree(dtk);
         if (dscr) cudaFree(dscr);

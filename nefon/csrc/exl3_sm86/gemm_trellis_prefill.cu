@@ -1260,11 +1260,17 @@ void launch_exl3_linear_prefill(
     const int m_blocks = (M + 63) / 64;
     const int k_tiles = w.in_features >> 6;
     static const bool allow_splitk = !(std::getenv("HF_EXL3_NO_SPLITK") && std::getenv("HF_EXL3_NO_SPLITK")[0] == '1');
+    static const int splitk_max_ctas = []() {
+        const char* s = std::getenv("HF_EXL3_SPLITK_MAX_CTAS");
+        return (s && s[0] >= '1' && s[0] <= '9') ? std::atoi(s) : 64;
+    }();
     int split_k = 1;
 #if !defined(__HIP_PLATFORM_AMD__)
-    if (allow_splitk && (n_blocks * m_blocks <= 24) && k_tiles >= 16) {
+    if (allow_splitk && (n_blocks * m_blocks <= splitk_max_ctas) && k_tiles >= 16) {
         const int base_ctas = std::max(1, n_blocks * m_blocks);
-        int want = std::min(16, (82 + base_ctas - 1) / base_ctas);
+        // BM=64 runs 2 CTAs/SM -> target up to 164 CTAs on 82-SM Ampere GPUs to avoid wave underutilization
+        const int target_ctas = (base_ctas <= 24) ? 82 : 164;
+        int want = std::min(16, (target_ctas + base_ctas - 1) / base_ctas);
         const size_t x_used = input_prerotated ? 0ULL : (static_cast<size_t>(M) * w.in_features * sizeof(half) + 4096ULL);
         const size_t one_p = static_cast<size_t>(M) * w.out_features * sizeof(float);
         while (want > 1 && (k_tiles < want * 2 || x_used + static_cast<size_t>(want) * one_p > (28ULL << 20))) {

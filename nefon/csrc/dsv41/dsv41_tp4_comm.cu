@@ -781,7 +781,7 @@ void Dsv41Tp4Comm::host_barrier() {
 }
 
 void Dsv41Tp4Comm::allreduce_large_host_f32(
-    int rank, const float* d_in, float* d_out, int T, cudaStream_t stream, void* d_bf16_scratch
+    int rank, const float* d_in, float* d_out, int T, cudaStream_t stream, void* d_bf16_scratch, cudaStream_t h2d_stream
 ) {
     if (T <= 0) return;
     if (std::getenv("NEFON_DSV41_AR_LARGE_ZC") && std::getenv("NEFON_DSV41_AR_LARGE_ZC")[0] == '1') {
@@ -797,8 +797,107 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
         env_tile = std::atoi(et);
     }
 
+    auto avx_sum_bf16_slice = [&](uint16_t* const h_r[kRanks], size_t nf) {
+        const size_t s0 = (nf * static_cast<size_t>(rank)) / kRanks;
+        const size_t s1 = (nf * static_cast<size_t>(rank + 1)) / kRanks;
+        uint16_t* __restrict__ p0 = h_r[0];
+        const uint16_t* __restrict__ p1 = h_r[1];
+        const uint16_t* __restrict__ p2 = h_r[2];
+        const uint16_t* __restrict__ p3 = h_r[3];
+        size_t i = s0;
+#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
+        const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+        const __m256i v_inf_bits = _mm256_set1_epi32(0x7F800000);
+        const __m256i v_bias     = _mm256_set1_epi32(0x00007FFF);
+        const __m256i v_one      = _mm256_set1_epi32(1);
+        const __m256i v_qnan_bit = _mm256_set1_epi32(0x0040);
+        for (; i + 8 <= s1; i += 8) {
+            __m256 f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i))), 16));
+            __m256 f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i))), 16));
+            __m256 f2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i))), 16));
+            __m256 f3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i))), 16));
+            __m256 sum = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f0, f1), f2), f3);
+            __m256i u = _mm256_castps_si256(sum);
+            __m256i is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(u, v_abs_mask), v_inf_bits);
+            __m256i hi16 = _mm256_srli_epi32(u, 16);
+            __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, v_bias), _mm256_and_si256(hi16, v_one)), 16);
+            __m256i qnan = _mm256_or_si256(hi16, v_qnan_bit);
+            __m256i res32 = _mm256_blendv_epi8(rounded, qnan, is_nan);
+            __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(res32, res32), 0xD8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + i), _mm256_castsi256_si128(pk));
+        }
+#endif
+        for (; i < s1; ++i) {
+            const float sum = ((cpu_bf16_to_f32(p0[i]) + cpu_bf16_to_f32(p1[i])) +
+                               cpu_bf16_to_f32(p2[i])) + cpu_bf16_to_f32(p3[i]);
+            p0[i] = cpu_f32_to_bf16_rne(sum);
+        }
+    };
+
     if (use_bf16) {
-        // 1024 tokens * 5120 * 2B = 10 MiB/rank (40 MiB total -> fits inside 64 MiB L3 cache!)
+        static const bool allow_pipe = !(std::getenv("NEFON_DSV41_AR_LARGE_PIPE") && std::getenv("NEFON_DSV41_AR_LARGE_PIPE")[0] == '0');
+        const size_t max_t_pipe = (large_bytes / (2 * kRanks)) / (static_cast<size_t>(kHidden) * sizeof(uint16_t));
+        if (allow_pipe && h2d_stream != nullptr && h2d_stream != stream && T >= 1024 && max_t_pipe >= 256) {
+            // Full-duplex 2-slot pipelined BF16 Large-AR: overlaps tile k+1 D2H (stream) with tile k CPU AVX2 sum
+            // and tile k H2D+unpack (h2d_stream). Default tile_t=512 (20 MiB total, L3-cache resident, 87.5% overlap at 8K).
+            const int max_t_safe = std::min<int>(1024, std::min<int>(T / 4, static_cast<int>(max_t_pipe)));
+            const int def_t = std::min<int>(512, max_t_safe);
+            const int tile_t = std::clamp(env_tile > 0 ? env_tile : def_t, 256, max_t_safe);
+            const size_t per_rank_u16 = static_cast<size_t>(tile_t) * kHidden;
+            const size_t slot_u16 = static_cast<size_t>(kRanks) * per_rank_u16;
+            uint16_t* h_slots[2][kRanks];
+            for (int sl = 0; sl < 2; ++sl) {
+                for (int r = 0; r < kRanks; ++r) {
+                    h_slots[sl][r] = reinterpret_cast<uint16_t*>(base_u8) + sl * slot_u16 + static_cast<size_t>(r) * per_rank_u16;
+                }
+            }
+            auto* d_bf_base = reinterpret_cast<__nv_bfloat16*>(d_bf16_scratch);
+            __nv_bfloat16* d_bf_d2h[2] = { d_bf_base, d_bf_base + per_rank_u16 };
+            __nv_bfloat16* d_bf_h2d[2] = { d_bf_base + 2 * per_rank_u16, d_bf_base + 3 * per_rank_u16 };
+            const int n_tiles = (T + tile_t - 1) / tile_t;
+
+            auto launch_d2h = [&](int step) {
+                const int sl = step & 1;
+                const int t0 = step * tile_t;
+                const int tb = std::min(tile_t, T - t0);
+                const size_t nf = static_cast<size_t>(tb) * kHidden;
+                k_tp4_pack_f32_to_bf16<<<static_cast<unsigned>((nf + 255) / 256), 256, 0, stream>>>(
+                    d_in + static_cast<size_t>(t0) * kHidden, d_bf_d2h[sl], nf);
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_slots[sl][rank], d_bf_d2h[sl], nf * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            };
+
+            launch_d2h(0);
+            for (int step = 0; step < n_tiles; ++step) {
+                const int cur = step & 1;
+                const int t0 = step * tile_t;
+                const int tb = std::min(tile_t, T - t0);
+                const size_t nf = static_cast<size_t>(tb) * kHidden;
+
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (step >= 1) {
+                    HF_CUDA_CHECK(cudaStreamSynchronize(h2d_stream));
+                }
+                host_barrier();
+
+                // Slot (step+1)&1 is now free across all 4 ranks -> start tile step+1 D2H concurrently!
+                if (step + 1 < n_tiles) {
+                    launch_d2h(step + 1);
+                }
+
+                avx_sum_bf16_slice(h_slots[cur], nf);
+                host_barrier();
+
+                // Launch tile step H2D + unpack on h2d_stream in full-duplex with tile step+1 D2H on stream!
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_bf_h2d[cur], h_slots[cur][0], nf * sizeof(uint16_t), cudaMemcpyHostToDevice, h2d_stream));
+                k_tp4_unpack_bf16_to_f32<<<static_cast<unsigned>((nf + 255) / 256), 256, 0, h2d_stream>>>(
+                    d_bf_h2d[cur], d_out + static_cast<size_t>(t0) * kHidden, nf);
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(h2d_stream));
+            host_barrier();
+            return;
+        }
+
+        // Non-pipelined BF16 fallback (small T < 1024 or h2d_stream == nullptr)
         const size_t max_t = (large_bytes / kRanks) / (static_cast<size_t>(kHidden) * sizeof(uint16_t));
         const int tile_t = std::clamp(env_tile > 0 ? env_tile : 8192, 1, static_cast<int>(max_t));
         const size_t per_rank_u16 = static_cast<size_t>(tile_t) * kHidden;
@@ -814,40 +913,7 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
             HF_CUDA_CHECK(cudaStreamSynchronize(stream));
             host_barrier();
 
-            const size_t s0 = (nf * static_cast<size_t>(rank)) / kRanks;
-            const size_t s1 = (nf * static_cast<size_t>(rank + 1)) / kRanks;
-            uint16_t* __restrict__ p0 = h_r[0];
-            const uint16_t* __restrict__ p1 = h_r[1];
-            const uint16_t* __restrict__ p2 = h_r[2];
-            const uint16_t* __restrict__ p3 = h_r[3];
-            size_t i = s0;
-#if !defined(__CUDA_ARCH__) && defined(__AVX2__)
-            const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
-            const __m256i v_inf_bits = _mm256_set1_epi32(0x7F800000);
-            const __m256i v_bias     = _mm256_set1_epi32(0x00007FFF);
-            const __m256i v_one      = _mm256_set1_epi32(1);
-            const __m256i v_qnan_bit = _mm256_set1_epi32(0x0040);
-            for (; i + 8 <= s1; i += 8) {
-                __m256 f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i))), 16));
-                __m256 f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i))), 16));
-                __m256 f2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i))), 16));
-                __m256 f3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i))), 16));
-                __m256 sum = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f0, f1), f2), f3);
-                __m256i u = _mm256_castps_si256(sum);
-                __m256i is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(u, v_abs_mask), v_inf_bits);
-                __m256i hi16 = _mm256_srli_epi32(u, 16);
-                __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, v_bias), _mm256_and_si256(hi16, v_one)), 16);
-                __m256i qnan = _mm256_or_si256(hi16, v_qnan_bit);
-                __m256i res32 = _mm256_blendv_epi8(rounded, qnan, is_nan);
-                __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(res32, res32), 0xD8);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + i), _mm256_castsi256_si128(pk));
-            }
-#endif
-            for (; i < s1; ++i) {
-                const float sum = ((cpu_bf16_to_f32(p0[i]) + cpu_bf16_to_f32(p1[i])) +
-                                   cpu_bf16_to_f32(p2[i])) + cpu_bf16_to_f32(p3[i]);
-                p0[i] = cpu_f32_to_bf16_rne(sum);
-            }
+            avx_sum_bf16_slice(h_r, nf);
             host_barrier();
 
             HF_CUDA_CHECK(cudaMemcpyAsync(d_bf, h_r[0], nf * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
@@ -919,8 +985,25 @@ void Dsv41Tp4Comm::allgather_large_host_bytes(
             HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         host_barrier();
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_buf, total_end, cudaMemcpyHostToDevice, stream));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        uint8_t* d_dst_u8 = static_cast<uint8_t*>(d_dst);
+        const bool in_place_own = (rank_bytes[rank] > 0) &&
+            (static_cast<const uint8_t*>(d_src) == d_dst_u8 + rank_offs[rank]);
+        if (in_place_own) {
+            const size_t off = rank_offs[rank];
+            const size_t end = off + rank_bytes[rank];
+            if (off > 0) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_dst_u8, h_buf, off, cudaMemcpyHostToDevice, stream));
+            }
+            if (end < total_end) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_dst_u8 + end, h_buf + end, total_end - end, cudaMemcpyHostToDevice, stream));
+            }
+            if (off > 0 || end < total_end) {
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+        } else {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_buf, total_end, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         host_barrier();
         return;
     }

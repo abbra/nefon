@@ -931,7 +931,14 @@ void launch_exl3_linear(
     int M,
     cudaStream_t stream
 ) {
-    if (M >= 32 && (w.in_features % 64 == 0) && (w.out_features % 128 == 0)) {
+    static const int pf_min_m = []() {
+        const char* s = std::getenv("HF_EXL3_PREFILL_MIN_M");
+        return (s && s[0] >= '1' && s[0] <= '9') ? std::atoi(s) : 17;
+    }();
+    const int eff_min_m = (w.in_features <= 5120 && w.out_features <= 8192)
+        ? ((w.bits == 25) ? std::min(pf_min_m, 12) : pf_min_m)
+        : 32;
+    if (M >= eff_min_m && (w.in_features % 64 == 0) && (w.out_features % 128 == 0)) {
         launch_exl3_linear_prefill(x, scratch, w, y_f32, y_f16, M, stream);
         return;
     }

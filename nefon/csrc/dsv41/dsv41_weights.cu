@@ -974,9 +974,12 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
         const int q_a_dim = cfg_.q_lora_rank;
         const int kv_a_dim = cfg_.head_dim;
         const int nh = cfg_.num_attention_heads;
-        const int nh_r = nh / ng;
+        const int hpg = nh / cfg_.o_groups; // 8 heads per o_group
+        const int og_r = tp_og_size(r);
+        const int og_off = tp_og_offset(r);
+        const int nh_r = og_r * hpg;
+        const int nh_off = og_off * hpg;
         const int hd = cfg_.head_dim;
-        const int og_r = cfg_.o_groups / ng;
         const int slice_out = cfg_.o_lora_rank;
         const int inter = cfg_.moe_intermediate_size;
         const int inter_r = tp_inter_size(lid, r);
@@ -992,20 +995,20 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
         lw.hc_ffn_scale  = upload_as_f32(st, pfx + "hc_ffn_scale", arena, bounce, bounce_cap, stream);
 
         lw.attn_sink = upload_as_f32_slice(st, pfx + "attn.attn_sink", arena, bounce, bounce_cap, stream,
-                                           static_cast<size_t>(r) * nh_r, nh_r);
+                                           static_cast<size_t>(nh_off), nh_r);
         lw.q_norm    = upload_as_f32(st, pfx + "attn.q_norm.weight", arena, bounce, bounce_cap, stream);
         lw.kv_norm   = upload_as_f32(st, pfx + "attn.kv_norm.weight", arena, bounce, bounce_cap, stream);
 
         lw.wq_a = upload_exl3_linear(st, pfx + "attn.wq_a", arena, bounce, bounce_cap, stream, H, q_a_dim);
         lw.wq_b = upload_exl3_linear_slice(st, pfx + "attn.wq_b", arena, bounce, bounce_cap, stream,
-                                           q_a_dim, nh * hd, 0, q_a_dim, r * nh_r * hd, nh_r * hd);
+                                           q_a_dim, nh * hd, 0, q_a_dim, nh_off * hd, nh_r * hd);
         lw.wkv  = upload_exl3_linear(st, pfx + "attn.wkv", arena, bounce, bounce_cap, stream, H, kv_a_dim);
         for (int g = 0; g < og_r; ++g) {
-            lw.wo_a[g] = upload_exl3_linear(st, pfx + "attn.wo_a.slice." + std::to_string(r * og_r + g),
-                                            arena, bounce, bounce_cap, stream, (nh / cfg_.o_groups) * hd, slice_out);
+            lw.wo_a[g] = upload_exl3_linear(st, pfx + "attn.wo_a.slice." + std::to_string(og_off + g),
+                                            arena, bounce, bounce_cap, stream, hpg * hd, slice_out);
         }
         lw.wo_b = upload_exl3_linear_slice(st, pfx + "attn.wo_b", arena, bounce, bounce_cap, stream,
-                                           cfg_.o_groups * slice_out, H, r * og_r * slice_out, og_r * slice_out, 0, H);
+                                           cfg_.o_groups * slice_out, H, og_off * slice_out, og_r * slice_out, 0, H);
 
         if (!is_mtp && cfg_.is_kv_source(lid)) {
             lw.compressor.present = true;

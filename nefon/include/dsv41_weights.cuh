@@ -397,6 +397,61 @@ public:
         for (int r = 0; r < rank; ++r) off += tp_inter_size(layer_id, r);
         return off;
     }
+    // Parse NEFON_DSV41_TP4_ATTN_SHARDS: "a,b,c,d" (4 positive ints summing to 8 o_groups = 64 heads).
+    static inline bool parse_tp_attn_shards(const char* spec, int out4[4]) {
+        if (!spec || !spec[0]) return false;
+        int vals[4] = {};
+        int n = 0;
+        const char* p = spec;
+        while (*p && n < 4) {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!*p) break;
+            if (*p < '0' || *p > '9') return false;
+            int v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+            vals[n++] = v;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == ',') { ++p; }
+            else if (*p != '\0') return false;
+        }
+        if (n != 4 || *p != '\0') return false;
+        int s = 0;
+        for (int r = 0; r < 4; ++r) {
+            if (vals[r] < 1) return false;
+            s += vals[r];
+        }
+        if (s != 8) return false;
+        for (int r = 0; r < 4; ++r) out4[r] = vals[r];
+        return true;
+    }
+    static inline const int* tp_attn_og_table() {
+        static const struct Table {
+            int t[4];
+            Table() {
+                t[0] = t[1] = t[2] = t[3] = 2;
+                if (const char* env = std::getenv("NEFON_DSV41_TP4_ATTN_SHARDS"); env && env[0] != '\0') {
+                    int parsed[4] = {};
+                    if (parse_tp_attn_shards(env, parsed)) {
+                        for (int r = 0; r < 4; ++r) t[r] = parsed[r];
+                        std::fprintf(stderr,
+                            "[Dsv41Weights TP=4] Custom NEFON_DSV41_TP4_ATTN_SHARDS: o_groups=[%d,%d,%d,%d] (heads=[%d,%d,%d,%d])\n",
+                            t[0], t[1], t[2], t[3], t[0] * 8, t[1] * 8, t[2] * 8, t[3] * 8);
+                    } else {
+                        std::fprintf(stderr,
+                            "[Dsv41Weights TP=4] WARNING: ignoring invalid NEFON_DSV41_TP4_ATTN_SHARDS='%s' (expected 4 positive ints summing to 8)\n",
+                            env);
+                    }
+                }
+            }
+        } tbl;
+        return tbl.t;
+    }
+    static inline int tp_og_size(int rank) { return tp_attn_og_table()[rank]; }
+    static inline int tp_og_offset(int rank) {
+        int off = 0;
+        for (int r = 0; r < rank; ++r) off += tp_og_size(r);
+        return off;
+    }
     // 129,280 / 128 = 1010 = 253 + 253 + 252 + 252 -> [32384, 32384, 32256, 32256]
     static inline int tp_vocab_size(int rank) { return (rank < 2 ? 253 : 252) * 128; }
     static inline int tp_vocab_offset(int rank) {

@@ -592,6 +592,7 @@ private:
     void capture_mid_ckpt_slot_tp4(int slot, int pos);
 
     Dsv41Tp4Comm tp4_comm_;
+    int tp4_prefill_w_[4] = {25, 25, 25, 25};
     Dsv41KvState tp_kv_[4];
     struct ImgOverrideSpan {
         int start = 0;

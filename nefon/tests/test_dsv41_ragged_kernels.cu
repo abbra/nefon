@@ -437,6 +437,84 @@ static void test_ptr_patch_coalesce_order(cudaStream_t s) {
     std::printf("[PASS] test_ptr_patch_coalesce_order (260 mixed ops + 40 cross-order insert/evict, 0 races)\n");
 }
 
+static void test_hc_mix_tiled_parity(cudaStream_t s) {
+    constexpr int H = 5120, hc = 4, hcdim = H * hc;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<float> h_fn(24 * hcdim), h_scale = {0.5f, 0.7f, 0.6f}, h_base(24);
+    for (float& v : h_fn) v = dist(rng);
+    for (float& v : h_base) v = dist(rng) * 0.2f;
+
+    float *d_fn = nullptr, *d_sc = nullptr, *d_bs = nullptr, *d_scr = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_fn, h_fn.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_sc, h_scale.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_bs, h_base.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_scr, 16ULL << 20));
+    CHECK_CUDA(cudaMemcpy(d_fn, h_fn.data(), h_fn.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_sc, h_scale.data(), h_scale.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_bs, h_base.data(), h_base.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    const int Ts[4] = {17, 69, 512, 4096};
+    for (int ti = 0; ti < 4; ++ti) {
+        const int T = Ts[ti];
+        std::vector<float> hh(static_cast<size_t>(T) * hcdim);
+        for (float& v : hh) v = dist(rng);
+        float *d_h = nullptr, *d_p0 = nullptr, *d_o0 = nullptr, *d_c0 = nullptr;
+        float *d_p1 = nullptr, *d_o1 = nullptr, *d_c1 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_h, hh.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_p0, T * hc * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_o0, T * hc * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_c0, T * hc * hc * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_p1, T * hc * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_o1, T * hc * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_c1, T * hc * hc * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_h, hh.data(), hh.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Reference: d_mix_scratch=nullptr -> direct k_dsv41_hc_mix_split
+        launch_dsv41_hc_mix_split(d_h, d_fn, d_sc, d_bs, 1e-6f, 1e-4f, 20, T, H, hc, d_p0, d_o0, d_c0, s, nullptr);
+        // Fast T-tiled path: d_mix_scratch=d_scr
+        launch_dsv41_hc_mix_split(d_h, d_fn, d_sc, d_bs, 1e-6f, 1e-4f, 20, T, H, hc, d_p1, d_o1, d_c1, s, d_scr);
+        CHECK_CUDA(cudaStreamSynchronize(s));
+
+        auto max_diff_buf = [&](const float* a, const float* b, size_t n) {
+            std::vector<float> ha(n), hb(n);
+            CHECK_CUDA(cudaMemcpy(ha.data(), a, n * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hb.data(), b, n * sizeof(float), cudaMemcpyDeviceToHost));
+            float md = 0.0f;
+            for (size_t i = 0; i < n; ++i) md = std::max(md, std::fabs(ha[i] - hb[i]));
+            return md;
+        };
+        const float dp = max_diff_buf(d_p0, d_p1, static_cast<size_t>(T) * hc);
+        const float do_ = max_diff_buf(d_o0, d_o1, static_cast<size_t>(T) * hc);
+        const float dc = max_diff_buf(d_c0, d_c1, static_cast<size_t>(T) * hc * hc);
+        const float md = std::max(dp, std::max(do_, dc));
+        if (md > 5e-5f) {
+            std::fprintf(stderr, "FAIL hc_mix_tiled T=%d max_diff=%.3e\n", T, md);
+            std::exit(1);
+        }
+        cudaEvent_t e0, e1, e2;
+        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+        const int reps = (T >= 4096) ? 5 : 20;
+        cudaEventRecord(e0, s);
+        for (int r = 0; r < reps; ++r)
+            launch_dsv41_hc_mix_split(d_h, d_fn, d_sc, d_bs, 1e-6f, 1e-4f, 20, T, H, hc, d_p0, d_o0, d_c0, s, nullptr);
+        cudaEventRecord(e1, s);
+        for (int r = 0; r < reps; ++r)
+            launch_dsv41_hc_mix_split(d_h, d_fn, d_sc, d_bs, 1e-6f, 1e-4f, 20, T, H, hc, d_p1, d_o1, d_c1, s, d_scr);
+        cudaEventRecord(e2, s);
+        cudaEventSynchronize(e2);
+        float ms_ref = 0.0f, ms_fast = 0.0f;
+        cudaEventElapsedTime(&ms_ref, e0, e1);
+        cudaEventElapsedTime(&ms_fast, e1, e2);
+        std::printf("[PASS] test_hc_mix_tiled T=%4d max_diff=%.2e | ref=%.3fms -> tiled=%.3fms (%.2fx)\n",
+                    T, md, ms_ref / reps, ms_fast / reps, ms_ref / std::max(1e-4f, ms_fast));
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+        cudaFree(d_h); cudaFree(d_p0); cudaFree(d_o0); cudaFree(d_c0);
+        cudaFree(d_p1); cudaFree(d_o1); cudaFree(d_c1);
+    }
+    cudaFree(d_fn); cudaFree(d_sc); cudaFree(d_bs); cudaFree(d_scr);
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
     cudaStream_t s = nullptr;
@@ -445,6 +523,7 @@ int main() {
     test_ragged_sparse_attn_parity(s);
     test_flat_moe_resolve_t32(s);
     test_ptr_patch_coalesce_order(s);
+    test_hc_mix_tiled_parity(s);
     CHECK_CUDA(cudaStreamDestroy(s));
     std::printf("ALL C07 RAGGED KERNEL TESTS PASSED!\n");
     return 0;

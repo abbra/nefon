@@ -454,9 +454,11 @@ void launch_dsv41_sparse_attn(
     cudaStream_t stream
 );
 
-// Helper: F32 -> half conversion & F16/F32 residual add
+// Helper: F32 <-> F16/BF16 conversion
 void launch_dsv41_f32_to_f16(const float* src, half* dst, size_t n, cudaStream_t stream);
 void launch_dsv41_f16_to_f32(const half* src, float* dst, size_t n, cudaStream_t stream);
+void launch_dsv41_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream);
+void launch_dsv41_bf16_to_f32(const __nv_bfloat16* src, float* dst, size_t n, cudaStream_t stream);
 
 void launch_dsv41_sparse_attn_ex(
     const float* d_q_f32,

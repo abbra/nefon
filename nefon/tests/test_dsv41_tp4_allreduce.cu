@@ -296,6 +296,19 @@ int main() {
         }
         std::printf("[PASS] Dsv41Weights::parse_tp_inter_shards\n");
 
+        int ash[4] = {};
+        if (!Dsv41Weights::parse_tp_attn_shards("2,2,1,3", ash) ||
+            ash[0] != 2 || ash[1] != 2 || ash[2] != 1 || ash[3] != 3 ||
+            !Dsv41Weights::parse_tp_attn_shards("3,2,1,2", ash) ||
+            ash[0] != 3 || ash[2] != 1 ||
+            Dsv41Weights::parse_tp_attn_shards("2,2,2,3", ash) ||
+            Dsv41Weights::parse_tp_attn_shards("3,3,2,0", ash) ||
+            Dsv41Weights::parse_tp_attn_shards("bad", ash)) {
+            std::fprintf(stderr, "[FAIL] parse_tp_attn_shards\n");
+            return 1;
+        }
+        std::printf("[PASS] Dsv41Weights::parse_tp_attn_shards\n");
+
         const int T32 = 32, N32 = T32 * H;
         std::vector<float> ref32(N32, 0.0f);
         for (int r = 0; r < 4; ++r) {
@@ -425,6 +438,136 @@ int main() {
             cudaFree(d_lin[r]); cudaFree(d_lout[r]); cudaFree(d_lbf[r]);
         }
         std::printf("[PASS] AVX2 allreduce_large_host_f32 BF16 bit-exact parity (T=%d, %zu elems)\n", TL, NL);
+
+        // Full-duplex pipelined BF16 Large-AR parity & speedup test (T=4096, d_in == d_out in-place aliasing!)
+        {
+            const int TP = 4096;
+            const size_t NP = static_cast<size_t>(TP) * H;
+            float *d_pin[4] = {}, *d_pout_seq[4] = {}, *d_pout_pipe[4] = {};
+            void* d_pbf[4] = {};
+            cudaStream_t h2d_s[4] = {};
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaStreamCreate(&h2d_s[r]));
+                HF_CUDA_CHECK(cudaMalloc(&d_pin[r], NP * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_pout_seq[r], NP * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_pout_pipe[r], NP * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_pbf[r], NP * sizeof(uint16_t)));
+                std::vector<float> hf(NP);
+                for (size_t i = 0; i < NP; ++i) {
+                    hf[i] = std::sin(0.0007f * static_cast<float>((i % 7919) + 1) + 0.5f * r) * 2.5f;
+                }
+                HF_CUDA_CHECK(cudaMemcpy(d_pin[r], hf.data(), NP * sizeof(float), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(d_pout_pipe[r], hf.data(), NP * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            comm.set_ar_large_bf16(true);
+            // Reference non-pipelined (h2d_stream = nullptr)
+            auto run_ar = [&](bool pipe) {
+                auto t0 = std::chrono::steady_clock::now();
+                std::thread th[4];
+                for (int r = 0; r < 4; ++r) {
+                    th[r] = std::thread([&, r]() {
+                        HF_CUDA_CHECK(cudaSetDevice(r));
+                        if (pipe) comm.allreduce_large_host_f32(r, d_pout_pipe[r], d_pout_pipe[r], TP, streams[r], d_pbf[r], h2d_s[r]);
+                        else      comm.allreduce_large_host_f32(r, d_pin[r], d_pout_seq[r], TP, streams[r], d_pbf[r], nullptr);
+                    });
+                }
+                for (int r = 0; r < 4; ++r) th[r].join();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            };
+            double ms_seq  = run_ar(false);
+            double ms_pipe = run_ar(true);
+            // Verify bit-exact equality between in-place pipelined and non-pipelined reference!
+            std::vector<uint32_t> h_seq(NP), h_pipe(NP);
+            HF_CUDA_CHECK(cudaSetDevice(0));
+            HF_CUDA_CHECK(cudaMemcpy(h_seq.data(),  d_pout_seq[0],  NP * 4, cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_pipe.data(), d_pout_pipe[0], NP * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < NP; ++i) {
+                if (h_seq[i] != h_pipe[i]) {
+                    std::fprintf(stderr, "[FAIL] Pipelined BF16 Large-AR mismatch at i=%zu: got=0x%08x exp=0x%08x\n", i, h_pipe[i], h_seq[i]);
+                    return 1;
+                }
+            }
+            // Timed warmup + 5-iter comparison (separate output buffers so inputs stay constant)
+            for (int it = 0; it < 2; ++it) {
+                std::thread th[4];
+                for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() { HF_CUDA_CHECK(cudaSetDevice(r)); comm.allreduce_large_host_f32(r, d_pin[r], d_pout_pipe[r], TP, streams[r], d_pbf[r], h2d_s[r]); });
+                for (int r = 0; r < 4; ++r) th[r].join();
+            }
+            auto t_seq0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 5; ++it) run_ar(false);
+            double avg_seq = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_seq0).count() / 5.0;
+            auto t_pip0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 5; ++it) {
+                std::thread th[4];
+                for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() { HF_CUDA_CHECK(cudaSetDevice(r)); comm.allreduce_large_host_f32(r, d_pin[r], d_pout_pipe[r], TP, streams[r], d_pbf[r], h2d_s[r]); });
+                for (int r = 0; r < 4; ++r) th[r].join();
+            }
+            double avg_pipe = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pip0).count() / 5.0;
+            comm.set_ar_large_bf16(false);
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                cudaStreamDestroy(h2d_s[r]);
+                cudaFree(d_pin[r]); cudaFree(d_pout_seq[r]); cudaFree(d_pout_pipe[r]); cudaFree(d_pbf[r]);
+            }
+            std::printf("[PASS] Pipelined Full-Duplex Large-AR BF16 bit-exact parity (T=%d, seq=%.2fms -> pipe=%.2fms, %.2fx)\n",
+                        TP, avg_seq, avg_pipe, avg_seq / std::max(0.01, avg_pipe));
+            (void)ms_seq; (void)ms_pipe;
+        }
+
+        // Verify asymmetric in-place skip-own-slice allgather_large_host_bytes (weights [33,33,0,34], including 0-byte rank 2)
+        {
+            const int TG = 8192;
+            const size_t elem_b = 1280 * sizeof(half); // 20 MiB total (matches qr_f16 at 8K)
+            const size_t tot_b = static_cast<size_t>(TG) * elem_b;
+            const int w[4] = {33, 33, 0, 34};
+            size_t offs[4] = {}, bytes[4] = {};
+            int acc_w = 0;
+            for (int r = 0; r < 4; ++r) {
+                const int t0 = (TG * acc_w) / 100;
+                acc_w += w[r];
+                const int t1 = (TG * acc_w) / 100;
+                offs[r]  = static_cast<size_t>(t0) * elem_b;
+                bytes[r] = static_cast<size_t>(t1 - t0) * elem_b;
+            }
+            std::vector<uint8_t> ref_buf(tot_b);
+            for (size_t i = 0; i < tot_b; ++i) ref_buf[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+            uint8_t* d_ag[4] = {};
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaMalloc(&d_ag[r], tot_b));
+                HF_CUDA_CHECK(cudaMemset(d_ag[r], 0xAA, tot_b));
+                if (bytes[r] > 0) {
+                    HF_CUDA_CHECK(cudaMemcpy(d_ag[r] + offs[r], ref_buf.data() + offs[r], bytes[r], cudaMemcpyHostToDevice));
+                }
+            }
+            auto run_ag = [&]() {
+                std::thread th[4];
+                for (int r = 0; r < 4; ++r) {
+                    th[r] = std::thread([&, r]() {
+                        HF_CUDA_CHECK(cudaSetDevice(r));
+                        comm.allgather_large_host_bytes(r, d_ag[r] + offs[r], d_ag[r], offs, bytes, streams[r]);
+                    });
+                }
+                for (int r = 0; r < 4; ++r) th[r].join();
+            };
+            run_ag();
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                std::vector<uint8_t> got(tot_b);
+                HF_CUDA_CHECK(cudaMemcpy(got.data(), d_ag[r], tot_b, cudaMemcpyDeviceToHost));
+                if (std::memcmp(got.data(), ref_buf.data(), tot_b) != 0) {
+                    std::fprintf(stderr, "[FAIL] asymmetric allgather_large_host_bytes mismatch on rank %d\n", r);
+                    return 1;
+                }
+            }
+            auto tag0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 5; ++it) run_ag();
+            double ag_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tag0).count() / 5.0;
+            for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); cudaFree(d_ag[r]); }
+            std::printf("[PASS] Asymmetric in-place allgather_large_host_bytes [33,33,0,34] (%.1f MiB): bit-exact in %.2f ms\n",
+                        tot_b / (1024.0 * 1024.0), ag_ms);
+        }
 
         // Fused 64-CTA DSpark Markov-dot + logit-add + TP4 sharded argmax parity & latency test
         {
