@@ -7010,8 +7010,10 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
     const __half* v_tail = v_tail_base + size_t(slot) * tail_slot_stride;
 
     __shared__ union {
-        __nv_bfloat16 k[4][16][136];
-        __nv_bfloat16 v[4][128][24];
+        union {
+            __nv_bfloat16 k[16][136];
+            __nv_bfloat16 v[128][24];
+        } kv[4];
         float merge_o[4][8][128];
         float q_rot[16][128];
     } s_buf;
@@ -7110,14 +7112,14 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                     const __nv_bfloat162 kb = __halves2bfloat162(__float2bfloat16(k0), __float2bfloat16(k1));
                     reinterpret_cast<uint32_t*>(&ku)[j] = *reinterpret_cast<const uint32_t*>(&kb);
                 }
-                *reinterpret_cast<uint4*>(&s_buf.k[warp][l16][d_base]) = ku;
+                *reinterpret_cast<uint4*>(&s_buf.kv[warp].k[l16][d_base]) = ku;
             }
             __syncwarp();
 
             wmma_f32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int kc = 0; kc < 8; ++kc) {
-                const wmma_bf16x16_t kb = load_lds_bf16(&s_buf.k[warp][l16][kc * 16]);
+                const wmma_bf16x16_t kb = load_lds_bf16(&s_buf.kv[warp].k[l16][kc * 16]);
                 s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_bf16[kc], kb, s_acc);
             }
             float alpha_arr[8];
@@ -7144,7 +7146,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
             }
             __syncwarp();
 
-            // Overwrite private s_buf.v[warp] with this warp's 16 V tokens.
+            // Overwrite private s_buf.kv[warp].v with this warp's 16 V tokens.
             const float vsr = __half2float(v_s_row[g]);
             const float vzp = __half2float(v_zp[g]);
             if constexpr (V_BITS == 2) {
@@ -7156,7 +7158,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const float vv = (float((vp >> (j * 2)) & 0x3u) * vsr + vzp) * __half2float(v_s_col[d_base + j]);
-                        s_buf.v[warp][d_base + j][l16] = __float2bfloat16(vv);
+                        s_buf.kv[warp].v[d_base + j][l16] = __float2bfloat16(vv);
                     }
                 }
             } else {
@@ -7168,7 +7170,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const float vv = (float((vp >> (j * 4)) & 0xFu) * vsr + vzp) * __half2float(v_s_col[d_base + j]);
-                        s_buf.v[warp][d_base + j][l16] = __float2bfloat16(vv);
+                        s_buf.kv[warp].v[d_base + j][l16] = __float2bfloat16(vv);
                     }
                 }
             }
@@ -7179,7 +7181,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
             for (int dc = 0; dc < 8; ++dc) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) o_acc[dc][i] *= alpha_arr[i];
-                const wmma_bf16x16_t vb = load_lds_bf16(&s_buf.v[warp][dc * 16 + l16][0]);
+                const wmma_bf16x16_t vb = load_lds_bf16(&s_buf.kv[warp].v[dc * 16 + l16][0]);
                 o_acc[dc] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pa, vb, o_acc[dc]);
             }
             __syncwarp();
