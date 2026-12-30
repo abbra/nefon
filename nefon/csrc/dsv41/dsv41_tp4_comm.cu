@@ -1,6 +1,7 @@
 #include "dsv41_tp4_comm.cuh"
 #include "arena_allocator.cuh"
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstdlib>
 
 #include <sys/mman.h>
@@ -486,6 +487,129 @@ __global__ void k_dsv41_tp4_local_argmax(
     }
 }
 
+// Stage 1 (64 CTAs x 256 threads): fused Markov dot (mr==128, vectorized uint4 loads) + base_logits add + block argmax.
+__global__ void k_dsv41_tp4_markov_block_argmax(
+    const half* __restrict__ w2,       // [local_vocab, 128] row-major F16
+    const half* __restrict__ m1,       // [128] F16
+    const float* __restrict__ base_lg, // [local_vocab] F32
+    int local_vocab, int vocab_offset,
+    Tp4ArgmaxPair* __restrict__ out_pairs // [gridDim.x]
+) {
+    __shared__ uint4 s_m1_u4[16]; // 128 halfs = 16 uint4s = 256 bytes
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        s_m1_u4[tid] = reinterpret_cast<const uint4*>(m1)[tid];
+    }
+    __syncthreads();
+
+    const int stride = gridDim.x * blockDim.x;
+    int v = blockIdx.x * blockDim.x + tid;
+    float bv = -1e38f;
+    int32_t bi = vocab_offset;
+    for (; v < local_vocab; v += stride) {
+        const uint4* wrow = reinterpret_cast<const uint4*>(w2 + static_cast<size_t>(v) * 128);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint4 w8 = __ldg(wrow + k);
+            const uint4 x8 = s_m1_u4[k];
+            const half2* wh = reinterpret_cast<const half2*>(&w8);
+            const half2* xh = reinterpret_cast<const half2*>(&x8);
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float2 wf = __half22float2(wh[u]);
+                const float2 xf = __half22float2(xh[u]);
+                dot += wf.x * xf.x + wf.y * xf.y;
+            }
+        }
+        const float tot = base_lg[v] + dot;
+        if (tot > bv || (tot == bv && (v + vocab_offset) < bi)) {
+            bv = tot;
+            bi = v + vocab_offset;
+        }
+    }
+
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    s_v[tid] = bv;
+    s_i[tid] = bi;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            if (s_v[tid + st] > s_v[tid] || (s_v[tid + st] == s_v[tid] && s_i[tid + st] < s_i[tid])) {
+                s_v[tid] = s_v[tid + st];
+                s_i[tid] = s_i[tid + st];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_pairs[blockIdx.x].val = s_v[0];
+        out_pairs[blockIdx.x].gid = s_i[0];
+    }
+}
+
+// Stage 2 (kMaxCtas=20 CTAs so cta_seq stays in sync): CTA 0 reduces `n_pairs` (<= 256), exchanges across TP4 barrier.
+__global__ void k_dsv41_tp4_reduce_pairs_argmax(
+    int rank, const Tp4ArgmaxPair* __restrict__ in_pairs, int n_pairs,
+    Tp4ArgmaxPair* __restrict__ shared_pairs,
+    Tp4FlagSlot* __restrict__ flags,
+    uint32_t* __restrict__ cta_seq,
+    int32_t* __restrict__ d_out_gid,
+    float* __restrict__ d_out_val
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const uint32_t seq = tp4_cta_begin<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(cta_seq, b);
+    const uint32_t slot = seq & (Dsv41Tp4Comm::kSlots - 1);
+
+    if (b == 0) {
+        __shared__ float s_v[256];
+        __shared__ int32_t s_i[256];
+        float bv = -1e38f;
+        int32_t bi = 0x7FFFFFFF;
+        for (int i = tid; i < n_pairs; i += blockDim.x) {
+            const float v = in_pairs[i].val;
+            const int32_t g = in_pairs[i].gid;
+            if (v > bv || (v == bv && g < bi)) { bv = v; bi = g; }
+        }
+        s_v[tid] = bv;
+        s_i[tid] = bi;
+        __syncthreads();
+        for (int st = 128; st > 0; st >>= 1) {
+            if (tid < st) {
+                if (s_v[tid + st] > s_v[tid] || (s_v[tid + st] == s_v[tid] && s_i[tid + st] < s_i[tid])) {
+                    s_v[tid] = s_v[tid + st];
+                    s_i[tid] = s_i[tid + st];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            Tp4ArgmaxPair* dst = shared_pairs + (static_cast<size_t>(slot) * 4 + rank) * Dsv41Tp4Comm::kMaxArgmaxTokens;
+            st_wt_f32(&dst->val, s_v[0]);
+            __stwt(&dst->gid, s_i[0]);
+        }
+        __syncthreads();
+    }
+
+    tp4_cta_barrier<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(flags, rank, b, seq, slot);
+
+    if (b == 0 && tid == 0) {
+        float best_v = -1e38f;
+        int32_t best_g = 0;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const Tp4ArgmaxPair* p = shared_pairs + (static_cast<size_t>(slot) * 4 + r) * Dsv41Tp4Comm::kMaxArgmaxTokens;
+            const float v = ld_cv_f32(&p->val);
+            const int32_t g = __ldcv(&p->gid);
+            if (v > best_v || (v == best_v && g < best_g)) { best_v = v; best_g = g; }
+        }
+        if (d_out_gid) d_out_gid[0] = best_g;
+        if (d_out_val) d_out_val[0] = best_v;
+    }
+}
+
 __global__ void k_tp4_pack_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
@@ -905,6 +1029,25 @@ void Dsv41Tp4Comm::argmax_sharded_f32(
             d_out_gid ? (d_out_gid + t0) : nullptr,
             d_out_val ? (d_out_val + t0) : nullptr);
     }
+}
+
+void Dsv41Tp4Comm::argmax_markov_sharded_f32(
+    int rank, const void* d_markov_w2_f16, const void* d_m1_f16, const float* d_base_logits,
+    int local_vocab, int vocab_offset, int markov_rank,
+    void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
+) {
+    if (local_vocab <= 0 || markov_rank != 128) return;
+    constexpr int kBlocks = 64;
+    auto* scratch_pairs = reinterpret_cast<Tp4ArgmaxPair*>(d_pair_scratch);
+    k_dsv41_tp4_markov_block_argmax<<<kBlocks, 256, 0, stream>>>(
+        reinterpret_cast<const half*>(d_markov_w2_f16),
+        reinterpret_cast<const half*>(d_m1_f16),
+        d_base_logits, local_vocab, vocab_offset, scratch_pairs);
+    uint8_t* base = static_cast<uint8_t*>(d_base_[rank]);
+    auto* flags = reinterpret_cast<Tp4FlagSlot*>(base + off_flags_);
+    auto* pairs = reinterpret_cast<Tp4ArgmaxPair*>(base + off_argmax_);
+    k_dsv41_tp4_reduce_pairs_argmax<<<kMaxCtas, 256, 0, stream>>>(
+        rank, scratch_pairs, kBlocks, pairs, flags, d_cta_seq_[rank], d_out_gid, d_out_val);
 }
 
 } // namespace dsv41

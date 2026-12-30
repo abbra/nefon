@@ -78,6 +78,14 @@ public:
         int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
     );
 
+    // Fused 64-CTA parallel DSpark Markov-dot + logit-add + TP4 sharded argmax for T=1 (mr==128).
+    // Eliminates cuBLAS N=1 GEMV + k_tp4_add_f32 + 1-CTA argmax bottleneck (reuses `d_pair_scratch` >= 512 B).
+    void argmax_markov_sharded_f32(
+        int rank, const void* d_markov_w2_f16, const void* d_m1_f16, const float* d_base_logits,
+        int local_vocab, int vocab_offset, int markov_rank,
+        void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
+    );
+
 private:
     bool init_ = false;
     bool hugetlb_ = false;

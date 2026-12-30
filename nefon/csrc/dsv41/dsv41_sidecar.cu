@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -59,6 +60,18 @@ std::vector<half> read_tensor_f16(const SafetensorsLoader& st, const std::string
     std::vector<half> out(f32.size());
     for (size_t i = 0; i < f32.size(); ++i) out[i] = __float2half_rn(f32[i]);
     return out;
+}
+
+// Transpose [H, R] -> [R, H] on host at load time for 100% coalesced GPU up-projection loads.
+std::vector<half> transpose_f16_hr_to_rh(const std::vector<half>& src, int H, int R) {
+    std::vector<half> dst(static_cast<size_t>(R) * H);
+    for (int h = 0; h < H; ++h) {
+        const size_t srow = static_cast<size_t>(h) * R;
+        for (int j = 0; j < R; ++j) {
+            dst[static_cast<size_t>(j) * H + h] = src[srow + j];
+        }
+    }
+    return dst;
 }
 
 float read_scalar_f32(const SafetensorsLoader& st, const std::string& name, float def_val) {
@@ -154,9 +167,9 @@ __global__ void k_dsv41_sidecar_moe_gate(
 
 __global__ void k_dsv41_sidecar_lora_down(
     const half* __restrict__ x,          // [M, H]
-    const half* __restrict__ A,          // [r, H]
-    float* __restrict__ mid,             // [M, r]
-    int M, int H, int r,
+    const half* __restrict__ A,          // [r_total, H]
+    float* __restrict__ mid,             // [M, r_slice]
+    int M, int H, int r_slice, int r_offset,
     float combined_scale,
     float scalar_alpha,
     const float* __restrict__ row_alphas,
@@ -165,12 +178,13 @@ __global__ void k_dsv41_sidecar_lora_down(
     int moe_K,
     int moe_r_per_head
 ) {
-    const int j = blockIdx.x;
+    const int jl = blockIdx.x;
     const int m = blockIdx.y;
-    if (j >= r || m >= M) return;
+    if (jl >= r_slice || m >= M) return;
+    const int j = r_offset + jl;
     const float a = row_alphas ? row_alphas[m] : scalar_alpha;
     if (a <= 0.0f) {
-        if (threadIdx.x == 0) mid[static_cast<size_t>(m) * r + j] = 0.0f;
+        if (threadIdx.x == 0) mid[static_cast<size_t>(m) * r_slice + jl] = 0.0f;
         return;
     }
 
@@ -217,18 +231,19 @@ __global__ void k_dsv41_sidecar_lora_down(
                 const int hk = j / moe_r_per_head;
                 gmul = moe_gates[static_cast<size_t>(m) * moe_K + hk];
             }
-            mid[static_cast<size_t>(m) * r + j] = v * combined_scale * a * gmul;
+            mid[static_cast<size_t>(m) * r_slice + jl] = v * combined_scale * a * gmul;
         }
     }
 }
 
-// Up-projection: y[m, h] += sum_{j < r} mid[m, j] * B[h, j]
+// Up-projection (legacy [H, r] layout for external callers/unit tests):
+//   y[m, h] += sum_{jl < r_slice} mid[m, jl] * B[h, r_offset + jl]
 // Grid: ((H + 255) / 256, M), Block: 256
 __global__ void k_dsv41_sidecar_lora_up(
-    const float* __restrict__ mid,       // [M, r] (already scaled by alpha_m * combined_scale)
-    const half*  __restrict__ B,         // [H, r]
+    const float* __restrict__ mid,       // [M, r_slice] (already scaled by alpha_m * combined_scale)
+    const half*  __restrict__ B,         // [H, r_total]
     float* __restrict__ y,               // [M, H]
-    int M, int H, int r,
+    int M, int H, int r_total, int r_slice, int r_offset,
     float scalar_alpha,
     const float* __restrict__ row_alphas
 ) {
@@ -239,18 +254,59 @@ __global__ void k_dsv41_sidecar_lora_up(
     if (a <= 0.0f) return;
 
     __shared__ float s_mid[Dsv41SidecarSlot::kMaxRank];
-    const float* mrow = mid + static_cast<size_t>(m) * r;
-    for (int j = threadIdx.x; j < r; j += blockDim.x) {
-        s_mid[j] = mrow[j];
+    const float* mrow = mid + static_cast<size_t>(m) * r_slice;
+    for (int jl = threadIdx.x; jl < r_slice; jl += blockDim.x) {
+        s_mid[jl] = mrow[jl];
     }
     __syncthreads();
 
-    const half* brow = B + static_cast<size_t>(h) * r;
+    const half* brow = B + static_cast<size_t>(h) * r_total + r_offset;
     float sum = 0.0f;
-    for (int j = 0; j < r; ++j) {
-        sum += s_mid[j] * __half2float(__ldg(brow + j));
+    for (int jl = 0; jl < r_slice; ++jl) {
+        sum += s_mid[jl] * __half2float(__ldg(brow + jl));
     }
     y[static_cast<size_t>(m) * H + h] += sum;
+}
+
+// Coalesced Up-projection ([r_total, H] transposed layout, vectorized half2 loads):
+//   y[m, h] += sum_{jl < r_slice} mid[m, jl] * B_T[r_offset + jl, h]
+// Every warp reads 64 contiguous halfs (128 B cacheline) per rank step -> 16x less DRAM traffic!
+// Grid: (((H >> 1) + 255) / 256, M), Block: 256
+__global__ void k_dsv41_sidecar_lora_up_T(
+    const float* __restrict__ mid,       // [M, r_slice]
+    const half*  __restrict__ B_T,       // [r_total, H]
+    float* __restrict__ y,               // [M, H]
+    int M, int H, int r_slice, int r_offset,
+    float scalar_alpha,
+    const float* __restrict__ row_alphas
+) {
+    const int h2 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    const int H2 = H >> 1;
+    if (h2 >= H2 || m >= M) return;
+    const float a = row_alphas ? row_alphas[m] : scalar_alpha;
+    if (a <= 0.0f) return;
+
+    __shared__ float s_mid[Dsv41SidecarSlot::kMaxRank];
+    const float* mrow = mid + static_cast<size_t>(m) * r_slice;
+    for (int jl = threadIdx.x; jl < r_slice; jl += blockDim.x) {
+        s_mid[jl] = mrow[jl];
+    }
+    __syncthreads();
+
+    const half2* bt2 = reinterpret_cast<const half2*>(B_T + static_cast<size_t>(r_offset) * H) + h2;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int jl = 0; jl < r_slice; ++jl) {
+        const float w = s_mid[jl];
+        const float2 bv = __half22float2(__ldg(bt2 + static_cast<size_t>(jl) * H2));
+        s0 += w * bv.x;
+        s1 += w * bv.y;
+    }
+    float2* y2 = reinterpret_cast<float2*>(y + static_cast<size_t>(m) * H);
+    float2 cur = y2[h2];
+    cur.x += s0;
+    cur.y += s1;
+    y2[h2] = cur;
 }
 
 // Runtime Unbound Activation Subspace Orthogonalization:
@@ -403,7 +459,7 @@ void Dsv41SidecarSlot::load(
                 const int rk = static_cast<int>(ia.shape[0]);
                 const float sc = read_scalar_f32(st, pfx + "ffn_lora.scale", 1.0f);
                 auto hA = read_tensor_f16(st, pfx + "ffn_lora.A");
-                auto hB = read_tensor_f16(st, pfx + "ffn_lora.B");
+                auto hB = transpose_f16_hr_to_rh(read_tensor_f16(st, pfx + "ffn_lora.B"), H, rk);
                 for (int r = 0; r < num_ranks; ++r) {
                     SC_CUDA_CHECK(cudaSetDevice(gpus[r]));
                     auto& ld = layers[r][li];
@@ -430,7 +486,7 @@ void Dsv41SidecarSlot::load(
                 const int rk = static_cast<int>(ia.shape[0]);
                 const float sc = read_scalar_f32(st, pfx + "ffn_mlp_lora.scale", 1.0f);
                 auto hA = read_tensor_f16(st, pfx + "ffn_mlp_lora.A");
-                auto hB = read_tensor_f16(st, pfx + "ffn_mlp_lora.B");
+                auto hB = transpose_f16_hr_to_rh(read_tensor_f16(st, pfx + "ffn_mlp_lora.B"), H, rk);
                 for (int r = 0; r < num_ranks; ++r) {
                     SC_CUDA_CHECK(cudaSetDevice(gpus[r]));
                     auto& ld = layers[r][li];
@@ -462,7 +518,7 @@ void Dsv41SidecarSlot::load(
                 const float sc_m = read_scalar_f32(st, pfx + "moe_lora.scale", 1.0f);
                 auto hW = read_tensor_f16(st, pfx + "moe_router.W");
                 auto hA = read_tensor_f16(st, pfx + "moe_lora.A");
-                auto hB = read_tensor_f16(st, pfx + "moe_lora.B");
+                auto hB = transpose_f16_hr_to_rh(read_tensor_f16(st, pfx + "moe_lora.B"), H, Rtot);
                 std::vector<float> hb;
                 if (st.has_tensor(pfx + "moe_router.b")) {
                     hb = read_tensor_f32(st, pfx + "moe_router.b");
@@ -568,14 +624,19 @@ void launch_dsv41_sidecar_lora_add(
     float* d_mid_f32, float* d_y_f32,
     int M, int H, int r,
     float combined_scale, float scalar_alpha, const float* d_row_alphas,
-    bool use_silu, cudaStream_t stream
+    bool use_silu, cudaStream_t stream, bool b_transposed
 ) {
     if (M <= 0 || r <= 0 || (!d_row_alphas && scalar_alpha <= 0.0f)) return;
     k_dsv41_sidecar_lora_down<<<dim3(r, M), 256, 0, stream>>>(
-        d_x_f16, d_A_f16, d_mid_f32, M, H, r, combined_scale, scalar_alpha, d_row_alphas, use_silu,
+        d_x_f16, d_A_f16, d_mid_f32, M, H, r, 0, combined_scale, scalar_alpha, d_row_alphas, use_silu,
         nullptr, 0, 0);
-    k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
-        d_mid_f32, d_B_f16, d_y_f32, M, H, r, scalar_alpha, d_row_alphas);
+    if (b_transposed && (H & 1) == 0) {
+        k_dsv41_sidecar_lora_up_T<<<dim3(((H >> 1) + 255) / 256, M), 256, 0, stream>>>(
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r, 0, scalar_alpha, d_row_alphas);
+    } else {
+        k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r, r, 0, scalar_alpha, d_row_alphas);
+    }
     SC_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -595,19 +656,32 @@ void launch_dsv41_sidecar_moe_lora_add(
     const float* d_row_alphas,
     cudaStream_t stream,
     bool mask_head3_all,
-    uint32_t mask_head3_row_bits
+    uint32_t mask_head3_row_bits,
+    bool b_transposed,
+    int head_begin,
+    int head_end
 ) {
     const int Rtot = K * r_per_head;
     if (M <= 0 || H <= 0 || K <= 0 || K > Dsv41SidecarSlot::kMaxMoeK || Rtot <= 0 || Rtot > Dsv41SidecarSlot::kMaxRank) return;
     if (d_row_alphas == nullptr && scalar_alpha <= 0.0f) return;
+    const int hb = std::max(0, head_begin);
+    const int he = (head_end < 0 || head_end > K) ? K : head_end;
+    if (hb >= he) return;
+    const int r_off = hb * r_per_head;
+    const int r_sl  = (he - hb) * r_per_head;
     k_dsv41_sidecar_moe_gate<<<dim3(1, M), 256, 0, stream>>>(
         d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, 1.0f / fmaxf(tau, 1e-4f),
         mask_head3_all, mask_head3_row_bits);
-    k_dsv41_sidecar_lora_down<<<dim3(Rtot, M), 256, 0, stream>>>(
-        d_x_f16, d_A_f16, d_mid_f32, M, H, Rtot, combined_scale, scalar_alpha, d_row_alphas, true,
+    k_dsv41_sidecar_lora_down<<<dim3(r_sl, M), 256, 0, stream>>>(
+        d_x_f16, d_A_f16, d_mid_f32, M, H, r_sl, r_off, combined_scale, scalar_alpha, d_row_alphas, true,
         d_gate_f32, K, r_per_head);
-    k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
-        d_mid_f32, d_B_f16, d_y_f32, M, H, Rtot, scalar_alpha, d_row_alphas);
+    if (b_transposed && (H & 1) == 0) {
+        k_dsv41_sidecar_lora_up_T<<<dim3(((H >> 1) + 255) / 256, M), 256, 0, stream>>>(
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r_sl, r_off, scalar_alpha, d_row_alphas);
+    } else {
+        k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
+            d_mid_f32, d_B_f16, d_y_f32, M, H, Rtot, r_sl, r_off, scalar_alpha, d_row_alphas);
+    }
     SC_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -635,24 +709,31 @@ void apply_dsv41_sidecar_ffn(
     bool core_mask_head3_all,
     uint32_t core_mask_head3_row_bits
 ) {
+    static const bool shard_moe4 = !(std::getenv("NEFON_DSV41_SIDECAR_SHARD") && std::getenv("NEFON_DSV41_SIDECAR_SHARD")[0] == '0');
     if (const auto* cl = core.layer_dev(rank, li)) {
         if (cl->ffn_A && cl->ffn_B && cl->ffn_r > 0) {
             launch_dsv41_sidecar_lora_add(
                 d_x_f16, cl->ffn_A, cl->ffn_B, core.mid_scratch(rank), d_y_f32,
-                M, H, cl->ffn_r, tp_inv * cl->ffn_scale, 1.0f, nullptr, false, stream);
+                M, H, cl->ffn_r, tp_inv * cl->ffn_scale, 1.0f, nullptr, false, stream, true);
         }
         if (cl->mlp_A && cl->mlp_B && cl->mlp_r > 0) {
             launch_dsv41_sidecar_lora_add(
                 d_x_f16, cl->mlp_A, cl->mlp_B, core.mid_scratch(rank), d_y_f32,
-                M, H, cl->mlp_r, tp_inv * cl->mlp_scale, 1.0f, nullptr, true, stream);
+                M, H, cl->mlp_r, tp_inv * cl->mlp_scale, 1.0f, nullptr, true, stream, true);
         }
         if (cl->moe_W && cl->moe_A && cl->moe_B && cl->moe_K > 0 && cl->moe_r_per_head > 0) {
+            // Lossless TP4 head sharding: when K==4 on 4 ranks right before AllReduce (tp_inv==0.25),
+            // each rank computes only head `rank` with scale=1.0 -> AllReduce sums all 4 heads identically
+            // while cutting sidecar compute & DRAM traffic by 4x on every rank!
+            const bool do_shard = shard_moe4 && (core.num_ranks == 4) && (cl->moe_K == 4) &&
+                                  (rank >= 0 && rank < 4) && (std::fabs(tp_inv - 0.25f) < 1e-5f);
             launch_dsv41_sidecar_moe_lora_add(
                 d_x_f16, cl->moe_W, cl->moe_b, cl->moe_A, cl->moe_B,
                 core.gate_scratch(rank), core.mid_scratch(rank), d_y_f32,
                 M, H, cl->moe_K, cl->moe_r_per_head, cl->moe_tau,
-                tp_inv * cl->moe_scale, 1.0f, nullptr, stream,
-                core_mask_head3_all, core_mask_head3_row_bits);
+                (do_shard ? 1.0f : tp_inv) * cl->moe_scale, 1.0f, nullptr, stream,
+                core_mask_head3_all, core_mask_head3_row_bits, true,
+                do_shard ? rank : 0, do_shard ? (rank + 1) : cl->moe_K);
         }
     }
     if ((d_row_alphas != nullptr || unbound_scalar_alpha > 0.0f)) {
@@ -660,19 +741,23 @@ void apply_dsv41_sidecar_ffn(
             if (ul->ffn_A && ul->ffn_B && ul->ffn_r > 0) {
                 launch_dsv41_sidecar_lora_add(
                     d_x_f16, ul->ffn_A, ul->ffn_B, unbound.mid_scratch(rank), d_y_f32,
-                    M, H, ul->ffn_r, tp_inv * ul->ffn_scale, unbound_scalar_alpha, d_row_alphas, false, stream);
+                    M, H, ul->ffn_r, tp_inv * ul->ffn_scale, unbound_scalar_alpha, d_row_alphas, false, stream, true);
             }
             if (ul->mlp_A && ul->mlp_B && ul->mlp_r > 0) {
                 launch_dsv41_sidecar_lora_add(
                     d_x_f16, ul->mlp_A, ul->mlp_B, unbound.mid_scratch(rank), d_y_f32,
-                    M, H, ul->mlp_r, tp_inv * ul->mlp_scale, unbound_scalar_alpha, d_row_alphas, true, stream);
+                    M, H, ul->mlp_r, tp_inv * ul->mlp_scale, unbound_scalar_alpha, d_row_alphas, true, stream, true);
             }
             if (ul->moe_W && ul->moe_A && ul->moe_B && ul->moe_K > 0 && ul->moe_r_per_head > 0) {
+                const bool do_shard = shard_moe4 && (unbound.num_ranks == 4) && (ul->moe_K == 4) &&
+                                      (rank >= 0 && rank < 4) && (std::fabs(tp_inv - 0.25f) < 1e-5f);
                 launch_dsv41_sidecar_moe_lora_add(
                     d_x_f16, ul->moe_W, ul->moe_b, ul->moe_A, ul->moe_B,
                     unbound.gate_scratch(rank), unbound.mid_scratch(rank), d_y_f32,
                     M, H, ul->moe_K, ul->moe_r_per_head, ul->moe_tau,
-                    tp_inv * ul->moe_scale, unbound_scalar_alpha, d_row_alphas, stream);
+                    (do_shard ? 1.0f : tp_inv) * ul->moe_scale, unbound_scalar_alpha, d_row_alphas, stream,
+                    false, 0u, true,
+                    do_shard ? rank : 0, do_shard ? (rank + 1) : ul->moe_K);
             }
         }
     }

@@ -186,6 +186,12 @@ public:
     // Advance by raw UTF-8 bytes (tests / prefill of a forced prefix).
     bool accept_text(std::string_view bytes);
 
+    // Non-mutating speculative draft preview: validates the longest grammar-legal
+    // prefix of `drafts[0..K-1]` (capped by `max_valid_k`), fills `(valid_k + 1)`
+    // consecutive allowed-token masks into `out_masks_flat` (stride = `mask_words()`),
+    // and restores the exact pre-preview automaton state before returning `valid_k`.
+    int preview_draft_prefix(const int32_t* drafts, int K, uint32_t* out_masks_flat, int max_valid_k);
+
     bool finished() const;     // a stop token was accepted
     bool failed() const;       // a violation was observed
     bool can_finish() const;   // EOS is allowed in the current state

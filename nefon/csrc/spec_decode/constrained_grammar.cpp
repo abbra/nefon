@@ -2098,6 +2098,38 @@ bool ConstrainedGrammar::accept_token(int64_t id) {
     return accept_text(bytes);
 }
 
+int ConstrainedGrammar::preview_draft_prefix(
+    const int32_t* drafts, int K, uint32_t* out_masks_flat, int max_valid_k
+) {
+    if (!out_masks_flat || impl_->words <= 0) return 0;
+    const State saved_state = impl_->state;
+    const bool saved_fin = impl_->finished;
+    const bool saved_fail = impl_->failed;
+
+    const int mw = impl_->words;
+    const int vocab_sz = impl_->vocab->vocab_size;
+    const int lim = std::max(0, std::min(K, max_valid_k));
+    int valid_k = 0;
+
+    for (int i = 0; i <= lim; ++i) {
+        uint32_t* cur_mask = out_masks_flat + static_cast<size_t>(i) * mw;
+        fill_mask(cur_mask);
+        if (i == lim || !drafts || impl_->finished || impl_->failed) break;
+        const int32_t tk = drafts[i];
+        if (tk < 0 || tk >= vocab_sz) break;
+        if (tk == impl_->vocab->eos_token || (impl_->vocab->flags[static_cast<size_t>(tk)] & kTokSpecial) != 0) break;
+        if (((cur_mask[tk >> 5] >> (tk & 31)) & 1u) == 0u) break;
+        if (!accept_token(tk)) break;
+        if (impl_->failed || impl_->finished) break;
+        valid_k = i + 1;
+    }
+
+    impl_->state = saved_state;
+    impl_->finished = saved_fin;
+    impl_->failed = saved_fail;
+    return valid_k;
+}
+
 int32_t ConstrainedGrammar::try_get_forced_token(int64_t& out_token) {
     const uint32_t* words = mask();
     return forced_token_from_mask(*impl_->vocab, words, out_token);

@@ -802,6 +802,27 @@ int main() {
         check(g->accept_token(q_id), "ok_key: closing quote accepted");
         check(g->accept_text(":true}"), "ok_key: ':true}' accepted");
         check(g->can_finish(), "ok_key: schema complete");
+
+        // Speculative draft preview: returns exact valid prefix + per-position masks without mutating state
+        auto g_spec = hf::ConstrainedGrammar::json_object(okv.index);
+        const int32_t lb_id   = okv.index->token_lookup.at("{");
+        const int32_t col_id  = okv.index->token_lookup.at(":");
+        const int32_t five_id = okv.index->token_lookup.at("5");
+        const int32_t rb_id   = okv.index->token_lookup.at("}");
+        const int32_t name_id = okv.index->token_lookup.at("name");
+        const int32_t drafts[] = {lb_id, q_id, name_id, q_id, col_id, rb_id}; // rb_id invalid where value expected!
+        const int mw = g_spec->mask_words();
+        std::vector<uint32_t> masks(static_cast<size_t>(7 * mw), 0u);
+        const int vk = g_spec->preview_draft_prefix(drafts, 6, masks.data(), 6);
+        check(vk == 5, "preview_draft_prefix stops cleanly before invalid '}' after ':'");
+        check(!g_spec->failed() && !g_spec->finished(), "preview_draft_prefix leaves live grammar state untouched");
+        check(mask_allows(*g_spec, masks.data() + 0 * mw, lb_id), "preview mask[0] allows '{'");
+        check(mask_allows(*g_spec, masks.data() + 5 * mw, five_id) && !mask_allows(*g_spec, masks.data() + 5 * mw, rb_id),
+              "preview mask[5] allows '5' and blocks '}'");
+        // Live grammar must still accept from root '{' identically!
+        check(g_spec->accept_token(lb_id), "live grammar accepts '{' after preview");
+        check(g_spec->accept_text("\"name\":5}"), "live grammar completes after preview");
+        check(g_spec->can_finish(), "live grammar can finish after preview");
     }
 
     std::printf("== poly constrained grammar: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
