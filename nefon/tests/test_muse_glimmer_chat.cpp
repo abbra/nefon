@@ -22,6 +22,11 @@ int main() {
         assert(p.find("Be concise.") != std::string::npos);
         assert(p.find("<|start|>user<|message|>Hello < |world|><|eot|>") != std::string::npos);
         assert(p.ends_with("<|start|>assistant"));
+        assert(format_muse_glimmer_chat_prompt(msgs, nlohmann::json(), "none", true).find("Reasoning strength: 0.") != std::string::npos);
+        assert(format_muse_glimmer_chat_prompt(msgs, nlohmann::json(), "NONE", true).find("Reasoning strength: 0.") != std::string::npos);
+        assert(format_muse_glimmer_chat_prompt(msgs, nlohmann::json(), "off", true).find("Reasoning strength: 0.") != std::string::npos);
+        assert(format_muse_glimmer_chat_prompt(msgs, nlohmann::json(), "low", true).find("Reasoning strength: 8.") != std::string::npos);
+        assert(format_muse_glimmer_chat_prompt(msgs, nlohmann::json(), "xhigh", true).find("Reasoning strength: 512.") != std::string::npos);
     }
 
     // 2. Tool definitions + tool_calls + tool output formatting

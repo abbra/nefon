@@ -4086,6 +4086,14 @@ void MuseGlimmerEngine::forward_layer_impl(
                 gu_ok = ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                     d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_);
+                if (!gu_ok) {
+                    gu_ok = ggml_q::launch_ggml_q4k_pair_q8_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                        d_ffn_gate_, d_ffn_up_, M, FF, H, stream_);
+                    if (gu_ok) {
+                        launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, M, FF, stream_);
+                    }
+                }
             }
             if (gu_ok) {
                 if (do_prof) cudaEventRecord(ev4, stream_);
