@@ -20,7 +20,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#34](https://github.com/catonooka/nefon/issues/34) | **P1** | DONE (`v0.7.18`, [PR #128](https://github.com/catonooka/nefon/pull/128)) | `experiment`, `speculative-decoding`, `performance` | perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification |
 | [#35](https://github.com/catonooka/nefon/issues/35) | **P2** | DONE (`v0.7.15`, [PR #125](https://github.com/catonooka/nefon/pull/125)) | `enhancement`, `serving`, `performance` | feat(serving): Add Copy-on-Write GDN state and refcounted paged QSA KV to continuous micro-batching (`B=2..8`) |
 | [#36](https://github.com/catonooka/nefon/issues/36) | **P1** | DONE (`PR #76`) | `enhancement`, `tool-calling`, `serving` | feat(serving): Integrate zero-overhead CPU-async FSM constrained decoding for JSON Schema and tool calls |
-| [#37](https://github.com/catonooka/nefon/issues/37) | **P2** | PARTIAL in `v0.4.13` | `enhancement`, `offload`, `compatibility` | feat(offload): Support cold-expert CPU offloading for 16 GB GPUs and `config.json`-driven EXL3 model loading |
+| [#37](https://github.com/catonooka/nefon/issues/37) | **P2** | DONE (`v0.7.19`, [PR #129](https://github.com/catonooka/nefon/pull/129)) | `enhancement`, `offload`, `compatibility` | feat(offload): Support cold-expert CPU offloading for 16 GB GPUs and `config.json`-driven EXL3 model loading |
 | [#38](https://github.com/catonooka/nefon/issues/38) | **P1** | DONE (`PR #114`) | `benchmark`, `ci`, `documentation` | bench(quality): Publish unified automated quality and latency matrix (`KLD, Perplexity, RULER, LongCodeBench`) |
 
 ## 1. PHOTON Prefill & Long-Context Fidelity
@@ -76,7 +76,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 - [x] **[#36](https://github.com/catonooka/nefon/issues/36) — [P1] feat(serving): Integrate zero-overhead CPU-async FSM constrained decoding for JSON Schema and tool calls** *(DONE via PR #76)*
   - **Labels:** `P1`, `enhancement`, `tool-calling`, `serving`
   - **Target:** Guarantee **100% strict JSON Schema conformance** on complex tool calls and structured outputs (`temperature=0.0` and `0.7`) with **0 ms** measurable decode latency overhead (`< 0.05 ms` delta).
-- [ ] **[#37](https://github.com/catonooka/nefon/issues/37) — [P2] feat(offload): Support cold-expert CPU offloading for 16 GB GPUs and `config.json`-driven EXL3 model loading** *(PARTIAL in `v0.4.13`)*
+- [x] **[#37](https://github.com/catonooka/nefon/issues/37) — [P2] feat(offload): Support cold-expert CPU offloading for 16 GB GPUs and `config.json`-driven EXL3 model loading** *(DONE in `v0.7.19`, [PR #129](https://github.com/catonooka/nefon/pull/129))*
   - **Labels:** `P2`, `enhancement`, `offload`, `compatibility`
   - **Target:** Run `Qwen4-35B-A3B` EXL3 4bpw smoothly within a **16 GB VRAM** budget (e.g., RTX 4060 Ti 16 GB / RTX 4080 / RX 7800 XT) and dynamically load compatible `config.json` variants without recompilation.
 - [x] **[#38](https://github.com/catonooka/nefon/issues/38) — [P1] bench(quality): Publish unified automated quality and latency matrix (`KLD, Perplexity, RULER, LongCodeBench`)** *(DONE via PR #114)*
