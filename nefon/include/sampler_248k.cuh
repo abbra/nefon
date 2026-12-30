@@ -16,6 +16,7 @@ struct SamplingParams {
 struct SpeculativeAcceptResult {
     int num_accepted_drafts = 0; // a in [0..K]
     int num_emitted = 1;         // a + 1 in [1..K+1]
+    bool skipped_to_m1 = false;  // true when confidence-gated fast-skip ran M=1 instead of verify
     int64_t emitted_tokens[16] = {};
 };
 

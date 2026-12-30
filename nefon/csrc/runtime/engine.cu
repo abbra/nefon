@@ -7701,6 +7701,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
             SpeculativeAcceptResult res{};
             res.num_accepted_drafts = 0;
             res.num_emitted = 1;
+            res.skipped_to_m1 = true;
             res.emitted_tokens[0] = tok;
             gaad_lite_truncate_emitted(res, stop_token);
             if (tv1) {
