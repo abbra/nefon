@@ -539,7 +539,8 @@ void kvarn_quantize_tiles_kernel(
     size_t dst_tile_stride,            // bytes between consecutive tile slots
     size_t dst_head_stride,            // bytes between consecutive kv heads in a tile
     int tile_dst_base,                  // first destination tile index
-    bool use_pp_scale = true)                  // Octave projection-preserving row scale
+    bool use_pp_scale = true,           // Octave projection-preserving row scale
+    const int32_t* __restrict__ d_page_table = nullptr) // optional [max_pages] physical 256-tok page map
 {
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     static_assert(K_BITS == 4, "K_BITS must be 4");
@@ -557,8 +558,12 @@ void kvarn_quantize_tiles_kernel(
     const int lane     = tid & 31;
 
     float* rot = rot_scratch + static_cast<size_t>(cta_id) * G * D;
+    const int log_tile = tile_dst_base + tile_rel;
+    const int phys_tile = d_page_table
+        ? ((__ldg(d_page_table + (log_tile >> 1)) << 1) | (log_tile & 1))
+        : log_tile;
     uint8_t* tile_out = dst_tiles
-        + static_cast<size_t>(tile_dst_base + tile_rel) * dst_tile_stride
+        + static_cast<size_t>(phys_tile) * dst_tile_stride
         + static_cast<size_t>(hk) * dst_head_stride;
 
     const InT* k_tile_in = k_src + static_cast<size_t>(tile_rel * G) * src_tok_stride

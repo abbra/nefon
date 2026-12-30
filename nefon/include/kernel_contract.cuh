@@ -100,6 +100,12 @@ struct QsaPagedKvCache {
     int32_t*  d_lazy_max_blk     = nullptr; // [1] active compressed block upper bound (0 when inactive!)
     int       max_blocks         = 0;
 
+    // Issue #32: Opt-in Attention-Matching Spill Compaction telemetry & bias-aware scoring
+    // (allocated ONLY when --prefix-spill-compact is active -> 0 bytes / 0 overhead when OFF!).
+    uint32_t* d_blk_sel_hits     = nullptr; // [max_blocks] cumulative QSA Top-512 selection count per 4-tok block
+    half*     tok_attn_bias      = nullptr; // [10][max_tokens][2] FP16 per-token log-mass logit bias (+beta / -1e4 mask)
+    bool      has_compacted_bias = false;   // true iff at least one promoted compacted chunk wrote non-zero tok_attn_bias
+
     int num_pages = 0;
     int max_tokens = 0;
     int seq_len = 0;            // committed token count currently in KV cache
@@ -116,13 +122,14 @@ struct QsaPagedKvCache {
     half* v_kvarn_tail    = nullptr; // [kvarn_max_slots][10][256][2][256] rotated FP16 256-slot tail ring
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
-    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF, int num_batch_slots = 1);
+    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF,
+                                   int num_batch_slots = 1, bool enable_spill_compact = false);
     int idx_reuse_num_blks = 0;            // host telemetry (device cnt is authoritative)
     int idx_reuse_base_pos = -1;           // logical past_len at snapshot (-1 = none)
     int32_t* idx_reuse_top_blks = nullptr; // [QSA_IDX_TOPK_BLOCKS] selected block snapshot (MTP only)
     int32_t* idx_reuse_cnt = nullptr;      // [1] snapshot selection count (MTP only)
 
-    void reset() { seq_len = 0; ring_wrapped_flag = 0; idx_reuse_base_pos = -1; idx_reuse_num_blks = 0; }
+    void reset() { seq_len = 0; ring_wrapped_flag = 0; idx_reuse_base_pos = -1; idx_reuse_num_blks = 0; has_compacted_bias = false; }
 
     // Optional windowed sliding sink+ring mode (MTP drafter KV cache only; default off).
     // Logical position -> physical slot mapping is identity while logical_pos < max_tokens,
@@ -649,7 +656,9 @@ void launch_qsa_kvarn_write_and_flush(
     const int32_t* d_batch_kv_base = nullptr,
     int slot_kv_cap = 0,
     size_t slot_sink_stride = 0,
-    size_t slot_tail_stride = 0
+    size_t slot_tail_stride = 0,
+    const int32_t* const* d_batch_page_table_ptrs = nullptr,
+    const int32_t* d_prefill_page_table = nullptr
 );
 
 // Host-callable Split-KV QSA KVarN attention (used by parity tests; no cross-TU __global__ launch).
@@ -704,10 +713,12 @@ void launch_qsa_lora_o_add(
 
 struct QsaBatchDesc {
     const int32_t* d_past_len = nullptr;     // [M] logical pos before this token
-    const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (multiple of 256)
+    const int32_t* d_kv_base  = nullptr;     // [M] physical token base = slot * slot_kv_cap (fallback when page tables unused)
     half* const*   d_idx_raw_ptrs = nullptr; // [M] per-request base ptrs to [10][4][128] FP16
     int            slot_kv_cap = 0;          // per-slot token capacity (multiple of 256)
     const int32_t* d_slot_ids = nullptr;     // [M] batch slot index 0..max_batch_slots-1 (for KVarN sink/tail)
+    const int32_t* const* d_page_table_ptrs = nullptr; // [M] optional ptr to [max_pages] physical 256-tok page IDs (Issue #35 CoW)
+    int            max_pages = 0;            // entries per slot page table (max logical tokens = max_pages * 256)
 };
 
 void launch_qsa_forward(
@@ -732,8 +743,32 @@ void launch_qsa_forward(
     half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
     int hoist_wht_override = -1,                  // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
     int kv_slot_id = 0,                           // optional slot index 0..max_batch_slots-1 for single-slot prefill KVarN sink/tail
-    int idx_reuse_mode = 0                        // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
+    int idx_reuse_mode = 0,                       // MTP Step-0 indexer reuse: 0 normal, 1 snapshot step-0, 2 reuse+patch
+    const int32_t* d_prefill_page_table = nullptr // optional [max_pages] physical 256-tok page map for CoW prefill_slot
 );
+
+// Copy leading `n_tokens` (1..256) of physical page `src_page` into `dst_page` across all 10 QSA layers
+// (INT8 K/V + scales + FP16/INT8 indexer pool, or KVarN 128-tok tiles) for CoW partial tail page privatization.
+void launch_qsa_copy_kv_page_partial(
+    QsaPagedKvCache& kv,
+    int dst_page,
+    int src_page,
+    int n_tokens,
+    cudaStream_t stream
+);
+
+// Copy per-slot KVarN sink [10, 128, 2, 256] and tail [10, 256, 2, 256] FP16 buffers from parent to child slot.
+void launch_qsa_copy_kvarn_slot_buffers(
+    QsaPagedKvCache& kv,
+    int dst_slot,
+    int src_slot,
+    cudaStream_t stream
+);
+
+// Issue #35 GPU parity test hook (defined in csrc/attention/qsa_paged_int8.cu):
+// Verifies paged-table QSA KV store, indexer pool update, batch indexer scoring, dense/sparse
+// batch attention, and partial-page CoW copy against contiguous single-stream reference.
+int test_qsa_paged_cow_gpu_parity();
 
 // ---------------------------------------------------------------------------
 // NEFON_QSA_IDX_INT8 test hooks (defined in csrc/attention/qsa_paged_int8.cu).
@@ -795,8 +830,16 @@ void launch_commit_qsa_indexer_state(
     cudaStream_t stream
 );
 
-// Temporary Milestone 2 Built-In MTP Drafter Helpers (unloaded in Milestone 3 for DFly2)
-void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens);
+// Built-in / Sidecar EXL3 MTP Drafter Helpers (Issue #33)
+bool mtp_catchup_enabled();
+kvarn::KVarNMode mtp_kvarn_env_mode();
+int test_mtp_ring_catchup_gpu_parity();
+
+// Issue #32 GPU parity helper: verifies QSA selection-frequency hit counter (`d_blk_sel_hits`)
+// and bias-aware QSA decode/prefill attention (`tok_attn_bias` +beta & masked duplicate slots).
+int test_attn_match_qsa_bias_gpu_parity();
+void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens,
+                       kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF);
 void launch_mtp_single_step(
     const float* d_in_streams,
     int64_t token_id,
@@ -871,5 +914,23 @@ void launch_qsa_select_top512_blocks_spinor(
     int vram_blocks,
     cudaStream_t stream
 );
+
+// Issue #34: Optional Unique Routed-Expert Fan-Out Telemetry for MoE Verify (`M = 1..16`).
+// Disabled by default (`NEFON_MOE_FANOUT_TELEMETRY=0`) for zero runtime overhead; when enabled,
+// tracks exact unique active routed experts per verify width M across all MoE layers.
+struct MoeVerifyFanoutStats {
+    static constexpr int MAX_M = 16;
+    bool enabled = false;
+    uint64_t calls[MAX_M + 1] = {};
+    uint64_t unique_experts_sum[MAX_M + 1] = {};
+    uint64_t total_calls = 0;
+    uint64_t total_unique_experts = 0;
+};
+
+bool moe_verify_fanout_telemetry_enabled();
+void set_moe_verify_fanout_telemetry(bool enabled);
+void reset_moe_verify_fanout_stats();
+MoeVerifyFanoutStats get_moe_verify_fanout_stats();
+void record_moe_verify_fanout_from_counts(const int32_t* d_expert_counts, int M, cudaStream_t stream);
 
 } // namespace hf

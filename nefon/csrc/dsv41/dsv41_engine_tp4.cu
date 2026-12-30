@@ -3080,7 +3080,8 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
     std::vector<int32_t>& out_toks,
     const int32_t* slot_sup_tok, const float* slot_sup_bias,
-    const uint32_t* const* slot_grammar_mask, const int* slot_forced_cnt
+    const uint32_t* const* slot_grammar_mask, const int* slot_forced_cnt,
+    const int* slot_grammar_stride
 ) {
     out_toks.assign(M_rows, -1);
     if (M_rows <= 0 || B <= 0 || M_rows > 32) return;
@@ -3107,11 +3108,12 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     }
 
     constexpr int kCap = 256;
+    // Place per-row metadata BEFORE `cands[32 * kCap]` so D2H copies only active `M_rows` rows (~8-12 KB instead of 66 KB)!
     struct RankScratch32 {
-        Tp4LogitCand cands[32 * kCap];
         int32_t cnt[32];
         float rmax[32];
         int32_t rarg[32];
+        Tp4LogitCand cands[32 * kCap];
         float delta[32];
         int32_t sup_tok[32];
         float sup_bias[32];
@@ -3130,11 +3132,17 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         }
     }
 
+    static const bool grammar_gpu_fast = !(std::getenv("NEFON_DSV41_GRAMMAR_GPU_FAST") && std::getenv("NEFON_DSV41_GRAMMAR_GPU_FAST")[0] == '0');
     const auto& cfg = weights_.config();
     const int vocab = cfg.vocab_size;
     float h_delta[32] = {};
+    bool need_cands = false;
     for (int b = 0; b < B; ++b) {
-        const float dval = (slot_temp[b] <= 1e-6f) ? 0.0f : std::max(18.0f * slot_temp[b], 12.0f);
+        const bool has_gm = (slot_grammar_mask && slot_grammar_mask[b] != nullptr);
+        const float dval = (slot_temp[b] > 1e-6f)
+            ? std::max(18.0f * slot_temp[b], 12.0f)
+            : ((has_gm && grammar_gpu_fast) ? 12.0f : 0.0f);
+        if (dval > 0.0f) need_cands = true;
         for (int lt = 0; lt < slot_len[b]; ++lt) h_delta[slot_off[b] + lt] = dval;
     }
     int32_t h_sup_tok[32];
@@ -3154,6 +3162,9 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         std::memcpy(h_pin32[r]->sup_bias, h_sup_bias, static_cast<size_t>(M_rows) * sizeof(float));
     }
 
+    const size_t copy_bytes = need_cands
+        ? (offsetof(RankScratch32, cands) + static_cast<size_t>(M_rows) * kCap * sizeof(Tp4LogitCand))
+        : offsetof(RankScratch32, cands);
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
@@ -3171,7 +3182,6 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         k_tp4_row_max_and_filter_v2<<<M_rows, 256, 0, s>>>(
             gb.d_logits_local, M_rows, lv, vo, d_scr32[r]->delta, kCap,
             d_scr32[r]->cands, d_scr32[r]->cnt, d_scr32[r]->rmax, d_scr32[r]->rarg);
-        const size_t copy_bytes = offsetof(RankScratch32, delta);
         HF_CUDA_CHECK(cudaMemcpyAsync(h_pin32[r], d_scr32[r], copy_bytes, cudaMemcpyDeviceToHost, s));
         HF_CUDA_CHECK(cudaStreamSynchronize(s));
     });
@@ -3206,6 +3216,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         const int len = slot_len[b];
         const int32_t* dr = slot_drafts ? slot_drafts[b] : nullptr;
         const uint32_t* gmask = slot_grammar_mask ? slot_grammar_mask[b] : nullptr;
+        const int gstride = (gmask && slot_grammar_stride) ? std::max(0, slot_grammar_stride[b]) : 0;
         const int fcnt = (gmask && slot_forced_cnt) ? std::max(0, slot_forced_cnt[b]) : 0;
         uint64_t dummy_rng = 0x9e3779b97f4a7c15ULL;
         uint64_t& rng = slot_rng[b] ? *slot_rng[b] : dummy_rng;
@@ -3216,9 +3227,98 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
                 out_toks[m] = dr[lt];
                 continue;
             }
+            const uint32_t* row_gm = gmask ? ((gstride > 0) ? (gmask + static_cast<size_t>(lt) * gstride) : gmask) : nullptr;
             int32_t chosen = 0;
-            if (gmask) {
-                chosen = sample_fallback_row(m, temp, top_p, eff_k, min_p, rng, gmask);
+            if (row_gm) {
+                auto gm_ok = [row_gm, vocab](int32_t gid) noexcept {
+                    return gid >= 0 && gid < vocab && (((row_gm[gid >> 5] >> (gid & 31)) & 1u) != 0u);
+                };
+                bool solved_fast = false;
+                if (grammar_gpu_fast) {
+                    float gmax = -1e30f;
+                    int32_t best_id = 0x7FFFFFFF;
+                    for (int r = 0; r < 4; ++r) {
+                        const float rv = h_pin32[r]->rmax[m];
+                        const int32_t ri = h_pin32[r]->rarg[m];
+                        if (rv > gmax || (rv == gmax && ri < best_id)) { gmax = rv; best_id = ri; }
+                    }
+                    if (temp <= 1e-6f) {
+                        if (gm_ok(best_id)) {
+                            chosen = best_id;
+                            solved_fast = true;
+                        } else {
+                            // Scan GPU top-256 candidates within gmax - delta: guaranteed exact global masked argmax if non-empty & no overflow!
+                            const float gthresh = gmax - h_delta[m];
+                            bool ovf = false;
+                            float bv = -1e30f;
+                            int32_t bi = -1;
+                            for (int r = 0; r < 4; ++r) {
+                                if (h_pin32[r]->rmax[m] < gthresh) continue;
+                                if (h_pin32[r]->cnt[m] > kCap) { ovf = true; break; }
+                                const int nc = h_pin32[r]->cnt[m];
+                                const Tp4LogitCand* src = h_pin32[r]->cands + static_cast<size_t>(m) * kCap;
+                                for (int i = 0; i < nc; ++i) {
+                                    if (src[i].val >= gthresh && gm_ok(src[i].gid)) {
+                                        if (bi < 0 || src[i].val > bv || (src[i].val == bv && src[i].gid < bi)) {
+                                            bv = src[i].val; bi = src[i].gid;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!ovf && bi >= 0) { chosen = bi; solved_fast = true; }
+                        }
+                    } else if (eff_k <= 128) {
+                        const float gthresh = gmax - h_delta[m];
+                        bool ovf = false;
+                        merged.clear();
+                        for (int r = 0; r < 4; ++r) {
+                            if (h_pin32[r]->rmax[m] < gthresh) continue;
+                            if (h_pin32[r]->cnt[m] > kCap) { ovf = true; break; }
+                            const int nc = h_pin32[r]->cnt[m];
+                            const Tp4LogitCand* src = h_pin32[r]->cands + static_cast<size_t>(m) * kCap;
+                            for (int i = 0; i < nc; ++i) {
+                                if (src[i].val >= gthresh && gm_ok(src[i].gid)) merged.push_back(src[i]);
+                            }
+                        }
+                        if (!ovf && !merged.empty()) {
+                            const int keep_k = std::min(eff_k, static_cast<int>(merged.size()));
+                            std::partial_sort(merged.begin(), merged.begin() + keep_k, merged.end(),
+                                              [](const Tp4LogitCand& a, const Tp4LogitCand& c) {
+                                                  return (a.val != c.val) ? (a.val > c.val) : (a.gid < c.gid);
+                                              });
+                            const float m_max = merged[0].val;
+                            // Exact iff all allowed tokens within 18*T of m_max were captured (m_max - 18*T >= gthresh)
+                            if (m_max - 18.0f * temp >= gthresh - 1e-3f) {
+                                const float inv_t = 1.0f / temp;
+                                double probs[128];
+                                double sum = 0.0;
+                                for (int i = 0; i < keep_k; ++i) {
+                                    probs[i] = std::exp(static_cast<double>(merged[i].val - m_max) * inv_t);
+                                    sum += probs[i];
+                                }
+                                double cum = 0.0;
+                                int keep = keep_k;
+                                for (int i = 0; i < keep_k; ++i) {
+                                    probs[i] /= sum;
+                                    cum += probs[i];
+                                    if (cum >= top_p) { keep = i + 1; break; }
+                                }
+                                rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                                const double u = static_cast<double>((rng >> 11) & ((1ULL << 53) - 1)) / static_cast<double>(1ULL << 53);
+                                double rv = u * cum;
+                                chosen = merged[0].gid;
+                                for (int i = 0; i < keep; ++i) {
+                                    rv -= probs[i];
+                                    if (rv <= 0.0) { chosen = merged[i].gid; break; }
+                                }
+                                solved_fast = true;
+                            }
+                        }
+                    }
+                }
+                if (!solved_fast) {
+                    chosen = sample_fallback_row(m, temp, top_p, eff_k, min_p, rng, row_gm);
+                }
             } else if (temp <= 1e-6f) {
                 float best_v = -1e30f;
                 int32_t best_id = 0x7FFFFFFF;
@@ -3710,8 +3810,6 @@ void Dsv41Engine::dspark_draft_tp4(
                 b.o_attn, /*ring_mode=*/false, /*bidir_end=*/n_ring + T, s);
 
             launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, true,
-                                Dsv41QuantMode::NONE, nullptr, s);
-            launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * og_r, 4096, 0, nullptr, 0, 1, 1, false,
                                 Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
 
             const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
@@ -3763,18 +3861,16 @@ void Dsv41Engine::dspark_draft_tp4(
         } else {
             emit_ds_head();
         }
-    });
 
-    // GPU-resident single-pass Markov head chain (i = 0..T-1) across sharded vocab: 1 host sync instead of T!
-    const int mr = cfg.dspark_markov_rank;
-    run_tp4_parallel([&](int r) {
-        auto& b = gb_[r];
-        auto s = ws_[r].compute_stream;
-        const auto& m2 = weights_.tp_mtp_layer(r, 2);
+        // GPU-resident single-pass Markov head chain (i = 0..T-1) inside the SAME run_tp4_parallel (0 extra host sync!).
+        // Fused 64-CTA vectorized uint4 dot+add+argmax when mr==128 (opt-out NEFON_DSV41_FUSED_MARKOV=0).
+        const int mr = cfg.dspark_markov_rank;
         const int lv = Dsv41Weights::tp_vocab_size(r);
         const int vo = Dsv41Weights::tp_vocab_offset(r);
+        static const bool fused_markov = !(std::getenv("NEFON_DSV41_FUSED_MARKOV") && std::getenv("NEFON_DSV41_FUSED_MARKOV")[0] == '0');
+        const bool use_fused_mk = fused_markov && (mr == 128);
         const float alpha = 1.0f, beta = 0.0f;
-        HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
+        if (!use_fused_mk) HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
         for (int i = 0; i < T; ++i) {
             const int32_t* d_prev = (i > 0) ? (b.d_argmax_gid + i - 1) : nullptr;
             k_tp4_gather_bf16_row_to_f16<<<1, mr, 0, s>>>(m2.markov_w1, d_prev, prev_tok, b.d_ds_m1_f16, mr);
@@ -3783,16 +3879,23 @@ void Dsv41Engine::dspark_draft_tp4(
                     b.y_f32 + static_cast<size_t>(i) * H, m2.markov_w1, m2.confidence_proj,
                     d_prev, prev_tok, H, mr, b.d_ds_conf + i);
             }
-            HF_CUBLAS_CHECK(cublasGemmEx(
-                ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                lv, 1, mr, &alpha,
-                m2.markov_w2, CUDA_R_16F, mr,
-                b.d_ds_m1_f16, CUDA_R_16F, mr,
-                &beta, b.d_ds_m_logits, CUDA_R_32F, lv,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(
-                b.d_ds_logits + static_cast<size_t>(i) * lv, b.d_ds_m_logits, lv);
-            tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + i, nullptr, s);
+            if (use_fused_mk) {
+                tp4_comm_.argmax_markov_sharded_f32(
+                    r, m2.markov_w2, b.d_ds_m1_f16,
+                    b.d_ds_logits + static_cast<size_t>(i) * lv,
+                    lv, vo, mr, b.d_ds_m_logits, b.d_argmax_gid + i, nullptr, s);
+            } else {
+                HF_CUBLAS_CHECK(cublasGemmEx(
+                    ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    lv, 1, mr, &alpha,
+                    m2.markov_w2, CUDA_R_16F, mr,
+                    b.d_ds_m1_f16, CUDA_R_16F, mr,
+                    &beta, b.d_ds_m_logits, CUDA_R_32F, lv,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(
+                    b.d_ds_logits + static_cast<size_t>(i) * lv, b.d_ds_m_logits, lv);
+                tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + i, nullptr, s);
+            }
         }
         if (r == 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_tok_pin_, b.d_argmax_gid, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
@@ -3904,8 +4007,6 @@ void Dsv41Engine::dspark_draft_tree_tp4(
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                 b.o_attn, /*ring_mode=*/false, /*bidir_end=*/n_ring + T, s);
             launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, true,
-                                Dsv41QuantMode::NONE, nullptr, s);
-            launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * og_r, 4096, 0, nullptr, 0, 1, 1, false,
                                 Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
 
             const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
@@ -4949,6 +5050,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     const int32_t* slot_drafts[kMaxBatchSlots] = {};
     const uint32_t* slot_grammar_mask[kMaxBatchSlots] = {};
     int slot_forced_cnt[kMaxBatchSlots] = {};
+    int slot_grammar_stride[kMaxBatchSlots] = {};
     int32_t packed_toks[32] = {};
     int M_tot = 0;
     bool any_spec = false;
@@ -4979,6 +5081,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         slot_drafts[b] = (K_b > 0) ? inputs[b].drafts.data() : nullptr;
         slot_grammar_mask[b] = inputs[b].grammar_mask;
         slot_forced_cnt[b] = std::min(K_b, std::max(0, inputs[b].forced_accept_count));
+        slot_grammar_stride[b] = inputs[b].grammar_mask_stride;
 
         const float ub_b = slot_unbound_alpha_[slots_arr[b]];
         if (ub_b > 0.0f) any_unbound_dec = true;
@@ -5202,11 +5305,13 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     // cold-expert PCIe DMA and set their bit in `step_dirty_mask` if an uncached expert is hit.
     // Verification ONLY advances into a node whose `step_dm` bit is 0 across ALL 4 ranks!
     int ep_val_d = 999;
-    if (B == 1 && M_tot >= 3 && inputs[0].grammar_mask == nullptr && weights_.host_expert_count() > 0) {
-        static const int ghost_rag = []() {
+    if (B == 1 && M_tot >= 3 && (inputs[0].grammar_mask == nullptr || inputs[0].grammar_mask_stride > 0) &&
+        weights_.host_expert_count() > 0) {
+        static const int ghost_rag_env = []() {
             const char* e = std::getenv("NEFON_DSV41_GHOST_COLD");
             return (e && e[0] == '1') ? 1 : 0;
         }();
+        const int ghost_rag = (ghost_cold_mode_ >= 0) ? ghost_cold_mode_ : ghost_rag_env;
         if (ghost_rag != 0) {
             static const double ghost_surv = []() {
                 if (const char* e = std::getenv("NEFON_DSV41_GHOST_SURV"); e && e[0] != '\0')
@@ -5669,7 +5774,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     std::vector<int32_t> sampled;
     compute_head_sample_ragged_tp4(
         M_tot, B, slot_off, slot_len, slot_temp, slot_top_p, slot_top_k, slot_min_p, slot_rng, slot_drafts, sampled,
-        slot_sup_tok, slot_sup_bias, slot_grammar_mask, slot_forced_cnt);
+        slot_sup_tok, slot_sup_bias, slot_grammar_mask, slot_forced_cnt, slot_grammar_stride);
 
     // 8. Per-slot lossless verification + Ghost-Cold dirty certification + determine keep_n[b] = 1 + accepted[b]
     uint32_t step_dm = 0u;

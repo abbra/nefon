@@ -12,6 +12,7 @@
 
 #include "hyperfold_config.hpp"
 #include "evict_planner.hpp"
+#include "cow_page_pool.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "in_graph_moe_cache.cuh"
@@ -126,6 +127,11 @@ public:
     const EngineRuntimeConfig& config() const { return cfg_; }
     void set_next_pinned_exact_ranges(std::vector<std::pair<int, int>> ranges) {
         next_pinned_exact_ranges_ = std::move(ranges);
+    }
+    // Optional per-8-token-group structural compression floors ({1, 4, 8}) from CPU pre-classifier
+    // for Issue #24 dynamic 1:1 / 4:1 / 8:1 entropy-gated PHOTON. Cleared automatically after prefill.
+    void set_next_photon_structural_ratios(std::vector<uint8_t> ratios) {
+        next_photon_structural_ratios_ = std::move(ratios);
     }
 
     // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
@@ -359,8 +365,35 @@ public:
     static constexpr int MAX_BATCH_SLOTS = 8;
     int max_batch_slots() const { return max_batch_slots_; }
     int slot_kv_cap() const { return slot_kv_cap_; }
+    bool cow_paged_kv_enabled() const { return cow_enabled_; }
+    bool can_solo_spec_slot0() const {
+        return !cow_enabled_ || (cow_pool_.is_solo_slot0() && cow_pool_.is_slot_contiguous_from_zero(0));
+    }
+    int cow_used_pages() const { return cow_pool_.used_pages(); }
+    int cow_shared_pages() const { return cow_pool_.shared_pages(); }
+    int cow_free_pages() const { return cow_pool_.free_pages(); }
     int slot_seq_len(int slot) const;
     void reset_slot(int slot);
+    // Release CoW KV pages owned by `slot` (safe to call when a batch job finishes;
+    // preserves solo slot-0 contiguous state for in-place session resume).
+    void release_slot_pages(int slot);
+    // Instant Copy-on-Write fork: branches `child_slot` from `parent_slot` at `parent_slot`'s
+    // current `seq_len` by refcounting shared 256-token KV pages (0 bytes copied for full pages),
+    // privatizing any partial tail page (<256 tokens), and D2D-copying the GDN+conv+PLE state (<0.2 ms).
+    // Returns shared token count (>0) on success, or 0 if CoW fork could not be performed.
+    int fork_slot_cow(int parent_slot, int child_slot);
+    // Staggered shared-prefix CoW fork: shares `parent_slot`'s already-resident physical KV pages
+    // [0 .. shared_len) (2048-aligned) ZERO-COPY and restores ONLY the recurrent GDN+conv+PLE
+    // imprint from PrefixRingCache (zero KV H2D DMA, zero duplicate prefix VRAM!).
+    int fork_slot_cow_from_ring_prefix(
+        int parent_slot,
+        int child_slot,
+        const int64_t* tokens,
+        int shared_len,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& out_cur_hash
+    );
     const float* prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits = true);
     int prefill_slot_with_prefix_cache(
         int slot,
@@ -559,14 +592,23 @@ private:
         half*         gdn_conv_ptrs[MAX_BATCH_SLOTS];
         half*         ple_conv_ptrs[MAX_BATCH_SLOTS];
         half*         idx_raw_ptrs[MAX_BATCH_SLOTS];
+        const int32_t* page_table_ptrs[MAX_BATCH_SLOTS];
     };
     int                max_batch_slots_ = 1;
     int                slot_kv_cap_     = 0;
+    bool               cow_enabled_     = false;
+    int                cow_max_pages_   = 0;
+    int32_t*           d_slot_page_tables_ = nullptr; // [MAX_BATCH_SLOTS][cow_max_pages_] static arena
+    CowPagePool        cow_pool_;
     BatchSlotState     extra_slots_[MAX_BATCH_SLOTS - 1] = {};
     BatchDecodePacket* h_batch_pkt_     = nullptr;
     BatchDecodePacket* d_batch_pkt_     = nullptr;
     cudaEvent_t        ev_batch_dma_    = nullptr;
     cudaGraphExec_t    graph_batch_exec_[MAX_BATCH_SLOTS + 1][2] = {}; // [B][is_sparse]
+
+    void sync_slot_page_table_to_gpu(int slot);
+    void sync_slot0_if_solo();
+    void apply_cow_copies(const std::vector<CowPageCopyOp>& copies);
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
@@ -644,6 +686,7 @@ private:
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
     std::vector<std::pair<int, int>> next_pinned_exact_ranges_; // atomic exact ranges (e.g. tool schemas)
+    std::vector<uint8_t> next_photon_structural_ratios_;        // Issue #24 per-8-tok structural floors ({1,4,8})
     // LazyPHOTON memory of the live session: a turn resumed in place after a PHOTON prompt
     // reuses the compressed KV as it is, so the range, the exact tiles and the front anchor
     // survive the request (see remember_session_refinement / resume_session).

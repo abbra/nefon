@@ -1,6 +1,7 @@
 #include "dsv41_tp4_comm.cuh"
 #include "dsv41_weights.cuh"
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstring>
 #include <thread>
 #include "arena_allocator.cuh"
@@ -424,6 +425,56 @@ int main() {
             cudaFree(d_lin[r]); cudaFree(d_lout[r]); cudaFree(d_lbf[r]);
         }
         std::printf("[PASS] AVX2 allreduce_large_host_f32 BF16 bit-exact parity (T=%d, %zu elems)\n", TL, NL);
+
+        // Fused 64-CTA DSpark Markov-dot + logit-add + TP4 sharded argmax parity & latency test
+        {
+            const int MR = 128;
+            half* d_w2[4] = {}; half* d_m1[4] = {}; float* d_scr[4] = {};
+            std::vector<half> h_m1(MR);
+            for (int k = 0; k < MR; ++k) h_m1[k] = __float2half_rn(0.15f * std::cos(0.17f * k + 0.3f));
+            double best_ref_v = -1e30;
+            int32_t best_ref_g = -1;
+            for (int r = 0; r < 4; ++r) {
+                std::vector<half> h_w2(static_cast<size_t>(lv) * MR);
+                std::vector<float> h_bl(lv);
+                for (int v = 0; v < lv; ++v) {
+                    const int gid = r * lv + v;
+                    h_bl[v] = std::sin(0.0031f * gid) * 2.0f;
+                    double dot = 0.0;
+                    for (int k = 0; k < MR; ++k) {
+                        const half wv = __float2half_rn(0.04f * std::sin(0.013f * (gid % 997) + 0.11f * k));
+                        h_w2[static_cast<size_t>(v) * MR + k] = wv;
+                        dot += static_cast<double>(__half2float(wv)) * static_cast<double>(__half2float(h_m1[k]));
+                    }
+                    if (gid == 77123) { h_bl[v] += 5.0f; } // crisp unambiguous winner
+                    const double tot = static_cast<double>(h_bl[v]) + dot;
+                    if (tot > best_ref_v || (tot == best_ref_v && gid < best_ref_g)) { best_ref_v = tot; best_ref_g = gid; }
+                }
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaMalloc(&d_w2[r], h_w2.size() * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_m1[r], h_m1.size() * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_scr[r], 256 * sizeof(float)));
+                HF_CUDA_CHECK(cudaMemcpy(d_w2[r], h_w2.data(), h_w2.size() * sizeof(half), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(d_m1[r], h_m1.data(), h_m1.size() * sizeof(half), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(d_logits[r], h_bl.data(), h_bl.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                comm.argmax_markov_sharded_f32(r, d_w2[r], d_m1[r], d_logits[r], lv, r * lv, MR, d_scr[r], d_gid[r], nullptr, streams[r]);
+            }
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaStreamSynchronize(streams[r]));
+                int32_t got_g = -1;
+                HF_CUDA_CHECK(cudaMemcpy(&got_g, d_gid[r], sizeof(int32_t), cudaMemcpyDeviceToHost));
+                if (got_g != best_ref_g) {
+                    std::fprintf(stderr, "[FAIL] argmax_markov_sharded_f32 r=%d got=%d exp=%d\n", r, got_g, best_ref_g);
+                    return 1;
+                }
+                cudaFree(d_w2[r]); cudaFree(d_m1[r]); cudaFree(d_scr[r]);
+            }
+            std::printf("[PASS] TP4 Fused 64-CTA argmax_markov_sharded_f32 exact parity (winner=%d)\n", best_ref_g);
+        }
     }
 
     for (int r = 0; r < 4; ++r) {

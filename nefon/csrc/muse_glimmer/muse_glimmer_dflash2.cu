@@ -2365,6 +2365,13 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 d_x_, lw.attn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
             mg_df2_bf16_linear_m16_wmma_gfx11_kernel<<<DYN / 16, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(lw.attn_conv_proj.ptr), d_x_bf16_, d_dyn_, total_B, DYN, H);
+#elif !defined(__HIP_PLATFORM_AMD__)
+        } else if (lw.attn_conv_proj.type == 30 && total_B <= 16 && (DYN & 15) == 0 && (H & 127) == 0 &&
+                   std::getenv("NEFON_DF2_NO_WMMA_CONV") == nullptr) {
+            mg_df2_rmsnorm_f32_bf16_kernel<<<total_B, 256, 0, stream>>>(
+                d_x_, lw.attn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
+            ggml_q::launch_ggml_linear_bf16_in(lw.attn_conv_proj.type, lw.attn_conv_proj.ptr, d_x_bf16_, d_dyn_,
+                                               total_B, DYN, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, total_B, H, rms_eps_, stream);
@@ -2545,6 +2552,13 @@ void MuseGlimmerDFlash2::run_draft_layers(
                 d_x_, lw.ffn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
             mg_df2_bf16_linear_m16_wmma_gfx11_kernel<<<DYN / 16, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(lw.ffn_conv_proj.ptr), d_x_bf16_, d_dyn_, total_B, DYN, H);
+#elif !defined(__HIP_PLATFORM_AMD__)
+        } else if (lw.ffn_conv_proj.type == 30 && total_B <= 16 && (DYN & 15) == 0 && (H & 127) == 0 &&
+                   std::getenv("NEFON_DF2_NO_WMMA_CONV") == nullptr) {
+            mg_df2_rmsnorm_f32_bf16_kernel<<<total_B, 256, 0, stream>>>(
+                d_x_, lw.ffn_norm, d_x_norm_, d_x_bf16_, total_B, H, rms_eps_);
+            ggml_q::launch_ggml_linear_bf16_in(lw.ffn_conv_proj.type, lw.ffn_conv_proj.ptr, d_x_bf16_, d_dyn_,
+                                               total_B, DYN, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, total_B, H, rms_eps_, stream);
@@ -2561,6 +2575,7 @@ void MuseGlimmerDFlash2::run_draft_layers(
             const bool gu_x128 = allow_x128 && gu_t16_ok && gu_unif;
             mg_df2_conv_pre_i8_kernel<<<total_B, 256, 0, stream>>>(
                 d_x_norm_, d_dyn_, lw.ffn_conv_base, d_x_i8_, d_x_scale_, d_x_sum_, total_B, H, conv_group_, K_per_slot, gu_x128);
+            bool ffn_down_done = false;
             if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
                 bool gus_ok = false;
                 if (total_B <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
@@ -2576,15 +2591,44 @@ void MuseGlimmerDFlash2::run_draft_layers(
                     launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, stream);
                 }
             } else {
-                ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(lw.ffn_gate.ptr, lw.ffn_up.ptr,
-                                                          d_x_i8_, d_x_scale_, d_x_sum_,
-                                                          d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, H, stream);
+                bool gus_ok = ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
+                    lw.ffn_gate.ptr, lw.ffn_up.ptr,
+                    d_x_i8_, d_x_scale_, d_x_sum_,
+                    d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, H, stream);
+                if (!gus_ok) {
+                    const bool pair_ok = ggml_q::launch_ggml_q4k_pair_q8_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr,
+                        d_x_i8_, d_x_scale_, d_x_sum_,
+                        d_ffn_gate_, d_ffn_up_, total_B, FF, H, stream);
+                    if (pair_ok) {
+                        launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, total_B, FF, stream);
+                    } else {
+                        mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
+                        ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
+                                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                        ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_conv_, d_ffn_up_, total_B, FF, H,
+                                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                        launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
+                        ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
+                                                   d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                        ffn_down_done = true;
+                    }
+                }
             }
-            if (lw.ffn_down.is_q4k_t16) {
-                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
-                                                         d_res_, total_B, H, FF, stream, lw.ffn_down.is_q4k_t16_kmaj, lw.ffn_down.is_q4k_uniform);
-            } else {
-                ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, total_B, H, FF, stream);
+            if (!ffn_down_done) {
+                if (lw.ffn_down.is_q4k_t16) {
+                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
+                                                             d_res_, total_B, H, FF, stream, lw.ffn_down.is_q4k_t16_kmaj, lw.ffn_down.is_q4k_uniform);
+                } else if (!ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, total_B, H, FF, stream)) {
+                    mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
+                    ggml_q::launch_ggml_linear(lw.ffn_gate.type, lw.ffn_gate.ptr, d_conv_, d_ffn_gate_, total_B, FF, H,
+                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                    ggml_q::launch_ggml_linear(lw.ffn_up.type, lw.ffn_up.ptr, d_conv_, d_ffn_up_, total_B, FF, H,
+                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                    launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(total_B) * size_t(FF), stream);
+                    ggml_q::launch_ggml_linear(lw.ffn_down.type, lw.ffn_down.ptr, d_ffn_gate_, d_res_, total_B, H, FF,
+                                               d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+                }
             }
         } else if (total_B >= 9 && total_B <= 16 && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && (H & 63) == 0) {
             mg_df2_conv_pre_kernel<<<total_B, 256, 0, stream>>>(d_x_norm_, d_dyn_, lw.ffn_conv_base, d_conv_, total_B, H, conv_group_, K_per_slot);
@@ -2722,6 +2766,11 @@ void MuseGlimmerDFlash2::run_draft_layers(
             ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(n_pred) * size_t(H), stream);
             mg_df2_bf16_linear_m16_wmma_gfx11_kernel<<<selector_dim_ / 16, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(w_sel_hidden_.ptr), d_x_bf16_, d_sel_feat_, n_pred, selector_dim_, H);
+#elif !defined(__HIP_PLATFORM_AMD__)
+        } else if (w_sel_hidden_.type == 30u && n_pred <= 16 && (selector_dim_ & 15) == 0 && (H & 127) == 0) {
+            ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(n_pred) * size_t(H), stream);
+            ggml_q::launch_ggml_linear_bf16_in(w_sel_hidden_.type, w_sel_hidden_.ptr, d_x_bf16_, d_sel_feat_,
+                                               n_pred, selector_dim_, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
 #endif
         } else {
             ggml_q::launch_ggml_linear(w_sel_hidden_.type, w_sel_hidden_.ptr, d_x_norm_, d_sel_feat_,

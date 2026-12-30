@@ -4962,13 +4962,25 @@ void launch_dsv41_moe_dev_drain_cold(
                 k_dsv41_gather_rows<<<dim3((H + 255) / 256, mc), 256, 0, stream>>>(
                     d_x_f16, ws.d_moe_rows + off0, mc, H, ws.moe_x_exp);
             }
-            Exl3GroupOp g13;
-            g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
-            g13.trellis[0] = w1.trellis; g13.suh[0] = w1.suh; g13.svh[0] = w1.svh; g13.x[0] = xm; g13.y_f32[0] = ws.moe_gate;
-            g13.trellis[1] = w3.trellis; g13.suh[1] = w3.suh; g13.svh[1] = w3.svh; g13.x[1] = xm; g13.y_f32[1] = ws.moe_up;
-            launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
-            k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
-                ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+            static const bool cold_fused_swiglu = !(std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU") && std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU")[0] == '0');
+            if (cold_fused_swiglu && mc <= 8 && (inter & 127) == 0 && (H & 127) == 0 &&
+                w1.bits == w3.bits && (b1 == 3 || b1 == 4 || b1 == 5 || b1 == 6)) {
+                Exl3MultiProj6 mp{};
+                mp.count = 2;
+                mp.w[0] = &w1; mp.y_f32[0] = ws.moe_gate;
+                mp.w[1] = &w3; mp.y_f32[1] = ws.moe_up;
+                mp.fuse_silu_mul_out = ws.moe_inter_h;
+                mp.fuse_silu_clamp   = swiglu_limit;
+                launch_exl3_multi_linear_kbit(xm, ws.exl3_scratch, mp, mc, b1, stream);
+            } else {
+                Exl3GroupOp g13;
+                g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
+                g13.trellis[0] = w1.trellis; g13.suh[0] = w1.suh; g13.svh[0] = w1.svh; g13.x[0] = xm; g13.y_f32[0] = ws.moe_gate;
+                g13.trellis[1] = w3.trellis; g13.suh[1] = w3.suh; g13.svh[1] = w3.svh; g13.x[1] = xm; g13.y_f32[1] = ws.moe_up;
+                launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
+                k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
+                    ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+            }
             launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             if (mc == 1) {
                 k_dsv41_scatter_weighted_add_m1<<<(H + 255) / 256, 256, 0, stream>>>(
@@ -5150,13 +5162,25 @@ void launch_dsv41_moe_forward_dev(
                     d_x_f16, ws.d_moe_rows + off0, mc, H, ws.moe_x_exp);
                 xm = ws.moe_x_exp;
             }
-            Exl3GroupOp g13;
-            g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
-            g13.trellis[0] = w1.trellis; g13.suh[0] = w1.suh; g13.svh[0] = w1.svh; g13.x[0] = xm; g13.y_f32[0] = ws.moe_gate;
-            g13.trellis[1] = w3.trellis; g13.suh[1] = w3.suh; g13.svh[1] = w3.svh; g13.x[1] = xm; g13.y_f32[1] = ws.moe_up;
-            launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
-            k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
-                ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+            static const bool cold_fused_swiglu = !(std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU") && std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU")[0] == '0');
+            if (cold_fused_swiglu && mc <= 8 && (inter & 127) == 0 && (H & 127) == 0 &&
+                w1.bits == w3.bits && (b1 == 3 || b1 == 4 || b1 == 5 || b1 == 6)) {
+                Exl3MultiProj6 mp{};
+                mp.count = 2;
+                mp.w[0] = &w1; mp.y_f32[0] = ws.moe_gate;
+                mp.w[1] = &w3; mp.y_f32[1] = ws.moe_up;
+                mp.fuse_silu_mul_out = ws.moe_inter_h;
+                mp.fuse_silu_clamp   = swiglu_limit;
+                launch_exl3_multi_linear_kbit(xm, ws.exl3_scratch, mp, mc, b1, stream);
+            } else {
+                Exl3GroupOp g13;
+                g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
+                g13.trellis[0] = w1.trellis; g13.suh[0] = w1.suh; g13.svh[0] = w1.svh; g13.x[0] = xm; g13.y_f32[0] = ws.moe_gate;
+                g13.trellis[1] = w3.trellis; g13.suh[1] = w3.suh; g13.svh[1] = w3.svh; g13.x[1] = xm; g13.y_f32[1] = ws.moe_up;
+                launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
+                k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
+                    ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+            }
             launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             if (mc == 1) {
                 k_dsv41_scatter_weighted_add_m1<<<(H + 255) / 256, 256, 0, stream>>>(

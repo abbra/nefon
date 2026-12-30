@@ -430,7 +430,8 @@ std::string PrefixDiskSpill::gdn_path(Hash128 root_h, int pos) const {
 
 bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
                            size_t kv_payload_bytes, size_t state_payload_bytes,
-                           uint32_t kv_layout_tag, uint64_t model_fp, bool scan_siblings) {
+                           uint32_t kv_layout_tag, uint64_t model_fp, bool scan_siblings,
+                           bool allow_variable_kv) {
     release();
     if (dir.empty() || max_bytes < (kv_payload_bytes + state_payload_bytes) * 2) {
         return false;
@@ -505,6 +506,7 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
 
     dir_ = dir;
     scan_siblings_ = scan_siblings;
+    allow_variable_kv_ = allow_variable_kv;
     max_bytes_ = max_bytes;
     kv_payload_bytes_ = kv_payload_bytes;
     state_payload_bytes_ = state_payload_bytes;
@@ -656,8 +658,11 @@ void PrefixDiskSpill::scan_existing() {
             bytes += fsz;
             continue;
         }
-        const bool ok = hdr.payload_bytes == kv_payload_bytes_ &&
-                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + kv_payload_bytes_;
+        const bool size_match = allow_variable_kv_
+            ? (hdr.payload_bytes > 0 && hdr.payload_bytes <= kv_payload_bytes_)
+            : (hdr.payload_bytes == kv_payload_bytes_);
+        const bool ok = size_match &&
+                        static_cast<uint64_t>(st.st_size) == sizeof(hdr) + hdr.payload_bytes;
         ::close(fd);
         if (!ok) {
             (void)unlink_spill_file(p);
@@ -837,7 +842,10 @@ void PrefixDiskSpill::remove_foreign_file_locked(const std::string& path) {
 
 bool PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
                                  const void* payload, size_t payload_bytes) {
-    if (!enabled() || !payload || payload_bytes != kv_payload_bytes_) return false;
+    const bool valid_sz = allow_variable_kv_
+        ? (payload_bytes > 0 && payload_bytes <= kv_payload_bytes_)
+        : (payload_bytes == kv_payload_bytes_);
+    if (!enabled() || !payload || !valid_sz) return false;
     std::unique_lock<std::mutex> lk(mtx_);
     if (stop_) return false;
     // Update newest queued duplicate if not currently being written by writer_loop (index 0 when writer_busy_)
@@ -848,6 +856,7 @@ bool PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
             pw.kv_meta = meta;
             pw.kv_meta.last_epoch = ++epoch_;
             pw.kv_meta.file_bytes = sizeof(DiskKvHeader) + payload_bytes;
+            pw.payload.resize(payload_bytes);
             std::memcpy(pw.payload.data(), payload, payload_bytes);
             return true;
         }
@@ -1261,6 +1270,96 @@ bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_by
     }
     ::close(fd);
     if (!hdr_struct_ok || foreign_scope || !payload_ok) {
+        if (!foreign_scope) {
+            std::fprintf(stderr,
+                         "[PrefixSpill] Rejecting corrupted KV spill file %s (hdr_ok=%d payload_ok=%d)\n",
+                         path.c_str(), hdr_struct_ok ? 1 : 0, payload_ok ? 1 : 0);
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        (void)try_handle_bad_kv_locked(hash, path, read_gen, /*unlink_file=*/!foreign_scope);
+        return false;
+    }
+    if (out_meta) {
+        KvDiskMeta verified{};
+        verified.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
+        verified.prefix_tokens = hdr.prefix_tokens;
+        std::memcpy(verified.exact_mask, hdr.exact_mask, sizeof(verified.exact_mask));
+        verified.has_exact_mask = (hdr.flags & 1u) != 0;
+        verified.last_epoch = read_epoch;
+        verified.file_bytes = static_cast<uint64_t>(st.st_size);
+        *out_meta = verified;
+    }
+    l3_kv_hits_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool PrefixDiskSpill::read_kv_var(Hash128 hash, std::vector<uint8_t>& out_payload, KvDiskMeta* out_meta) {
+    if (!enabled()) return false;
+    uint64_t read_epoch = 0;
+    uint64_t read_gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+            if (!it->is_state && it->hash == hash) {
+                out_payload = it->payload;
+                if (out_meta) *out_meta = it->kv_meta;
+                l3_kv_hits_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        auto it = kv_index_.find(hash);
+        if (it == kv_index_.end()) return false;
+        it->second.last_epoch = ++epoch_;
+        read_epoch = it->second.last_epoch;
+        auto git = kv_gen_.find(hash);
+        read_gen = (git != kv_gen_.end()) ? git->second : 0;
+    }
+
+    const std::string path = kv_path(hash);
+    int fd = spill_open(path, O_RDONLY);
+    if (fd < 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!has_pending_locked(/*is_state=*/false, hash)) {
+            auto it = kv_index_.find(hash);
+            auto git = kv_gen_.find(hash);
+            const uint64_t cur_gen = (git != kv_gen_.end()) ? git->second : 0;
+            if (it != kv_index_.end() && cur_gen == read_gen) {
+                const uint64_t sz = it->second.file_bytes;
+                const uint64_t cur = total_bytes_.load(std::memory_order_relaxed);
+                total_bytes_.store(cur > sz ? cur - sz : 0, std::memory_order_relaxed);
+                kv_index_.erase(it);
+            }
+        }
+        return false;
+    }
+    struct stat st{};
+    const bool stat_ok = (::fstat(fd, &st) == 0);
+    DiskKvHeader hdr{};
+    const bool hdr_read = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
+    const bool size_valid = allow_variable_kv_
+        ? (hdr.payload_bytes > 0 && hdr.payload_bytes <= kv_payload_bytes_)
+        : (hdr.payload_bytes == kv_payload_bytes_);
+    const bool hdr_base_ok = stat_ok && hdr_read &&
+                             hdr.magic == KV_MAGIC &&
+                             hdr.version == FORMAT_VER &&
+                             hdr.hash_hi == hash.hi &&
+                             hdr.hash_lo == hash.lo &&
+                             size_valid;
+    const bool foreign_scope = hdr_base_ok &&
+                               ((((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) != kv_layout_tag_) ||
+                                (hdr.model_fp != model_fp_));
+    const bool size_ok = hdr_base_ok &&
+                         (static_cast<uint64_t>(st.st_size) == sizeof(DiskKvHeader) + hdr.payload_bytes);
+    const bool hdr_struct_ok = hdr_base_ok && size_ok;
+    bool payload_ok = false;
+    if (hdr_struct_ok && !foreign_scope) {
+        out_payload.resize(static_cast<size_t>(hdr.payload_bytes));
+        payload_ok = pread_all_fd(fd, out_payload.data(), out_payload.size(), static_cast<int64_t>(sizeof(DiskKvHeader))) &&
+                     compute_payload_checksum(out_payload.data(), out_payload.size()) == hdr.payload_checksum;
+    }
+    ::close(fd);
+    if (!hdr_struct_ok || foreign_scope || !payload_ok) {
+        out_payload.clear();
         if (!foreign_scope) {
             std::fprintf(stderr,
                          "[PrefixSpill] Rejecting corrupted KV spill file %s (hdr_ok=%d payload_ok=%d)\n",

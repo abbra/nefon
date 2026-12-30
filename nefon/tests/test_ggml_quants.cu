@@ -1965,6 +1965,326 @@ int main() {
         (void)cudaFree(dy_ref); (void)cudaFree(dy_ref2); (void)cudaFree(dy_t32);
     }
 
+    // Cross-platform Q4_K Q8-in parity suite (CUDA sm_80+ INT8 TC + dp4a fallback, and HIP GFX11 WMMA).
+    // Runs unconditionally (not gated on has_fused_moe_wmma()) across M=1..16, ragged N, split-K shapes,
+    // and NaN-poisoned outputs.
+    {
+        auto run_q4k_q8in_suite = [&](const char* mode_label) -> bool {
+            auto make_q4k = [](int N, int K, uint32_t seed) {
+                const size_t rb = size_t(K / 256) * 144ULL;
+                std::vector<uint8_t> buf(size_t(N) * rb);
+                std::mt19937 rng_w(seed);
+                for (size_t i = 0; i < buf.size(); ++i) buf[i] = uint8_t(rng_w() & 0xFFu);
+                for (int r = 0; r < N; ++r) {
+                    for (int sb = 0; sb < K / 256; ++sb) {
+                        uint8_t* blk = buf.data() + size_t(r) * rb + size_t(sb) * 144ULL;
+                        blk[0] = 0x00; blk[1] = 0x34; // d = 0.25
+                        blk[2] = 0x00; blk[3] = 0x30; // dmin = 0.125
+                    }
+                }
+                return buf;
+            };
+            auto make_q8_input = [](int M, int K, uint32_t seed,
+                                    std::vector<int8_t>& xi8, std::vector<float>& xs,
+                                    std::vector<float>& xsum, std::vector<float>& xf) {
+                const int ng = K >> 5;
+                xi8.resize(size_t(M) * size_t(K));
+                xs.resize(size_t(M) * size_t(ng));
+                xsum.resize(size_t(M) * size_t(ng));
+                xf.resize(size_t(M) * size_t(K));
+                std::mt19937 rng_x(seed);
+                for (int m = 0; m < M; ++m) {
+                    for (int g = 0; g < ng; ++g) {
+                        const float sc = 0.012f + 0.004f * float((m * 3 + g) % 5);
+                        int sum_q = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            const int8_t q = int8_t(int(rng_x() % 121) - 60);
+                            const size_t idx = size_t(m) * size_t(K) + size_t(g) * 32ULL + size_t(j);
+                            xi8[idx] = q;
+                            xf[idx] = float(q) * sc;
+                            sum_q += int(q);
+                        }
+                        xs[size_t(m) * size_t(ng) + size_t(g)] = sc;
+                        xsum[size_t(m) * size_t(ng) + size_t(g)] = float(sum_q) * sc;
+                    }
+                }
+            };
+            auto poison_f32 = [](float* dev_ptr, size_t n_elems) {
+                std::vector<uint32_t> qnan(n_elems, 0x7FC00000u);
+                HF_CUDA_CHECK(cudaMemcpy(dev_ptr, qnan.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice));
+            };
+
+            struct Case { int M; int N; int K; bool test_pair; bool test_silu; };
+            const Case cases[] = {
+                {1,  128,  512,  true,  true},
+                {3,  128,  512,  true,  true},
+                {8,  128,  512,  true,  true},
+                {13, 128,  512,  true,  true},
+                {16, 128,  512,  true,  true},
+                {13, 1000, 512,  true,  false}, // ragged N tail (not multiple of 32/64)
+                {13, 256,  4096, true,  true},  // split-K sk=8
+                {13, 2048, 4096, true,  false}, // split-K sk=4
+                {13, 5120, 4096, false, false}, // split-K sk=2 (n_ctas=80)
+                {13, 6656, 4096, false, false}, // Glimmer down/o shape (n_ctas=104)
+            };
+
+            double worst_rel = 0.0;
+            int ran_silu = 0;
+            for (const auto& c : cases) {
+                auto hw0 = make_q4k(c.N, c.K, 41000u + uint32_t(c.N) + uint32_t(c.M));
+                auto hw1 = c.test_pair ? make_q4k(c.N, c.K, 51000u + uint32_t(c.N) + uint32_t(c.M)) : std::vector<uint8_t>{};
+                std::vector<int8_t> hxi8;
+                std::vector<float> hxs, hxsum, hxf;
+                make_q8_input(c.M, c.K, 61000u + uint32_t(c.N) + uint32_t(c.M), hxi8, hxs, hxsum, hxf);
+
+                // Compute CPU reference for row 0 and last row (plus all rows when small)
+                const bool full_cpu_ref = (size_t(c.M) * size_t(c.N) * size_t(c.K) <= 4ULL * 1024ULL * 1024ULL);
+                std::vector<int> check_rows;
+                if (full_cpu_ref) {
+                    for (int m = 0; m < c.M; ++m) check_rows.push_back(m);
+                } else {
+                    check_rows.push_back(0);
+                    if (c.M > 1) check_rows.push_back(c.M - 1);
+                }
+                std::vector<std::vector<float>> ref0(check_rows.size()), ref1(check_rows.size());
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    const int m = check_rows[ri];
+                    ref0[ri].resize(size_t(c.N));
+                    gemv_cpu(uint32_t(GgmlType::Q4_K), hw0.data(), hxf.data() + size_t(m) * size_t(c.K), ref0[ri].data(), c.N, c.K);
+                    if (c.test_pair) {
+                        ref1[ri].resize(size_t(c.N));
+                        gemv_cpu(uint32_t(GgmlType::Q4_K), hw1.data(), hxf.data() + size_t(m) * size_t(c.K), ref1[ri].data(), c.N, c.K);
+                    }
+                }
+
+                void *dw0 = nullptr, *dw1 = nullptr;
+                int8_t *dxi8 = nullptr, *doi8 = nullptr;
+                float *dxs = nullptr, *dxsum = nullptr, *dy0 = nullptr, *dy1 = nullptr, *dos = nullptr, *dosum = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dw0, hw0.size()));
+                HF_CUDA_CHECK(cudaMemcpy(dw0, hw0.data(), hw0.size(), cudaMemcpyHostToDevice));
+                if (c.test_pair) {
+                    HF_CUDA_CHECK(cudaMalloc(&dw1, hw1.size()));
+                    HF_CUDA_CHECK(cudaMemcpy(dw1, hw1.data(), hw1.size(), cudaMemcpyHostToDevice));
+                }
+                HF_CUDA_CHECK(cudaMalloc(&dxi8, hxi8.size()));
+                HF_CUDA_CHECK(cudaMalloc(&dxs, hxs.size() * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dxsum, hxsum.size() * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dy0, size_t(c.M) * size_t(c.N) * sizeof(float)));
+                if (c.test_pair) HF_CUDA_CHECK(cudaMalloc(&dy1, size_t(c.M) * size_t(c.N) * sizeof(float)));
+                HF_CUDA_CHECK(cudaMemcpy(dxi8, hxi8.data(), hxi8.size(), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dxs, hxs.data(), hxs.size() * sizeof(float), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dxsum, hxsum.data(), hxsum.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                poison_f32(dy0, size_t(c.M) * size_t(c.N));
+                const bool ok_lin = launch_ggml_q4k_linear_q8_in(dw0, dxi8, dxs, dxsum, dy0, c.M, c.N, c.K, nullptr);
+                if (!ok_lin) {
+                    // Backend without Q4_K q8_in (e.g., non-WMMA AMD GPU): clean skip
+                    (void)cudaFree(dw0); (void)cudaFree(dw1); (void)cudaFree(dxi8);
+                    (void)cudaFree(dxs); (void)cudaFree(dxsum); (void)cudaFree(dy0); (void)cudaFree(dy1);
+                    std::printf("  [SKIP] Q4_K q8_in (%s): launcher unsupported on this backend\n", mode_label);
+                    return true;
+                }
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> hy0(size_t(c.M) * size_t(c.N)), hy1;
+                HF_CUDA_CHECK(cudaMemcpy(hy0.data(), dy0, hy0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < hy0.size(); ++i) {
+                    if (!std::isfinite(hy0[i])) {
+                        std::fprintf(stderr, "FAIL q4k_q8in (%s) non-finite linear out M=%d N=%d K=%d idx=%zu\n",
+                                     mode_label, c.M, c.N, c.K, i);
+                        return false;
+                    }
+                }
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    const int m = check_rows[ri];
+                    double err2 = 0.0, ref2 = 1e-12;
+                    for (int n = 0; n < c.N; ++n) {
+                        const double d = double(hy0[size_t(m) * size_t(c.N) + size_t(n)]) - double(ref0[ri][size_t(n)]);
+                        err2 += d * d;
+                        ref2 += double(ref0[ri][size_t(n)]) * double(ref0[ri][size_t(n)]);
+                    }
+                    const double rel = std::sqrt(err2 / ref2);
+                    worst_rel = std::max(worst_rel, rel);
+                    if (rel > 5e-4) {
+                        std::fprintf(stderr, "FAIL q4k_q8in (%s) linear M=%d N=%d K=%d m=%d rms_rel=%.3e\n",
+                                     mode_label, c.M, c.N, c.K, m, rel);
+                        return false;
+                    }
+                }
+
+                if (c.test_pair) {
+                    poison_f32(dy0, size_t(c.M) * size_t(c.N));
+                    poison_f32(dy1, size_t(c.M) * size_t(c.N));
+                    if (!launch_ggml_q4k_pair_q8_in(dw0, dw1, dxi8, dxs, dxsum, dy0, dy1, c.M, c.N, c.K, nullptr)) {
+                        std::fprintf(stderr, "FAIL q4k_q8in (%s) pair returned false M=%d N=%d K=%d\n",
+                                     mode_label, c.M, c.N, c.K);
+                        return false;
+                    }
+                    HF_CUDA_CHECK(cudaDeviceSynchronize());
+                    hy1.resize(size_t(c.M) * size_t(c.N));
+                    HF_CUDA_CHECK(cudaMemcpy(hy0.data(), dy0, hy0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(hy1.data(), dy1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (size_t i = 0; i < hy0.size(); ++i) {
+                        if (!std::isfinite(hy0[i]) || !std::isfinite(hy1[i])) {
+                            std::fprintf(stderr, "FAIL q4k_q8in (%s) non-finite pair out M=%d N=%d K=%d idx=%zu\n",
+                                         mode_label, c.M, c.N, c.K, i);
+                            return false;
+                        }
+                    }
+                    for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                        const int m = check_rows[ri];
+                        double e0 = 0.0, r0 = 1e-12, e1 = 0.0, r1 = 1e-12;
+                        for (int n = 0; n < c.N; ++n) {
+                            const double d0 = double(hy0[size_t(m) * size_t(c.N) + size_t(n)]) - double(ref0[ri][size_t(n)]);
+                            const double d1 = double(hy1[size_t(m) * size_t(c.N) + size_t(n)]) - double(ref1[ri][size_t(n)]);
+                            e0 += d0 * d0; r0 += double(ref0[ri][size_t(n)]) * double(ref0[ri][size_t(n)]);
+                            e1 += d1 * d1; r1 += double(ref1[ri][size_t(n)]) * double(ref1[ri][size_t(n)]);
+                        }
+                        const double rel = std::max(std::sqrt(e0 / r0), std::sqrt(e1 / r1));
+                        worst_rel = std::max(worst_rel, rel);
+                        if (rel > 5e-4) {
+                            std::fprintf(stderr, "FAIL q4k_q8in (%s) pair M=%d N=%d K=%d m=%d rms_rel=%.3e\n",
+                                         mode_label, c.M, c.N, c.K, m, rel);
+                            return false;
+                        }
+                    }
+                }
+
+                if (c.test_silu && (c.N & 31) == 0) {
+                    const size_t ng_out = size_t(c.N >> 5);
+                    HF_CUDA_CHECK(cudaMalloc(&doi8, size_t(c.M) * size_t(c.N)));
+                    HF_CUDA_CHECK(cudaMalloc(&dos, size_t(c.M) * ng_out * sizeof(float)));
+                    HF_CUDA_CHECK(cudaMalloc(&dosum, size_t(c.M) * ng_out * sizeof(float)));
+                    poison_f32(dos, size_t(c.M) * ng_out);
+                    poison_f32(dosum, size_t(c.M) * ng_out);
+                    if (launch_ggml_q4k_gate_up_silu_q8_in(dw0, dw1, dxi8, dxs, dxsum, doi8, dos, dosum, c.M, c.N, c.K, nullptr)) {
+                        ++ran_silu;
+                        HF_CUDA_CHECK(cudaDeviceSynchronize());
+                        std::vector<int8_t> hoi8(size_t(c.M) * size_t(c.N));
+                        std::vector<float> hos(size_t(c.M) * ng_out), hosum(size_t(c.M) * ng_out);
+                        HF_CUDA_CHECK(cudaMemcpy(hoi8.data(), doi8, hoi8.size(), cudaMemcpyDeviceToHost));
+                        HF_CUDA_CHECK(cudaMemcpy(hos.data(), dos, hos.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        HF_CUDA_CHECK(cudaMemcpy(hosum.data(), dosum, hosum.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                            const int m = check_rows[ri];
+                            for (int n = 0; n < c.N; ++n) {
+                                const float g = ref0[ri][size_t(n)];
+                                const float u = ref1[ri][size_t(n)];
+                                const float exp_s = (g / (1.0f + std::exp(-g))) * u;
+                                const float sc = hos[size_t(m) * ng_out + size_t(n >> 5)];
+                                const float got_s = float(hoi8[size_t(m) * size_t(c.N) + size_t(n)]) * sc;
+                                if (!std::isfinite(got_s) || std::fabs(got_s - exp_s) > 1.5f * sc + 0.02f * std::fabs(exp_s) + 1e-3f) {
+                                    std::fprintf(stderr, "FAIL q4k_q8in (%s) silu M=%d N=%d K=%d (%d,%d) got=%.4f exp=%.4f sc=%.4f\n",
+                                                 mode_label, c.M, c.N, c.K, m, n, got_s, exp_s, sc);
+                                    return false;
+                                }
+                            }
+                            for (size_t g = 0; g < ng_out; ++g) {
+                                int qsum = 0;
+                                for (int j = 0; j < 32; ++j) qsum += int(hoi8[size_t(m) * size_t(c.N) + g * 32ULL + size_t(j)]);
+                                const float exp_sum = float(qsum) * hos[size_t(m) * ng_out + g];
+                                const float got_sum = hosum[size_t(m) * ng_out + g];
+                                if (std::fabs(got_sum - exp_sum) > 1e-3f * (1.0f + std::fabs(exp_sum))) {
+                                    std::fprintf(stderr, "FAIL q4k_q8in (%s) silu xsum M=%d N=%d m=%d g=%zu got=%.4f exp=%.4f\n",
+                                                 mode_label, c.M, c.N, m, g, got_sum, exp_sum);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    (void)cudaFree(doi8); (void)cudaFree(dos); (void)cudaFree(dosum);
+                }
+                (void)cudaFree(dw0); (void)cudaFree(dw1); (void)cudaFree(dxi8);
+                (void)cudaFree(dxs); (void)cudaFree(dxsum); (void)cudaFree(dy0); (void)cudaFree(dy1);
+            }
+            std::printf("  [PASS] Q4_K q8_in cross-platform parity (%s): worst_rms_rel=%.2e, silu_cases=%d\n",
+                        mode_label, worst_rel, ran_silu);
+            return true;
+        };
+
+#if !defined(__HIP_PLATFORM_AMD__)
+        const char* prev_dp4a = std::getenv("NEFON_CUDA_DP4A_ONLY");
+        std::string saved_dp4a = prev_dp4a ? prev_dp4a : "";
+        unsetenv("NEFON_CUDA_DP4A_ONLY");
+        if (!run_q4k_q8in_suite("cuda-default")) return 1;
+        setenv("NEFON_CUDA_DP4A_ONLY", "1", 1);
+        if (!run_q4k_q8in_suite("cuda-dp4a")) return 1;
+        if (prev_dp4a) setenv("NEFON_CUDA_DP4A_ONLY", saved_dp4a.c_str(), 1);
+        else unsetenv("NEFON_CUDA_DP4A_ONLY");
+#else
+        if (!run_q4k_q8in_suite("hip-default")) return 1;
+#endif
+
+        // Cross-platform BF16 M<=16 linear_bf16_in parity (exercises CUDA sm_80+ m16n8k16 TC + split-K & HIP WMMA)
+        {
+            struct BfCase { int M; int N; int K; };
+            const BfCase bf_cases[] = {
+                {1,  128,  512},
+                {3,  128,  512},
+                {13, 128,  2048}, // split-K sk=4 on CUDA (n_ctas=8, n_kb=16)
+                {16, 1664, 4096}, // DFlash-2 conv_proj shape: split-K sk=2 on CUDA (n_ctas=104, n_kb=32)
+            };
+            double worst_bf = 0.0;
+            for (const auto& c : bf_cases) {
+                std::mt19937 rng_bf(71000u + uint32_t(c.M * 97 + c.N));
+                std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+                std::vector<__nv_bfloat16> hw(size_t(c.N) * size_t(c.K));
+                std::vector<__nv_bfloat16> hx(size_t(c.M) * size_t(c.K));
+                std::vector<float> hxf(size_t(c.M) * size_t(c.K));
+                for (auto& v : hw) v = __float2bfloat16(dist(rng_bf));
+                for (size_t i = 0; i < hx.size(); ++i) {
+                    hx[i] = __float2bfloat16(dist(rng_bf));
+                    hxf[i] = __bfloat162float(hx[i]);
+                }
+                std::vector<int> check_rows = {0};
+                if (c.M > 1) check_rows.push_back(c.M - 1);
+                std::vector<std::vector<float>> ref(check_rows.size());
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    ref[ri].resize(size_t(c.N));
+                    gemv_cpu(uint32_t(GgmlType::BF16), hw.data(), hxf.data() + size_t(check_rows[ri]) * size_t(c.K),
+                             ref[ri].data(), c.N, c.K);
+                }
+                __nv_bfloat16 *dw = nullptr, *dx = nullptr;
+                float* dy = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dw, hw.size() * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dy, size_t(c.M) * size_t(c.N) * sizeof(float)));
+                HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                std::vector<uint32_t> qnan(size_t(c.M) * size_t(c.N), 0x7FC00000u);
+                HF_CUDA_CHECK(cudaMemcpy(dy, qnan.data(), qnan.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                launch_ggml_linear_bf16_in(uint32_t(GgmlType::BF16), dw, dx, dy, c.M, c.N, c.K,
+                                           d_w_bf, size_t(N) * size_t(K), d_y_bf, cublas, nullptr);
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> hy(size_t(c.M) * size_t(c.N));
+                HF_CUDA_CHECK(cudaMemcpy(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < hy.size(); ++i) {
+                    if (!std::isfinite(hy[i])) {
+                        std::fprintf(stderr, "FAIL bf16_m16 non-finite M=%d N=%d K=%d idx=%zu\n", c.M, c.N, c.K, i);
+                        return 1;
+                    }
+                }
+                for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                    const int m = check_rows[ri];
+                    double e2 = 0.0, r2 = 1e-12;
+                    for (int n = 0; n < c.N; ++n) {
+                        const double d = double(hy[size_t(m) * size_t(c.N) + size_t(n)]) - double(ref[ri][size_t(n)]);
+                        e2 += d * d;
+                        r2 += double(ref[ri][size_t(n)]) * double(ref[ri][size_t(n)]);
+                    }
+                    const double rel = std::sqrt(e2 / r2);
+                    worst_bf = std::max(worst_bf, rel);
+                    if (rel > 5e-4) {
+                        std::fprintf(stderr, "FAIL bf16_m16 M=%d N=%d K=%d m=%d rms_rel=%.3e\n", c.M, c.N, c.K, m, rel);
+                        return 1;
+                    }
+                }
+                (void)cudaFree(dw); (void)cudaFree(dx); (void)cudaFree(dy);
+            }
+            std::printf("  [PASS] BF16 M<=16 linear_bf16_in parity (incl. conv_proj 1664x4096): worst_rms_rel=%.2e\n", worst_bf);
+        }
+    }
+
     cublasDestroy(cublas);
     (void)cudaFree(d_x); (void)cudaFree(d_y); (void)cudaFree(d_x_bf); (void)cudaFree(d_w_bf); (void)cudaFree(d_y_bf);
     std::printf("[test_ggml_quants] ALL 19 GGML TYPES + MoE M=1 PASSED!\n");

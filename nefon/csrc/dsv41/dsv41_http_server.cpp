@@ -942,6 +942,7 @@ struct Dsv41HttpServer::BatchJob {
     bool spec_inited = false;
     ConstrainedGrammar::Ptr grammar;
     std::vector<uint32_t> grammar_mask;
+    std::vector<uint32_t> grammar_masks_spec;
     bool is_stop(int32_t tok, int32_t eos_id) const {
         if (tok == eos_id) return true;
         for (int32_t st : params.stop_token_ids) if (tok == st) return true;
@@ -1635,6 +1636,7 @@ void Dsv41HttpServer::batch_loop() {
         Dsv41Engine::RaggedSpecSlotOut spec_out[Dsv41Engine::kMaxBatchSlots];
         bool used_suffix_b[Dsv41Engine::kMaxBatchSlots] = {};
         bool used_dsml_b[Dsv41Engine::kMaxBatchSlots] = {};
+        bool grammar_spec_b[Dsv41Engine::kMaxBatchSlots] = {};
         int forced_cnt_b[Dsv41Engine::kMaxBatchSlots] = {};
         int ds_indices[Dsv41Engine::kMaxBatchSlots] = {};
         int ds_slots[Dsv41Engine::kMaxBatchSlots] = {};
@@ -1688,13 +1690,17 @@ void Dsv41HttpServer::batch_loop() {
             in.tree_parents.clear();
             in.grammar_mask = nullptr;
             in.forced_accept_count = 0;
+            in.grammar_mask_stride = 0;
             in.stop_spec_at_tok = (job->grammar && !job->think_closed && think_end_tok >= 0) ? think_end_tok : -1;
 
             const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
             const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
             const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
 
-            // Active Constrained JSON grammar (GaaD-lite forced-token jump-forward + masked sampling)
+            // Active Constrained JSON grammar:
+            //   1. GaaD-lite forced-token jump-forward whenever deterministic tokens exist (`fcnt > 0`).
+            //   2. Otherwise, Grammar-Validated Speculative Decoding (opt-out NEFON_DSV41_GRAMMAR_SPEC=0):
+            //      draft via Suffix/DSpark and clip to the longest grammar-legal prefix with per-position masks!
             if (job->grammar && job->think_closed && !job->grammar->finished() && !job->grammar->failed()) {
                 const int g_cap = std::min(6, max_k_b);
                 int fcnt = 0;
@@ -1711,13 +1717,22 @@ void Dsv41HttpServer::batch_loop() {
                     ++fcnt;
                 }
                 if (job->grammar && !job->grammar->finished() && !job->grammar->failed()) {
-                    job->grammar->fill_mask(job->grammar_mask.data());
-                    in.grammar_mask = job->grammar_mask.data();
-                    in.forced_accept_count = fcnt;
-                    forced_cnt_b[b] = fcnt;
-                    budget_rem -= fcnt;
+                    static const bool grammar_spec_on = !(std::getenv("NEFON_DSV41_GRAMMAR_SPEC") && std::getenv("NEFON_DSV41_GRAMMAR_SPEC")[0] == '0');
+                    if (fcnt == 0 && grammar_spec_on && eng_dspark && job->params.use_dspark && max_k_b > 0) {
+                        grammar_spec_b[b] = true;
+                        // Fall through to Suffix/DSpark drafting below!
+                    } else {
+                        job->grammar->fill_mask(job->grammar_mask.data());
+                        in.grammar_mask = job->grammar_mask.data();
+                        in.grammar_mask_stride = 0;
+                        in.forced_accept_count = fcnt;
+                        forced_cnt_b[b] = fcnt;
+                        budget_rem -= fcnt;
+                        continue;
+                    }
+                } else {
+                    continue;
                 }
-                continue;
             }
             if (!eng_dspark || !job->params.use_dspark || max_k_b <= 0) continue;
 
@@ -1765,7 +1780,7 @@ void Dsv41HttpServer::batch_loop() {
         const bool use_dspark_tree = dspark_tree_enabled_.load(std::memory_order_relaxed);
         const int t_max_nodes = std::clamp(tree_max_nodes_.load(std::memory_order_relaxed), 3, 8);
         try {
-            if (B == 1 && n_ds == 1 && use_dspark_tree) {
+            if (B == 1 && n_ds == 1 && use_dspark_tree && !grammar_spec_b[ds_indices[0]]) {
                 const int b = ds_indices[0];
                 const int s = step_slots[b];
                 auto& job = active[s];
@@ -1796,6 +1811,27 @@ void Dsv41HttpServer::batch_loop() {
                         budget_rem -= take;
                     }
                 }
+            }
+
+            // Grammar-Validated Speculative Prefix Clipping + Per-Position Masks:
+            // Ensures 100% strict JSON Schema / JSON Object validity under full DSpark / Suffix speculation!
+            for (int b = 0; b < B; ++b) {
+                if (!grammar_spec_b[b]) continue;
+                auto& job = active[step_slots[b]];
+                if (!job || !job->grammar || job->grammar->finished() || job->grammar->failed()) continue;
+                const int mw = job->grammar->mask_words();
+                const int k_cand = static_cast<int>(spec_in[b].drafts.size());
+                const size_t need_words = static_cast<size_t>(k_cand + 1) * static_cast<size_t>(mw);
+                if (job->grammar_masks_spec.size() < need_words) {
+                    job->grammar_masks_spec.resize(need_words);
+                }
+                const int vk = job->grammar->preview_draft_prefix(
+                    spec_in[b].drafts.data(), k_cand, job->grammar_masks_spec.data(), k_cand);
+                spec_in[b].drafts.resize(static_cast<size_t>(vk));
+                spec_in[b].confs.resize(static_cast<size_t>(vk));
+                spec_in[b].grammar_mask = job->grammar_masks_spec.data();
+                spec_in[b].grammar_mask_stride = mw;
+                spec_in[b].forced_accept_count = 0;
             }
 
             engine_.decode_ragged_spec_tp4(spec_in, B, spec_out);
@@ -2335,6 +2371,12 @@ void Dsv41HttpServer::run() {
             if (body.contains("ar_bf16") && body["ar_bf16"].is_boolean()) {
                 engine_.set_tp4_ar_bf16(body["ar_bf16"].get<bool>());
             }
+            if (body.contains("ar_int16") && body["ar_int16"].is_boolean()) {
+                engine_.set_tp4_ar_int16(body["ar_int16"].get<bool>());
+            }
+            if (body.contains("ghost_cold") && body["ghost_cold"].is_number_integer()) {
+                engine_.set_ghost_cold_mode(std::clamp(body["ghost_cold"].get<int>(), -1, 1));
+            }
             if (body.contains("clear_prefix_cache") && body["clear_prefix_cache"].is_boolean() && body["clear_prefix_cache"].get<bool>()) {
                 engine_.clear_prefix_cache();
             }
@@ -2353,7 +2395,9 @@ void Dsv41HttpServer::run() {
             {"dspark_cum_th", engine_.dspark_cum_threshold()},
             {"moe_tail_skip", engine_.moe_tail_skip_frac()},
             {"moe_min_keep", engine_.moe_tail_min_keep()},
-            {"ar_bf16", engine_.tp4_ar_bf16()}
+            {"ar_bf16", engine_.tp4_ar_bf16()},
+            {"ar_int16", engine_.tp4_ar_int16()},
+            {"ghost_cold", engine_.ghost_cold_mode()}
         }), "application/json");
     });
 

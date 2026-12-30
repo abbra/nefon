@@ -280,11 +280,14 @@ public:
         // Optional speculative tree topology (size == 1 + drafts.size(), [0] = -1, [i] = parent row in [0, i-1]).
         // Empty => standard linear chain verification.
         std::vector<int32_t> tree_parents;
-        // Optional Constrained JSON grammar mask (GaaD-lite): drafts[0..forced_accept_count-1] are
-        // deterministically forced (100% accepted without sampling), then row `forced_accept_count`
-        // is sampled via `sample_masked_token` against `grammar_mask`.
+        // Optional Constrained JSON grammar mask:
+        //   - Forced-literal mode (`grammar_mask_stride == 0`): drafts[0..forced_accept_count-1]
+        //     are deterministically forced, then row `forced_accept_count` is masked by `grammar_mask`.
+        //   - Speculative grammar mode (`grammar_mask_stride > 0`): row `lt` (0..drafts.size()) is
+        //     masked by `grammar_mask + lt * grammar_mask_stride`.
         const uint32_t* grammar_mask = nullptr;
         int forced_accept_count = 0;
+        int grammar_mask_stride = 0;
         // Optional boundary token (e.g. </think>): stop verifying speculative drafts right after emitting it
         // so grammar constraints activate cleanly on the very next token.
         int32_t stop_spec_at_tok = -1;
@@ -340,7 +343,10 @@ public:
     int moe_tail_min_keep() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->min_keep : 4; }
     bool tp4_ar_bf16() const { return tp4_comm_.ar_bf16(); }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
+    bool tp4_ar_int16() const { return tp4_comm_.ar_int16(); }
     void set_tp4_ar_int16(bool v) { if (tp4_comm_.ar_int16() != v) { tp4_comm_.set_ar_int16(v); invalidate_tp4_graphs(); } }
+    int ghost_cold_mode() const { return ghost_cold_mode_; }
+    void set_ghost_cold_mode(int m) { ghost_cold_mode_ = m; }
     void clear_prefix_cache();
     size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
     size_t prefix_cache_entries() const { return prefix_cache_.size(); }
@@ -484,6 +490,7 @@ private:
     bool pf_hist_valid_ = false;
     bool has_vis_toks_ = false;
     float dspark_cum_th_ = -1.0f; // <0 => use default/env NEFON_DSV41_DSPARK_CUM
+    int ghost_cold_mode_ = -1;    // <0 => use env NEFON_DSV41_GHOST_COLD; 0=off, 1=on
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;
@@ -543,7 +550,8 @@ private:
         uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
         std::vector<int32_t>& out_toks,
         const int32_t* slot_sup_tok = nullptr, const float* slot_sup_bias = nullptr,
-        const uint32_t* const* slot_grammar_mask = nullptr, const int* slot_forced_cnt = nullptr);
+        const uint32_t* const* slot_grammar_mask = nullptr, const int* slot_forced_cnt = nullptr,
+        const int* slot_grammar_stride = nullptr);
     void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);

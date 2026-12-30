@@ -343,6 +343,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
+        else if (a == "--mtp-model") { opt.ecfg.load_mtp = true; opt.ecfg.mtp_model_path = next(); }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--no-dflash2") { opt.enable_dflash2 = false; }
@@ -362,6 +363,25 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.photon_threshold_explicit = true;
         }
         else if (a == "--photon-front-exact") opt.ecfg.photon_front_exact = std::stoi(next());
+        else if (a == "--photon-tail-exact") {
+            int te = std::stoi(next());
+            if (te < 0 || (te > 0 && te < 256)) {
+                throw std::invalid_argument("--photon-tail-exact must be 0 or >= 256");
+            }
+            opt.ecfg.photon_tail_exact = te;
+        }
+        else if (a == "--photon-entropy-gate") opt.ecfg.photon_entropy_gate = true;
+        else if (a == "--no-photon-entropy-gate") opt.ecfg.photon_entropy_gate = false;
+        else if (a == "--photon-entropy-tau-mid") {
+            float v = std::stof(next());
+            if (!(v >= 0.0f && v <= 4.0f)) throw std::invalid_argument("--photon-entropy-tau-mid must be in [0.0, 4.0]");
+            opt.ecfg.photon_entropy_tau_mid = v;
+        }
+        else if (a == "--photon-entropy-tau-high") {
+            float v = std::stof(next());
+            if (!(v >= 0.0f && v <= 4.0f)) throw std::invalid_argument("--photon-entropy-tau-high must be in [0.0, 4.0]");
+            opt.ecfg.photon_entropy_tau_high = v;
+        }
         else if (a == "--photon-lazy-bursts") {
             int lb = std::stoi(next());
             if (lb < 0) throw std::invalid_argument("--photon-lazy-bursts must be >= 0");
@@ -448,6 +468,35 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--moe-cache-mib") opt.ecfg.moe_cache_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--kv-min-tokens") opt.ecfg.kv_min_tokens = std::stoi(next());
         else if (a == "--moe-fill-ctas") opt.ecfg.moe_fill_ctas = std::stoi(next());
+        else if (a == "--vram-experts") {
+            int ve = std::stoi(next());
+            if (ve < 0 || ve > ModelConfig::NUM_EXPERTS) {
+                throw std::invalid_argument("--vram-experts must be in [0, 256]");
+            }
+            opt.ecfg.vram_experts = ve;
+            opt.ecfg.vram_experts_explicit = true;
+        }
+        else if (a == "--hot-experts") opt.ecfg.hot_experts_path = next();
+        else if (a == "--prefix-spill-compact") opt.ecfg.prefix_spill_compact = true;
+        else if (a == "--no-prefix-spill-compact") opt.ecfg.prefix_spill_compact = false;
+        else if (a == "--prefix-spill-compact-ratio") {
+            int r = std::stoi(next());
+            if (r != 4 && r != 8) {
+                throw std::invalid_argument("--prefix-spill-compact-ratio must be 4 or 8");
+            }
+            opt.ecfg.prefix_spill_compact = true;
+            opt.ecfg.prefix_spill_compact_ratio = r;
+        }
+        else if (a == "--prefix-spill-compact-min-hits") {
+            int mh = std::stoi(next());
+            if (mh < 0) throw std::invalid_argument("--prefix-spill-compact-min-hits must be >= 0");
+            opt.ecfg.prefix_spill_compact_min_hits = mh;
+        }
+        else if (a == "--prefix-spill-compact-cos") {
+            float c = std::stof(next());
+            if (!(c >= 0.0f && c <= 1.0f)) throw std::invalid_argument("--prefix-spill-compact-cos must be in [0.0, 1.0]");
+            opt.ecfg.prefix_spill_compact_cos = c;
+        }
         else if (a == "--moe-tail-skip") {
             float ts = std::stof(next());
             if (!(ts >= 0.0f) || ts > 0.5f) throw std::invalid_argument("--moe-tail-skip must be in [0.0, 0.5]");
@@ -598,9 +647,9 @@ inline void print_serve_usage() {
     std::printf("Usage: nefon-serve [--config <file.json>] [--preset <balanced|long-context|low-vram|auto>] [--save-preset <file.json>] [--doctor] [--list-models] [--dry-run] [--inspect-model] [--init-config [--interactive]] [--install-service] --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
-                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
+                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--prefix-spill-compact] [--prefix-spill-compact-ratio <4|8>] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
-                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
+                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--mtp-model <path>] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--no-dflash2] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
@@ -611,6 +660,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..32>] [--moe-ram-gib <GiB>] "
                 "[--moe-cache-fit] [--moe-cache-mib <MiB>] [--kv-min-tokens <N>] [--moe-fill-ctas <N>] "
+                "[--vram-experts <0..256>] [--hot-experts <path>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] [--idle-exit-s <sec>] [--max-queue <N>] [--log-prefix-diff] [--log-format <text|json>] [--session-resume|--persist-cache]\n"
                 "       Offline exact FP32 logit / PPL evaluation: [--eval-logits <prompts.jsonl> --out <logits.bin> [--eval-logits-topk <0=full|1024>] [--eval-ppl]]\n"

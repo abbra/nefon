@@ -268,6 +268,35 @@ int main() {
         }
         std::printf("[test_dsv41_sidecar] 4-Head LoRA-MoE Vision-Isolated Head-3 Mask max_err=%.3e\n", max_err_vl);
         check(max_err_vl < 1e-4, "4-Head LoRA-MoE per-row Vision Head-3 isolation matches FP64 reference (<1e-4)");
+
+        // Test 8: Coalesced B_T [Rtot, H] + TP4 4-Rank Head Sharding parity (unmasked + Vision-masked)
+        std::vector<half> h_mB_T(Rtot * H);
+        for (int i = 0; i < H; ++i) {
+            for (int j = 0; j < Rtot; ++j) {
+                h_mB_T[static_cast<size_t>(j) * H + i] = h_mB[static_cast<size_t>(i) * Rtot + j];
+            }
+        }
+        half* d_mB_T = nullptr;
+        cudaMalloc(&d_mB_T, h_mB_T.size() * sizeof(half));
+        cudaMemcpy(d_mB_T, h_mB_T.data(), h_mB_T.size() * sizeof(half), cudaMemcpyHostToDevice);
+
+        // Sum 4 rank slices (each rank runs head_begin=r, head_end=r+1 with scale=sc_m, simulating TP4 AllReduce!)
+        cudaMemset(d_ym, 0, M * H * sizeof(float));
+        for (int rr = 0; rr < 4; ++rr) {
+            launch_dsv41_sidecar_moe_lora_add(d_x, d_W, d_mb, d_mA, d_mB_T, d_gate, d_mid4, d_ym,
+                                              M, H, K, r_h, tau, sc_m, 1.0f, nullptr, 0, false, vl_bits,
+                                              /*b_transposed=*/true, rr, rr + 1);
+        }
+        cudaDeviceSynchronize();
+        std::vector<float> got_sh(M * H);
+        cudaMemcpy(got_sh.data(), d_ym, M * H * sizeof(float), cudaMemcpyDeviceToHost);
+
+        double max_err_sh = 0.0;
+        for (int i = 0; i < M * H; ++i) max_err_sh = std::max(max_err_sh, static_cast<double>(std::fabs(got_sh[i] - got_m[i])));
+        std::printf("[test_dsv41_sidecar] Coalesced B_T + 4-Rank Head-Sharded Vision-Masked max_diff=%.3e\n", max_err_sh);
+        check(max_err_sh < 1e-5, "Coalesced B_T + 4-Rank Head-Sharded LoRA-MoE matches full reference (<1e-5)");
+
+        cudaFree(d_mB_T);
         cudaFree(d_W); cudaFree(d_mb); cudaFree(d_mA); cudaFree(d_mB); cudaFree(d_gate); cudaFree(d_mid4); cudaFree(d_ym);
     }
 

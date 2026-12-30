@@ -154,7 +154,8 @@ void launch_ggml_linear_bf16_in(
 
 // Fused pair GEMM sharing X_bf16 [M, K]:
 //   y0_f32[M, N] = X_bf16 @ W0[N, K]^T, y1_f32[M, N] = X_bf16 @ W1[N, K]^T.
-// Falls back to two launch_ggml_linear_bf16_in calls when types differ or WMMA pair path is unavailable.
+// Uses tiled fused 2N cublasGemmEx when y_bf16_scratch_elems is provided and sufficient;
+// falls back to two launch_ggml_linear_bf16_in calls otherwise.
 void launch_ggml_linear_pair_bf16_in(
     uint32_t type0,
     const void* W0_dev,
@@ -168,7 +169,21 @@ void launch_ggml_linear_pair_bf16_in(
     size_t w_bf16_scratch_elems,
     __nv_bfloat16* y_bf16_scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    size_t y_bf16_scratch_elems = 0);
+
+// Cross-platform tiled L2-resident fused Gate+Up+SiLU GEMM for any GGML weight type:
+//   y_bf16_out[M, N] = silu(X_bf16 @ W_gate^T) * (X_bf16 @ W_up^T).
+// gate_tile_bf16 and up_tile_bf16 must each hold at least M * min(N, w_bf16_scratch_elems / K) BF16 elems
+// and must not alias x_bf16_buf or y_bf16_out. Returns true if executed, false if caller should fall back.
+bool launch_ggml_linear_gate_up_silu_bf16_in(
+    uint32_t type_gate, const void* W_gate_dev,
+    uint32_t type_up, const void* W_up_dev,
+    const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* gate_tile_bf16, __nv_bfloat16* up_tile_bf16,
+    cublasHandle_t cublas, cudaStream_t stream);
 
 // Fused Q4_K Gate+Up+SiLU WMMA GEMM: out_bf16[M, N] = silu(X_bf16 @ W_gate^T) * (X_bf16 @ W_up^T)
 // Returns true if fused WMMA path executed, false if caller should fall back.
@@ -331,6 +346,15 @@ void launch_ggml_q4k_t16_linear_bf16_in(
     int M, int N, int K,
     __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
     __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream,
+    bool kmaj = false, bool u16 = false);
+
+// Fused 4-projection Q4K T16/U16 BF16 WMMA prefill (BM=128, BN=128, BK=64) sharing X_bf16 in L2
+// across Q, Gate, K, V in a single launch (zero activation quantization loss).
+bool launch_ggml_q4k_t16_quad_bf16_in(
+    const void* W0_t16, const void* W1_t16, const void* W2_t16, const void* W3_t16,
+    const __nv_bfloat16* x_bf16_buf,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream,
     bool kmaj = false, bool u16 = false);
 
 bool launch_ggml_q4k_t16_gate_up_silu_bf16_in(
@@ -507,6 +531,25 @@ void launch_ggml_shexp_down_gated_m1(
     uint32_t down_type, const void* down_dev,
     const float* inter_f32, const float* d_shexp_logit,
     float* y_out_f32, int H, int FF, bool add_to_y, cudaStream_t stream);
+
+// Opt-in INT8 WMMA prefill kernels for KMAJ U16 format (fmt=0: Q4K_U16) with per-128 INT8 activations.
+bool launch_ggml_u16_linear_q8_prefill(
+    int fmt, const void* W_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K, cudaStream_t stream);
+
+bool launch_ggml_u16_quad_q8_prefill(
+    int fmt,
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
+bool launch_ggml_u16_gate_up_silu_q8_prefill(
+    int fmt, const void* W_gate_dev, const void* W_up_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K, cudaStream_t stream);
 
 } // namespace ggml_q
 } // namespace hf

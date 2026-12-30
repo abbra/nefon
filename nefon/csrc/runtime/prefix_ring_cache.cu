@@ -794,7 +794,8 @@ bool PrefixRingCache::has_resident_kv(const Hash128& hash) const {
 }
 
 bool PrefixRingCache::install_prefetched_kv_chunk(const Hash128& hash, const uint8_t* payload,
-                                                  const PrefixDiskSpill::KvDiskMeta& meta) {
+                                                  const PrefixDiskSpill::KvDiskMeta& meta,
+                                                  const std::vector<uint16_t>* tok_bias_f16) {
     if (!enabled_ || hash.is_zero() || payload == nullptr || kv_chunk_bytes_ == 0) return false;
     auto it = entries_.find(hash);
     if (it != entries_.end() && kv_slot_live(it->second)) return false;
@@ -813,6 +814,12 @@ bool PrefixRingCache::install_prefetched_kv_chunk(const Hash128& hash, const uin
     kv_slot_pinned_[ks] = 0;
     kv_slot_has_exact_mask_[ks] = meta.has_exact_mask ? 1 : 0;
     std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], meta.exact_mask, 8 * sizeof(uint64_t));
+    kv_slot_sel_hits_[ks].clear();
+    if (tok_bias_f16 != nullptr && !tok_bias_f16->empty()) {
+        kv_slot_tok_bias_[ks] = *tok_bias_f16;
+    } else {
+        kv_slot_tok_bias_[ks].clear();
+    }
 
     if (it == entries_.end()) {
         auto [ins_it, inserted] = entries_.try_emplace(hash);
@@ -852,9 +859,25 @@ size_t PrefixRingCache::prefetch_blocks_from_disk(const int64_t* tokens, int tot
         if (!spill_.has_kv(h, &km)) continue;
         if (stop && stop->load(std::memory_order_relaxed)) break;
         std::vector<uint8_t> payload(kv_chunk_bytes_);
-        if (!spill_.read_kv(h, payload.data(), payload.size(), &km)) continue;
+        std::vector<uint16_t> tok_bias;
+        if (spill_compact_cfg_.active() && kv_mode_ == kvarn::KVarNMode::OFF) {
+            std::vector<uint8_t> raw_or_comp;
+            if (!spill_.read_kv_var(h, raw_or_comp, &km)) continue;
+            if (is_compacted_kv_payload(raw_or_comp.data(), raw_or_comp.size())) {
+                if (!decompress_int8_kv_chunk(raw_or_comp.data(), raw_or_comp.size(),
+                                              payload.data(), payload.size(), &tok_bias)) {
+                    continue;
+                }
+            } else if (raw_or_comp.size() == kv_chunk_bytes_) {
+                payload = std::move(raw_or_comp);
+            } else {
+                continue;
+            }
+        } else {
+            if (!spill_.read_kv(h, payload.data(), payload.size(), &km)) continue;
+        }
         if (stop && stop->load(std::memory_order_relaxed)) break;
-        if (install_prefetched_kv_chunk(h, payload.data(), km)) ++warmed;
+        if (install_prefetched_kv_chunk(h, payload.data(), km, tok_bias.empty() ? nullptr : &tok_bias)) ++warmed;
     }
     return warmed;
 }
@@ -1034,6 +1057,8 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, 
     kv_slot_pinned_.assign(num_kv_slots_, 0);
     kv_slot_has_exact_mask_.assign(num_kv_slots_, 0);
     kv_slot_exact_mask_.assign(static_cast<size_t>(num_kv_slots_) * 8, ~0ULL);
+    kv_slot_sel_hits_.assign(num_kv_slots_, {});
+    kv_slot_tok_bias_.assign(num_kv_slots_, {});
 
     state_slot_gen_.assign(num_state_slots_, 0);
     state_slot_owner_.assign(num_state_slots_, Hash128{});
@@ -1067,7 +1092,38 @@ bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_b
         effective_tag &= 0x7u;
     }
     if (gdn_state_int8_) effective_tag ^= 0x53544938u;
-    return spill_.init(spill_dir, max_bytes, kv_chunk_bytes_, state_slot_bytes_, effective_tag);
+    const bool allow_var_kv = spill_compact_cfg_.active() && (kv_mode_ == kvarn::KVarNMode::OFF);
+    return spill_.init(spill_dir, max_bytes, kv_chunk_bytes_, state_slot_bytes_, effective_tag, 0, false, allow_var_kv);
+}
+
+void PrefixRingCache::update_chunk_sel_hits(const Hash128& chunk_hash, const uint32_t* blk_sel_hits_512) {
+    if (!enabled_ || !blk_sel_hits_512) return;
+    auto it = entries_.find(chunk_hash);
+    if (it == entries_.end() || !kv_slot_live(it->second)) return;
+    const int slot = it->second.kv_slot;
+    auto& dst = kv_slot_sel_hits_[static_cast<size_t>(slot)];
+    if (dst.size() != static_cast<size_t>(BLOCK_IDX_BLKS)) {
+        dst.assign(static_cast<size_t>(BLOCK_IDX_BLKS), 0u);
+    }
+    for (int b = 0; b < BLOCK_IDX_BLKS; ++b) {
+        dst[static_cast<size_t>(b)] += blk_sel_hits_512[b];
+    }
+}
+
+void PrefixRingCache::update_vram_chain_sel_hits(const uint32_t* d_blk_sel_hits, int seq_len, cudaStream_t stream) {
+    if (!enabled_ || !spill_compact_cfg_.active() || !d_blk_sel_hits || seq_len < BLOCK_TOKENS) return;
+    const int n_chunks = std::min(static_cast<int>(vram_chunk_hashes_.size()), seq_len / BLOCK_TOKENS);
+    if (n_chunks <= 0) return;
+    const int total_blks = n_chunks * BLOCK_IDX_BLKS;
+    std::vector<uint32_t> h_hits(static_cast<size_t>(total_blks), 0u);
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_hits.data(), d_blk_sel_hits,
+                                  static_cast<size_t>(total_blks) * sizeof(uint32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (int c = 0; c < n_chunks; ++c) {
+        update_chunk_sel_hits(vram_chunk_hashes_[static_cast<size_t>(c)],
+                              h_hits.data() + static_cast<size_t>(c) * BLOCK_IDX_BLKS);
+    }
 }
 
 void PrefixRingCache::spill_all_live_to_disk() {
@@ -1106,7 +1162,21 @@ void PrefixRingCache::spill_all_live_to_disk() {
                 km.has_exact_mask = (kv_slot_has_exact_mask_[ce.kv_slot] != 0);
                 std::memcpy(km.exact_mask, &kv_slot_exact_mask_[static_cast<size_t>(ce.kv_slot) * 8], sizeof(km.exact_mask));
                 const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(ce.kv_slot) * kv_chunk_bytes_;
-                spill_.enqueue_kv(cur, km, payload, kv_chunk_bytes_);
+                const bool try_compact = spill_compact_cfg_.active() &&
+                                         kv_mode_ == kvarn::KVarNMode::OFF &&
+                                         (!spill_compact_cfg_.protect_sink_chunk || ce.prefix_len > BLOCK_TOKENS);
+                std::vector<uint8_t> comp_buf;
+                SpillCompactStats cst{};
+                const uint32_t* hits_ptr = (kv_slot_sel_hits_[ce.kv_slot].size() == static_cast<size_t>(BLOCK_IDX_BLKS))
+                    ? kv_slot_sel_hits_[ce.kv_slot].data() : nullptr;
+                if (try_compact && compact_int8_kv_chunk(payload, kv_chunk_bytes_, hits_ptr, spill_compact_cfg_, comp_buf, &cst)) {
+                    spill_.enqueue_kv(cur, km, comp_buf.data(), comp_buf.size());
+                    spill_compact_chunks_.fetch_add(1, std::memory_order_relaxed);
+                    spill_compact_raw_bytes_.fetch_add(cst.raw_bytes, std::memory_order_relaxed);
+                    spill_compact_disk_bytes_.fetch_add(cst.compact_bytes, std::memory_order_relaxed);
+                } else {
+                    spill_.enqueue_kv(cur, km, payload, kv_chunk_bytes_);
+                }
                 if (++queued >= 4) {
                     spill_.flush();
                     queued = 0;
@@ -1138,6 +1208,12 @@ void PrefixRingCache::clear(bool clear_disk) {
     std::fill(kv_slot_pinned_.begin(), kv_slot_pinned_.end(), 0);
     std::fill(kv_slot_has_exact_mask_.begin(), kv_slot_has_exact_mask_.end(), 0);
     std::fill(kv_slot_exact_mask_.begin(), kv_slot_exact_mask_.end(), ~0ULL);
+    for (auto& v : kv_slot_sel_hits_) v.clear();
+    for (auto& v : kv_slot_tok_bias_) v.clear();
+    spill_compact_chunks_.store(0, std::memory_order_relaxed);
+    spill_compact_raw_bytes_.store(0, std::memory_order_relaxed);
+    spill_compact_disk_bytes_.store(0, std::memory_order_relaxed);
+    last_restore_compacted_chunks_.store(0, std::memory_order_relaxed);
 
     std::fill(state_slot_gen_.begin(), state_slot_gen_.end(), 0);
     std::fill(state_slot_owner_.begin(), state_slot_owner_.end(), Hash128{});
@@ -1217,7 +1293,21 @@ void PrefixRingCache::spill_kv_slot_if_protected(int slot) const {
     meta.has_exact_mask = (kv_slot_has_exact_mask_[slot] != 0);
     std::memcpy(meta.exact_mask, &kv_slot_exact_mask_[static_cast<size_t>(slot) * 8], sizeof(meta.exact_mask));
     const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(slot) * kv_chunk_bytes_;
-    spill_.enqueue_kv(owner, meta, payload, kv_chunk_bytes_);
+    const bool try_compact = spill_compact_cfg_.active() &&
+                             kv_mode_ == kvarn::KVarNMode::OFF &&
+                             (!spill_compact_cfg_.protect_sink_chunk || e.prefix_len > BLOCK_TOKENS);
+    std::vector<uint8_t> comp_buf;
+    SpillCompactStats cst{};
+    const uint32_t* hits_ptr = (kv_slot_sel_hits_[slot].size() == static_cast<size_t>(BLOCK_IDX_BLKS))
+        ? kv_slot_sel_hits_[slot].data() : nullptr;
+    if (try_compact && compact_int8_kv_chunk(payload, kv_chunk_bytes_, hits_ptr, spill_compact_cfg_, comp_buf, &cst)) {
+        spill_.enqueue_kv(owner, meta, comp_buf.data(), comp_buf.size());
+        spill_compact_chunks_.fetch_add(1, std::memory_order_relaxed);
+        spill_compact_raw_bytes_.fetch_add(cst.raw_bytes, std::memory_order_relaxed);
+        spill_compact_disk_bytes_.fetch_add(cst.compact_bytes, std::memory_order_relaxed);
+    } else {
+        spill_.enqueue_kv(owner, meta, payload, kv_chunk_bytes_);
+    }
 }
 
 void PrefixRingCache::spill_state_slot_if_protected(int slot) const {
@@ -1507,7 +1597,8 @@ int PrefixRingCache::restore_prefix(
     bool skip_state_copy,
     Tier2ColdKvPool* tier2,
     int tok_base_offset,
-    int kv_slot_id
+    int kv_slot_id,
+    bool skip_kv_copy
 ) const {
     if (!enabled_) return 0;
     const auto t_start = std::chrono::steady_clock::now();
@@ -1586,37 +1677,39 @@ int PrefixRingCache::restore_prefix(
     // 2. Walk ancestor chain from leaf back to block 0 (checking both L2 and L3 metadata first)
     const int num_chunks = leaf_meta.prefix_len / BLOCK_TOKENS;
     const int vram_chunks = std::min(num_chunks, avail_vram / BLOCK_TOKENS);
-    const bool use_tier2 = !is_extra_slot && (tier2 != nullptr) && tier2->enabled &&
+    const bool use_tier2 = !skip_kv_copy && !is_extra_slot && (tier2 != nullptr) && tier2->enabled &&
                            kv_mode_ == kvarn::KVarNMode::OFF && leaf_meta.prefix_len > kv.max_tokens;
     std::vector<Hash128> chain_hashes(static_cast<size_t>(num_chunks));
     std::vector<int> kv_slots(static_cast<size_t>(num_chunks), -1);
     std::vector<uint64_t> chunk_exact_masks(static_cast<size_t>(num_chunks) * 8, ~0ULL);
-    Hash128 cur = target_hash;
-    for (int c = num_chunks - 1; c >= 0; --c) {
-        chain_hashes[static_cast<size_t>(c)] = cur;
-        auto cit = entries_.find(cur);
-        if (cit != entries_.end() && kv_slot_live(cit->second)) {
-            const int ks = cit->second.kv_slot;
-            kv_slots[static_cast<size_t>(c)] = ks;
-            kv_slot_epoch_[ks] = ++access_epoch_;
-            if (kv_slot_hits_[ks] < UINT32_MAX) ++kv_slot_hits_[ks];
-            std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8],
-                        &kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], 8 * sizeof(uint64_t));
-            cur = cit->second.parent_hash;
-        } else if (spill_.enabled()) {
-            PrefixDiskSpill::KvDiskMeta km{};
-            if (!spill_.has_kv(cur, &km)) return 0;
-            std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8], km.exact_mask, 8 * sizeof(uint64_t));
-            cur = km.parent_hash;
-        } else {
-            return 0;
+    if (!skip_kv_copy) {
+        Hash128 cur = target_hash;
+        for (int c = num_chunks - 1; c >= 0; --c) {
+            chain_hashes[static_cast<size_t>(c)] = cur;
+            auto cit = entries_.find(cur);
+            if (cit != entries_.end() && kv_slot_live(cit->second)) {
+                const int ks = cit->second.kv_slot;
+                kv_slots[static_cast<size_t>(c)] = ks;
+                kv_slot_epoch_[ks] = ++access_epoch_;
+                if (kv_slot_hits_[ks] < UINT32_MAX) ++kv_slot_hits_[ks];
+                std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8],
+                            &kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], 8 * sizeof(uint64_t));
+                cur = cit->second.parent_hash;
+            } else if (spill_.enabled()) {
+                PrefixDiskSpill::KvDiskMeta km{};
+                if (!spill_.has_kv(cur, &km)) return 0;
+                std::memcpy(&chunk_exact_masks[static_cast<size_t>(c) * 8], km.exact_mask, 8 * sizeof(uint64_t));
+                cur = km.parent_hash;
+            } else {
+                return 0;
+            }
         }
     }
 
-    // 2b. Zero-copy VRAM shared-prefix skip (slot 0 only): chunks already live in VRAM with the same
-    //     chain hash need neither DMA nor unpack.
-    int skip_c = 0;
-    if (!is_extra_slot) {
+    // 2b. Zero-copy VRAM shared-prefix skip (slot 0 or CoW shared-page fork): chunks already live
+    //     in VRAM with the same chain hash need neither DMA nor unpack.
+    int skip_c = skip_kv_copy ? vram_chunks : 0;
+    if (!skip_kv_copy && !is_extra_slot) {
         int valid_tokens = kv.seq_len;
         if (valid_tokens <= 0) valid_tokens = vram_preserved_tokens_;
         const int valid_chunks = valid_tokens / BLOCK_TOKENS;
@@ -1629,7 +1722,7 @@ int PrefixRingCache::restore_prefix(
 
     // 3. Promote any L3-only chunks that will actually be unpacked into L2 slots
     //    (protecting the active chain from self-eviction).
-    for (int c = skip_c; c < num_chunks; ++c) {
+    for (int c = skip_c; !skip_kv_copy && c < num_chunks; ++c) {
         if (kv_slots[static_cast<size_t>(c)] >= 0) continue;
         const Hash128 ch = chain_hashes[static_cast<size_t>(c)];
         const int ks = alloc_kv_slot_locked(chain_hashes.data(), chain_hashes.size());
@@ -1637,7 +1730,24 @@ int PrefixRingCache::restore_prefix(
         kv_slot_gen_[ks] = 0; // invalidate victim before overwriting its buffer
         uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(ks) * kv_chunk_bytes_;
         PrefixDiskSpill::KvDiskMeta km{};
-        if (!spill_.read_kv(ch, h_kv, kv_chunk_bytes_, &km)) return 0;
+        kv_slot_sel_hits_[ks].clear();
+        kv_slot_tok_bias_[ks].clear();
+        if (spill_compact_cfg_.active() && kv_mode_ == kvarn::KVarNMode::OFF) {
+            std::vector<uint8_t> raw_or_comp;
+            if (!spill_.read_kv_var(ch, raw_or_comp, &km)) return 0;
+            if (is_compacted_kv_payload(raw_or_comp.data(), raw_or_comp.size())) {
+                if (!decompress_int8_kv_chunk(raw_or_comp.data(), raw_or_comp.size(),
+                                              h_kv, kv_chunk_bytes_, &kv_slot_tok_bias_[ks])) {
+                    return 0;
+                }
+            } else if (raw_or_comp.size() == kv_chunk_bytes_) {
+                std::memcpy(h_kv, raw_or_comp.data(), kv_chunk_bytes_);
+            } else {
+                return 0;
+            }
+        } else {
+            if (!spill_.read_kv(ch, h_kv, kv_chunk_bytes_, &km)) return 0;
+        }
         const uint64_t kg = ++gen_counter_;
         kv_slot_gen_[ks] = kg;
         kv_slot_owner_[ks] = ch;
@@ -1758,6 +1868,31 @@ int PrefixRingCache::restore_prefix(
         }
     }
 
+    // 5a-bias. Upload per-token Attention-Matching log-mass bias (+beta / -1e4 mask) for
+    // promoted compacted chunks into `kv.tok_attn_bias` (0 overhead when OFF or all exact!).
+    int restored_compacted_cnt = 0;
+    if (!skip_kv_copy && kv.tok_attn_bias != nullptr && kv_mode_ == kvarn::KVarNMode::OFF) {
+        constexpr size_t kLayerChunkBiasElems = static_cast<size_t>(BLOCK_TOKENS) * QsaPagedKvCache::KV_HEADS;
+        for (int c = 0; c < vram_chunks; ++c) {
+            const int ks = kv_slots[static_cast<size_t>(c)];
+            const bool has_b = (ks >= 0 && kv_slot_tok_bias_[static_cast<size_t>(ks)].size() == 10ULL * kLayerChunkBiasElems);
+            if (has_b) ++restored_compacted_cnt;
+            if (c < skip_c) continue;
+            const int tok_start = tok_base_offset + c * BLOCK_TOKENS;
+            for (int l = 0; l < ModelConfig::NUM_QSA_LAYERS; ++l) {
+                half* d_dst = kv.tok_attn_bias + (static_cast<size_t>(l) * kv.max_tokens + tok_start) * QsaPagedKvCache::KV_HEADS;
+                if (has_b) {
+                    const uint16_t* h_src = kv_slot_tok_bias_[static_cast<size_t>(ks)].data() + static_cast<size_t>(l) * kLayerChunkBiasElems;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_src, kLayerChunkBiasElems * sizeof(half), cudaMemcpyHostToDevice, stream_compute));
+                } else {
+                    HF_CUDA_CHECK(cudaMemsetAsync(d_dst, 0, kLayerChunkBiasElems * sizeof(half), stream_compute));
+                }
+            }
+        }
+        kv.has_compacted_bias = (restored_compacted_cnt > 0);
+    }
+    last_restore_compacted_chunks_.store(restored_compacted_cnt, std::memory_order_relaxed);
+
     // 5b. Host-DRAM unpack for chunks beyond VRAM cap into Tier-2 Cold KV (+ Local-Tail Ring mirror).
     int tier2_chunks = 0;
     if (use_tier2 && vram_chunks < num_chunks) {
@@ -1804,7 +1939,7 @@ int PrefixRingCache::restore_prefix(
     }
 
     // All VRAM chunks [0 .. vram_chunks) are now bit-exact in VRAM for this chain (slot 0 tracking only).
-    if (!is_extra_slot) {
+    if (!skip_kv_copy && !is_extra_slot) {
         vram_chunk_hashes_.assign(chain_hashes.begin(), chain_hashes.begin() + vram_chunks);
         vram_preserved_tokens_ = 0;
     }
@@ -2086,6 +2221,15 @@ void PrefixRingCache::capture_boundary(
 
         pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
         kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
+        kv_slot_tok_bias_[kv_slot].clear();
+        kv_slot_sel_hits_[kv_slot].clear();
+        if (spill_compact_cfg_.active() && fits_vram && kv.d_blk_sel_hits != nullptr) {
+            kv_slot_sel_hits_[kv_slot].assign(static_cast<size_t>(BLOCK_IDX_BLKS), 0u);
+            HF_CUDA_CHECK(cudaMemcpyAsync(kv_slot_sel_hits_[kv_slot].data(),
+                                          kv.d_blk_sel_hits + ((tok_base_offset + tok_start) >> 2),
+                                          static_cast<size_t>(BLOCK_IDX_BLKS) * sizeof(uint32_t),
+                                          cudaMemcpyDeviceToHost, stream_compute));
+        }
     }
 
     // Copy 61.56 MiB recurrent state -> HugePage state slot
@@ -2179,6 +2323,16 @@ void PrefixRingCache::capture_kv_only_boundary(
 
     pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
     kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
+    kv_slot_tok_bias_[kv_slot].clear();
+    kv_slot_sel_hits_[kv_slot].clear();
+    if (spill_compact_cfg_.active() && fits_vram && kv.d_blk_sel_hits != nullptr) {
+        kv_slot_sel_hits_[kv_slot].assign(static_cast<size_t>(BLOCK_IDX_BLKS), 0u);
+        HF_CUDA_CHECK(cudaMemcpyAsync(kv_slot_sel_hits_[kv_slot].data(),
+                                      kv.d_blk_sel_hits + (tok_start >> 2),
+                                      static_cast<size_t>(BLOCK_IDX_BLKS) * sizeof(uint32_t),
+                                      cudaMemcpyDeviceToHost, stream_compute));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
+    }
 
     ImprintEntry e{};
     e.hash = boundary_hash;

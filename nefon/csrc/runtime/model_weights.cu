@@ -3,11 +3,15 @@
 #include "kernel_contract.cuh"
 #include "json.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <numeric>
+#include <sstream>
 #include <vector>
 #include <unordered_set>
 #include <fstream>
@@ -210,6 +214,9 @@ GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, Static
 
 void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                     const std::string& prefix, MoEWeights& moe, cudaStream_t stream,
+                    int vram_experts = 0,
+                    const std::vector<int>* hot_order = nullptr,
+                    std::unique_ptr<CpuExl3LayerBlock>* out_cpu_block = nullptr,
                     MappedHostExpertStore* moe_host_store = nullptr, int layer_idx = -1) {
     moe.router_gate = load_f16(loader, arena, prefix + ".gate.weight", 0.0f, stream);
     moe.shared_expert_gate = load_f16(loader, arena, prefix + ".shared_expert_gate.weight", 0.0f, stream);
@@ -248,55 +255,181 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     }
 
     const bool offload_trellis = (moe_host_store != nullptr && layer_idx >= 0);
+    const int eff_vram_e = (!offload_trellis && vram_experts > 0 && vram_experts < E) ? vram_experts : E;
+    moe.num_vram_experts = eff_vram_e;
+    moe.d_expert_to_vram = nullptr;
+    moe.cpu_offload = nullptr;
 
-    uint16_t* g_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
-    half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
-    half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
+    if (offload_trellis || eff_vram_e == E) {
+        uint16_t* g_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
+        half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
+        half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-    uint16_t* u_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
-    half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
-    half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
+        uint16_t* u_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
+        half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
+        half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-    uint16_t* d_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
-    half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
-    half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
+        uint16_t* d_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
+        half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
+        half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
-    // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-    auto load_family = [&](const char* proj, MoeTensorKind kind, size_t ts,
-                           uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
-        std::vector<uint16_t> h_tr;
-        if (!offload_trellis) h_tr.resize(E * ts);
-        std::vector<half> hb1(E * s1_dim);
-        std::vector<half> hb2(E * s2_dim);
+        // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
+        auto load_family = [&](const char* proj, MoeTensorKind kind, size_t ts,
+                               uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+            std::vector<uint16_t> h_tr;
+            if (!offload_trellis) h_tr.resize(E * ts);
+            std::vector<half> hb1(E * s1_dim);
+            std::vector<half> hb2(E * s2_dim);
+            for (int e = 0; e < E; ++e) {
+                std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
+                if (loader.get_info(ep + ".trellis").nbytes != ts * sizeof(uint16_t)) {
+                    throw std::runtime_error("Heterogeneous per-expert EXL3 bit widths are not supported: " + ep);
+                }
+                if (offload_trellis) {
+                    loader.copy_to_host(ep + ".trellis",
+                                        moe_host_store->host_expert_ptr(layer_idx, e, kind), ts * sizeof(uint16_t));
+                } else {
+                    loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * ts, ts * sizeof(uint16_t));
+                }
+                loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
+                loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
+            }
+            if (!offload_trellis) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * ts * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+
+        load_family("gate_proj", MoeTensorKind::Gate, moe.gate_trellis_stride, g_tr, g_su, g_sv, H, I);
+        load_family("up_proj",   MoeTensorKind::Up,   moe.up_trellis_stride,   u_tr, u_su, u_sv, H, I);
+        load_family("down_proj", MoeTensorKind::Down, moe.down_trellis_stride, d_tr, d_su, d_sv, I, H);
+
+        moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
+        moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
+        moe.down_trellis = d_tr; moe.down_suh = d_su; moe.down_svh = d_sv;
+        return;
+    }
+
+    // Issue #37: Hybrid VRAM Hot + DDR5 CPU Cold EXL3 Routed-Expert Placement!
+    // Rank experts using external router histogram (`--hot-experts`) if supplied, else L2 norm of router_gate[e].
+    std::vector<int> ranked;
+    ranked.reserve(E);
+    if (hot_order != nullptr && !hot_order->empty()) {
+        std::vector<uint8_t> seen(E, 0);
+        for (int e : *hot_order) {
+            if (e >= 0 && e < E && !seen[e]) { seen[e] = 1; ranked.push_back(e); }
+        }
+        for (int e = 0; e < E; ++e) if (!seen[e]) ranked.push_back(e);
+    } else {
+        const auto& rinfo = loader.get_info(prefix + ".gate.weight");
+        const void* raw = loader.raw_ptr(prefix + ".gate.weight");
+        std::vector<std::pair<double, int>> norms(E);
         for (int e = 0; e < E; ++e) {
-            std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
+            double sq = 0.0;
+            if (rinfo.dtype == "F16") {
+                const half* p = static_cast<const half*>(raw) + static_cast<size_t>(e) * H;
+                for (size_t d = 0; d < H; ++d) { double v = __half2float(p[d]); sq += v * v; }
+            } else if (rinfo.dtype == "BF16") {
+                const uint16_t* p = static_cast<const uint16_t*>(raw) + static_cast<size_t>(e) * H;
+                for (size_t d = 0; d < H; ++d) { double v = bf16_bits_to_float(p[d]); sq += v * v; }
+            } else {
+                const float* p = static_cast<const float*>(raw) + static_cast<size_t>(e) * H;
+                for (size_t d = 0; d < H; ++d) { double v = p[d]; sq += v * v; }
+            }
+            norms[e] = {sq, e};
+        }
+        std::sort(norms.begin(), norms.end(), [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        for (const auto& kv : norms) ranked.push_back(kv.second);
+    }
+
+    auto blk = std::make_unique<CpuExl3LayerBlock>();
+    blk->num_experts       = E;
+    blk->num_vram_experts  = eff_vram_e;
+    blk->num_host_experts  = E - eff_vram_e;
+    blk->hidden_size       = static_cast<int>(H);
+    blk->intermediate_size = static_cast<int>(I);
+    blk->gate_bits_x2      = moe.gate_bits_x2;
+    blk->up_bits_x2        = moe.up_bits_x2;
+    blk->down_bits_x2      = moe.down_bits_x2;
+    blk->gate_codebook     = static_cast<uint8_t>(moe.gate_codebook);
+    blk->up_codebook       = static_cast<uint8_t>(moe.up_codebook);
+    blk->down_codebook     = static_cast<uint8_t>(moe.down_codebook);
+    blk->gate_trellis_stride = moe.gate_trellis_stride;
+    blk->up_trellis_stride   = moe.up_trellis_stride;
+    blk->down_trellis_stride = moe.down_trellis_stride;
+    blk->expert_to_vram.assign(E, -1);
+    blk->expert_to_host.assign(E, -1);
+    for (int i = 0; i < E; ++i) {
+        const int e = ranked[static_cast<size_t>(i)];
+        if (i < eff_vram_e) blk->expert_to_vram[e] = i;
+        else                blk->expert_to_host[e] = i - eff_vram_e;
+    }
+
+    const int C = blk->num_host_experts;
+    uint16_t* g_tr = arena.alloc_typed<uint16_t>(static_cast<size_t>(eff_vram_e) * moe.gate_trellis_stride, "moe.hot.gate.tr");
+    half* g_su     = arena.alloc_typed<half>(static_cast<size_t>(eff_vram_e) * H, "moe.hot.gate.suh");
+    half* g_sv     = arena.alloc_typed<half>(static_cast<size_t>(eff_vram_e) * I, "moe.hot.gate.svh");
+    uint16_t* u_tr = arena.alloc_typed<uint16_t>(static_cast<size_t>(eff_vram_e) * moe.up_trellis_stride, "moe.hot.up.tr");
+    half* u_su     = arena.alloc_typed<half>(static_cast<size_t>(eff_vram_e) * H, "moe.hot.up.suh");
+    half* u_sv     = arena.alloc_typed<half>(static_cast<size_t>(eff_vram_e) * I, "moe.hot.up.svh");
+    uint16_t* d_tr = arena.alloc_typed<uint16_t>(static_cast<size_t>(eff_vram_e) * moe.down_trellis_stride, "moe.hot.down.tr");
+    half* d_su     = arena.alloc_typed<half>(static_cast<size_t>(eff_vram_e) * I, "moe.hot.down.suh");
+    half* d_sv     = arena.alloc_typed<half>(static_cast<size_t>(eff_vram_e) * H, "moe.hot.down.svh");
+
+    auto load_split_family = [&](const char* proj, size_t ts,
+                                 uint16_t* d_t, half* d_s1, half* d_s2,
+                                 std::vector<uint16_t>& c_t, std::vector<uint16_t>& c_s1, std::vector<uint16_t>& c_s2,
+                                 size_t s1_dim, size_t s2_dim) {
+        std::vector<uint16_t> hv_tr(static_cast<size_t>(eff_vram_e) * ts);
+        std::vector<half>     hv_s1(static_cast<size_t>(eff_vram_e) * s1_dim);
+        std::vector<half>     hv_s2(static_cast<size_t>(eff_vram_e) * s2_dim);
+        c_t.resize(static_cast<size_t>(C) * ts);
+        c_s1.resize(static_cast<size_t>(C) * s1_dim);
+        c_s2.resize(static_cast<size_t>(C) * s2_dim);
+        for (int e = 0; e < E; ++e) {
+            const std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
             if (loader.get_info(ep + ".trellis").nbytes != ts * sizeof(uint16_t)) {
                 throw std::runtime_error("Heterogeneous per-expert EXL3 bit widths are not supported: " + ep);
             }
-            if (offload_trellis) {
-                loader.copy_to_host(ep + ".trellis",
-                                    moe_host_store->host_expert_ptr(layer_idx, e, kind), ts * sizeof(uint16_t));
+            const int vs = blk->expert_to_vram[e];
+            if (vs >= 0) {
+                loader.copy_to_host(ep + ".trellis", hv_tr.data() + static_cast<size_t>(vs) * ts, ts * sizeof(uint16_t));
+                loader.copy_to_host(ep + ".suh", hv_s1.data() + static_cast<size_t>(vs) * s1_dim, s1_dim * 2);
+                loader.copy_to_host(ep + ".svh", hv_s2.data() + static_cast<size_t>(vs) * s2_dim, s2_dim * 2);
             } else {
-                loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * ts, ts * sizeof(uint16_t));
+                const int hs = blk->expert_to_host[e];
+                loader.copy_to_host(ep + ".trellis", c_t.data() + static_cast<size_t>(hs) * ts, ts * sizeof(uint16_t));
+                loader.copy_to_host(ep + ".suh", c_s1.data() + static_cast<size_t>(hs) * s1_dim, s1_dim * 2);
+                loader.copy_to_host(ep + ".svh", c_s2.data() + static_cast<size_t>(hs) * s2_dim, s2_dim * 2);
             }
-            loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
-            loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
         }
-        if (!offload_trellis) {
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * ts * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
-        }
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_t,  hv_tr.data(), hv_tr.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hv_s1.data(), hv_s1.size() * sizeof(half), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hv_s2.data(), hv_s2.size() * sizeof(half), cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    load_family("gate_proj", MoeTensorKind::Gate, moe.gate_trellis_stride, g_tr, g_su, g_sv, H, I);
-    load_family("up_proj",   MoeTensorKind::Up,   moe.up_trellis_stride,   u_tr, u_su, u_sv, H, I);
-    load_family("down_proj", MoeTensorKind::Down, moe.down_trellis_stride, d_tr, d_su, d_sv, I, H);
+    load_split_family("gate_proj", moe.gate_trellis_stride, g_tr, g_su, g_sv,
+                      blk->gate_trellis, blk->gate_suh, blk->gate_svh, H, I);
+    load_split_family("up_proj",   moe.up_trellis_stride,   u_tr, u_su, u_sv,
+                      blk->up_trellis,   blk->up_suh,   blk->up_svh,   H, I);
+    load_split_family("down_proj", moe.down_trellis_stride, d_tr, d_su, d_sv,
+                      blk->down_trellis, blk->down_suh, blk->down_svh, I, H);
+
+    int32_t* d_map = arena.alloc_typed<int32_t>(E, "moe.expert_to_vram");
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_map, blk->expert_to_vram.data(), E * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
 
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
     moe.down_trellis = d_tr; moe.down_suh = d_su; moe.down_svh = d_sv;
+    moe.d_expert_to_vram = d_map;
+    moe.cpu_offload = blk.get();
+    if (out_cpu_block != nullptr) *out_cpu_block = std::move(blk);
 }
 
 void load_qsa_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
@@ -328,17 +461,161 @@ void load_gdn_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
 
 } // namespace
 
+ModelArchConfig ModelArchConfig::load_from_json_file(const std::string& json_path) {
+    ModelArchConfig cfg{};
+    std::ifstream f(json_path);
+    if (!f) throw std::runtime_error("Cannot open model config.json: " + json_path);
+    nlohmann::json root = nlohmann::json::parse(f);
+    const nlohmann::json& tc = (root.contains("text_config") && root["text_config"].is_object())
+        ? root["text_config"] : root;
+
+    auto rd_int = [&](const char* k, int def_v) -> int {
+        return (tc.contains(k) && tc[k].is_number_integer()) ? tc[k].get<int>() : def_v;
+    };
+    auto rd_flt = [&](const char* k, float def_v) -> float {
+        return (tc.contains(k) && tc[k].is_number()) ? tc[k].get<float>() : def_v;
+    };
+
+    cfg.num_layers               = rd_int("num_hidden_layers", cfg.num_layers);
+    cfg.hidden_size              = rd_int("hidden_size", cfg.hidden_size);
+    cfg.hc_mult                  = rd_int("hc_count", cfg.hc_mult);
+    cfg.hc_rank                  = rd_int("hc_lowrank", cfg.hc_rank);
+    cfg.vocab_size               = rd_int("vocab_size", cfg.vocab_size);
+    cfg.max_position_embeddings  = rd_int("max_position_embeddings", cfg.max_position_embeddings);
+    cfg.num_experts              = rd_int("num_experts", cfg.num_experts);
+    cfg.top_k                    = rd_int("num_experts_per_tok", cfg.top_k);
+    cfg.moe_intermediate_size    = rd_int("moe_intermediate_size", cfg.moe_intermediate_size);
+    cfg.shared_intermediate_size = rd_int("shared_expert_intermediate_size", cfg.shared_intermediate_size);
+    cfg.qsa_num_q_heads          = rd_int("num_attention_heads", cfg.qsa_num_q_heads);
+    cfg.qsa_num_kv_heads         = rd_int("num_key_value_heads", cfg.qsa_num_kv_heads);
+    cfg.qsa_head_dim             = rd_int("head_dim", cfg.qsa_head_dim);
+    cfg.qsa_idx_q_heads          = rd_int("indexer_n_heads", cfg.qsa_idx_q_heads);
+    cfg.qsa_idx_head_dim         = rd_int("indexer_head_dim", cfg.qsa_idx_head_dim);
+    cfg.qsa_idx_compress         = rd_int("indexer_compress_ratio", cfg.qsa_idx_compress);
+    cfg.qsa_idx_budget           = rd_int("indexer_budget", cfg.qsa_idx_budget);
+    cfg.gdn_num_k_heads          = rd_int("linear_num_key_heads", cfg.gdn_num_k_heads);
+    cfg.gdn_num_v_heads          = rd_int("linear_num_value_heads", cfg.gdn_num_v_heads);
+    cfg.gdn_k_head_dim           = rd_int("linear_key_head_dim", cfg.gdn_k_head_dim);
+    cfg.gdn_v_head_dim           = rd_int("linear_value_head_dim", cfg.gdn_v_head_dim);
+    cfg.gdn_conv_k               = rd_int("linear_conv_kernel_dim", cfg.gdn_conv_k);
+    cfg.rms_norm_eps             = rd_flt("rms_norm_eps", cfg.rms_norm_eps);
+
+    if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
+        const auto& rp = tc["rope_parameters"];
+        if (rp.contains("rope_theta") && rp["rope_theta"].is_number()) {
+            cfg.qsa_rope_theta = rp["rope_theta"].get<float>();
+        }
+        if (rp.contains("partial_rotary_factor") && rp["partial_rotary_factor"].is_number()) {
+            cfg.qsa_rope_dim = static_cast<int>(std::lround(rp["partial_rotary_factor"].get<double>() * cfg.qsa_head_dim));
+        }
+    } else if (tc.contains("rope_theta") && tc["rope_theta"].is_number()) {
+        cfg.qsa_rope_theta = tc["rope_theta"].get<float>();
+    }
+
+    cfg.layer_is_qsa.assign(static_cast<size_t>(std::max(0, cfg.num_layers)), 0u);
+    if (tc.contains("layer_types") && tc["layer_types"].is_array() &&
+        static_cast<int>(tc["layer_types"].size()) == cfg.num_layers) {
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string t = tc["layer_types"][static_cast<size_t>(l)].get<std::string>();
+            cfg.layer_is_qsa[static_cast<size_t>(l)] = (t == "full_attention") ? 1u : 0u;
+        }
+    } else {
+        const int interval = std::max(1, rd_int("full_attention_interval", 4));
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            cfg.layer_is_qsa[static_cast<size_t>(l)] = ((l % interval) == (interval - 1)) ? 1u : 0u;
+        }
+    }
+    cfg.loaded_from_config_json = true;
+    return cfg;
+}
+
+ModelArchConfig ModelArchConfig::load_from_model_dir(const std::string& model_dir) {
+    const auto p = std::filesystem::path(model_dir) / "config.json";
+    if (std::filesystem::is_regular_file(p)) {
+        return load_from_json_file(p.string());
+    }
+    ModelArchConfig def{};
+    def.layer_is_qsa.resize(ModelConfig::NUM_LAYERS, 0u);
+    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+        def.layer_is_qsa[static_cast<size_t>(l)] = ModelConfig::is_qsa_layer(l) ? 1u : 0u;
+    }
+    return def;
+}
+
+void ModelArchConfig::validate_exl3_runtime() const {
+    if (num_layers <= 0 || num_layers > ModelConfig::NUM_LAYERS) {
+        throw std::runtime_error("ModelArchConfig: unsupported num_hidden_layers=" + std::to_string(num_layers) +
+                                 " (compiled max=" + std::to_string(ModelConfig::NUM_LAYERS) + ")");
+    }
+    if (hidden_size != ModelConfig::HIDDEN_SIZE ||
+        qsa_head_dim != ModelConfig::QSA_HEAD_DIM ||
+        gdn_k_head_dim != ModelConfig::GDN_K_HEAD_DIM ||
+        gdn_v_head_dim != ModelConfig::GDN_V_HEAD_DIM) {
+        throw std::runtime_error("ModelArchConfig: unsupported head/hidden dims (H=" + std::to_string(hidden_size) +
+                                 ", qsa_hd=" + std::to_string(qsa_head_dim) +
+                                 ", gdn_hd=" + std::to_string(gdn_k_head_dim) + ")");
+    }
+    if (num_experts != ModelConfig::NUM_EXPERTS || top_k != ModelConfig::TOP_K ||
+        moe_intermediate_size != ModelConfig::MOE_INTERMEDIATE) {
+        throw std::runtime_error("ModelArchConfig: unsupported MoE dims (E=" + std::to_string(num_experts) +
+                                 ", top_k=" + std::to_string(top_k) +
+                                 ", inter=" + std::to_string(moe_intermediate_size) + ")");
+    }
+}
+
+static std::vector<std::vector<int>> load_hot_experts_file(const std::string& path, int num_layers) {
+    std::vector<std::vector<int>> per_layer(static_cast<size_t>(num_layers));
+    if (path.empty()) return per_layer;
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("Cannot open --hot-experts file: " + path);
+    std::string line;
+    int l = 0;
+    while (l < num_layers && std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::string tok;
+        while (iss >> tok) {
+            if (tok.back() == ':' || tok.find("layer") != std::string::npos) continue;
+            try {
+                int id = std::stoi(tok);
+                if (id >= 0 && id < ModelConfig::NUM_EXPERTS) per_layer[static_cast<size_t>(l)].push_back(id);
+            } catch (...) {}
+        }
+        ++l;
+    }
+    return per_layer;
+}
+
 void Qwen4ModelWeights::load(const std::string& model_dir,
                              StaticGpuArena& arena,
                              HostHugePageDma& host_dma,
                              bool load_mtp,
                              cudaStream_t stream,
+                             const std::string& mtp_model_path,
+                             int vram_experts,
+                             const std::string& hot_experts_path,
                              MappedHostExpertStore* moe_host_store) {
     auto t0 = std::chrono::steady_clock::now();
+    arch = ModelArchConfig::load_from_model_dir(model_dir);
+    arch.validate_exl3_runtime();
+    if (arch.loaded_from_config_json) {
+        std::fprintf(stderr,
+                     "[Arch] Loaded config.json: L=%d (GDN=%d, QSA=%d), H=%d, E=%d top-%d, inter=%d, V=%d\n",
+                     arch.num_layers, arch.num_gdn_layers(), arch.num_qsa_layers(),
+                     arch.hidden_size, arch.num_experts, arch.top_k,
+                     arch.moe_intermediate_size, arch.vocab_size);
+    }
+
     SafetensorsLoader loader;
     loader.open_directory(model_dir);
 
     const size_t start_off = arena.used();
+    cpu_offload_layers.clear();
+    total_host_offload_bytes = 0;
+    const int eff_vram_e = (vram_experts > 0 && vram_experts < ModelConfig::NUM_EXPERTS)
+        ? vram_experts : ModelConfig::NUM_EXPERTS;
+    vram_experts_per_layer = eff_vram_e;
+    const auto hot_orders = load_hot_experts_file(hot_experts_path, arch.num_layers);
 
     // 1. Host DRAM HugePages: embed_tokens (BF16) + 128 EXL3-4bpw ngram shards + metadata
     loader.copy_to_host("model.language_model.embed_tokens.weight",
@@ -382,11 +659,11 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         HF_CUDA_CHECK(cudaMalloc(&d_hc_stage, size_t(ModelConfig::HC_RANK) * ModelConfig::HC_FLAT_DIM * sizeof(half)));
     }
 
-    // 3. 40 Backbone Layers (30x GDN + 10x QSA + 40x MoE + 80x GatedResidual)
-    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+    // 3. Backbone Layers (driven by config.json arch.num_layers & arch.is_qsa_layer(l))
+    for (int l = 0; l < arch.num_layers; ++l) {
         auto& lw = layers[l];
         lw.layer_idx = l;
-        lw.is_qsa = ModelConfig::is_qsa_layer(l);
+        lw.is_qsa = arch.is_qsa_layer(l);
         const std::string lp = "model.language_model.layers." + std::to_string(l);
 
         lw.attn_hc = load_gated_residual(loader, arena, lp + ".attn_hyper_connection", true, d_hc_stage, stream);
@@ -397,28 +674,57 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         } else {
             load_gdn_block(loader, arena, lp + ".linear_attn", lw.gdn, stream);
         }
-        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, moe_host_store, l);
+        std::unique_ptr<CpuExl3LayerBlock> cpu_blk;
+        const auto* hot_ptr = (!hot_orders[static_cast<size_t>(l)].empty())
+            ? &hot_orders[static_cast<size_t>(l)] : nullptr;
+        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, eff_vram_e, hot_ptr, &cpu_blk,
+                       moe_host_store, l);
+        if (cpu_blk) {
+            total_host_offload_bytes += cpu_blk->host_bytes();
+            cpu_offload_layers.push_back(std::move(cpu_blk));
+        }
     }
 
     // 4. Final combine-less hyper_connection_mixer + 6-bpw lm_head
     final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, d_hc_stage, stream);
     lm_head = load_exl3_linear(loader, arena, "lm_head", ModelConfig::HIDDEN_SIZE, ModelConfig::VOCAB_SIZE, stream);
 
-    // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB)
+    // 5. Optional EXL3 MTP drafter (~432 MiB): bundled in base checkpoint OR standalone --mtp-model sidecar
     mtp.loaded = false;
-    if (load_mtp && loader.has_tensor("mtp.fc_hidden.trellis")) {
-        mtp.pre_fc_norm_hidden_p1 = load_norm_f32(loader, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
-        mtp.pre_fc_norm_embed_p1  = load_norm_f32(loader, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
-        mtp.fc_hidden    = load_exl3_linear(loader, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
-        mtp.fc_embedding = load_exl3_linear(loader, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
-        mtp.layer0.layer_idx = 0;
-        mtp.layer0.is_qsa = true;
-        mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
-        mtp.layer0.mlp_hc  = load_gated_residual(loader, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
-        load_qsa_block(loader, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
-        load_moe_block(loader, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
-        mtp.final_mixer = load_gated_residual(loader, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
-        mtp.loaded = true;
+    bool mtp_from_sidecar = false;
+    if (load_mtp) {
+        SafetensorsLoader sidecar_loader;
+        SafetensorsLoader* mtp_src = &loader;
+        if (!mtp_model_path.empty()) {
+            namespace fs = std::filesystem;
+            if (!fs::exists(mtp_model_path)) {
+                throw std::runtime_error("MTP sidecar path does not exist: " + mtp_model_path);
+            }
+            if (fs::is_directory(mtp_model_path)) {
+                sidecar_loader.open_directory(mtp_model_path);
+            } else {
+                sidecar_loader.open_files({mtp_model_path});
+            }
+            if (!sidecar_loader.has_tensor("mtp.fc_hidden.trellis")) {
+                throw std::runtime_error("MTP sidecar missing required EXL3 tensor 'mtp.fc_hidden.trellis': " + mtp_model_path);
+            }
+            mtp_src = &sidecar_loader;
+            mtp_from_sidecar = true;
+        }
+        if (mtp_src->has_tensor("mtp.fc_hidden.trellis")) {
+            mtp.pre_fc_norm_hidden_p1 = load_norm_f32(*mtp_src, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
+            mtp.pre_fc_norm_embed_p1  = load_norm_f32(*mtp_src, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
+            mtp.fc_hidden    = load_exl3_linear(*mtp_src, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+            mtp.fc_embedding = load_exl3_linear(*mtp_src, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+            mtp.layer0.layer_idx = 0;
+            mtp.layer0.is_qsa = true;
+            mtp.layer0.attn_hc = load_gated_residual(*mtp_src, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
+            mtp.layer0.mlp_hc  = load_gated_residual(*mtp_src, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
+            load_qsa_block(*mtp_src, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
+            load_moe_block(*mtp_src, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
+            mtp.final_mixer = load_gated_residual(*mtp_src, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
+            mtp.loaded = true;
+        }
     }
     if (d_hc_stage != nullptr) {
         (void)cudaFree(d_hc_stage);
@@ -433,9 +739,14 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     total_gpu_weight_bytes = arena.used() - start_off;
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[Weights] Loaded Qwen4-35B-A3B (mtp=%s) into static GPU arena: %.2f MiB in %.2fs\n",
-                 mtp.loaded ? "ON" : "OFF",
-                 double(total_gpu_weight_bytes) / (1024.0 * 1024.0), secs);
+                 "[Weights] Loaded Qwen4-35B-A3B (mtp=%s, vram_experts=%d/%d) into static GPU arena: %.2f MiB VRAM%s in %.2fs\n",
+                 mtp.loaded ? (mtp_from_sidecar ? "ON[sidecar]" : "ON[bundled]") : "OFF",
+                 vram_experts_per_layer, ModelConfig::NUM_EXPERTS,
+                 double(total_gpu_weight_bytes) / (1024.0 * 1024.0),
+                 total_host_offload_bytes > 0
+                     ? (" + " + std::to_string(static_cast<int>(total_host_offload_bytes / (1024ULL * 1024ULL))) + " MiB DDR5 cold experts").c_str()
+                     : "",
+                 secs);
 }
 
 
