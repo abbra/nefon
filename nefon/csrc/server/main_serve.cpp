@@ -246,6 +246,44 @@ int main(int argc, char** argv) {
         }
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // UMA memory safety guard: on integrated APUs (e.g. Radeon 890M), VRAM arena and host
+    // prefix ring share the same system RAM pool. Cap their combined footprint to ~78% of live
+    // MemAvailable (-1.5 GiB OS/embed margin) so heavy configs cannot trigger the Linux OOM killer.
+    if (std::getenv("NEFON_NO_UMA_CAP") == nullptr && startup_pf.ram_avail_gib > 4.0) {
+        cudaDeviceProp uma_p{};
+        if (cudaGetDeviceProperties(&uma_p, opt.ecfg.device_id) == cudaSuccess && uma_p.integrated != 0) {
+            const double safe_total_gib = std::max(4.0, startup_pf.ram_avail_gib * 0.78 - 1.5);
+            double arena_gib = (opt.ecfg.vram_arena_mib > 0)
+                ? (double(opt.ecfg.vram_arena_mib) / 1024.0)
+                : (startup_pf.vram_total_gib * 0.75);
+            const size_t orig_ring = opt.ecfg.prefix_ring_gib;
+            const size_t orig_arena = opt.ecfg.vram_arena_mib;
+            if (opt.ecfg.alloc_prefix_ring && arena_gib + double(opt.ecfg.prefix_ring_gib) > safe_total_gib) {
+                const double avail_ring = std::max(0.0, safe_total_gib - arena_gib);
+                const size_t capped_ring = static_cast<size_t>(std::floor(avail_ring));
+                if (capped_ring < opt.ecfg.prefix_ring_gib) {
+                    opt.ecfg.prefix_ring_gib = std::max<size_t>(capped_ring, (avail_ring >= 1.0) ? 1 : 0);
+                    if (opt.ecfg.prefix_ring_gib == 0) opt.ecfg.alloc_prefix_ring = false;
+                }
+            }
+            if (arena_gib > safe_total_gib && safe_total_gib >= 8.0) {
+                const size_t capped_mib = (static_cast<size_t>(safe_total_gib * 1024.0) / 256ULL) * 256ULL;
+                if (capped_mib >= 8192 && (opt.ecfg.vram_arena_mib == 0 || capped_mib < opt.ecfg.vram_arena_mib)) {
+                    opt.ecfg.vram_arena_mib = capped_mib;
+                    opt.vram_arena_explicit = true;
+                }
+            }
+            if (opt.ecfg.prefix_ring_gib != orig_ring || opt.ecfg.vram_arena_mib != orig_arena) {
+                std::fprintf(stderr,
+                             "[nefon-serve] UMA memory guard (%s, MemAvail=%.1f GiB): capped arena=%zu MiB, prefix_ring=%zu GiB (override with NEFON_NO_UMA_CAP=1)\n",
+                             uma_p.gcnArchName, startup_pf.ram_avail_gib,
+                             opt.ecfg.vram_arena_mib, opt.ecfg.prefix_ring_gib);
+            }
+        }
+    }
+#endif
+
     apply_serve_cli_env(opt);
     if (opt.ecfg.session_resume) {
         g_shutdown_timeout_s.store(30, std::memory_order_relaxed);

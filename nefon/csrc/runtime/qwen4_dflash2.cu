@@ -610,6 +610,89 @@ __global__ void __launch_bounds__(128) k_q4df2_gemm_q4(
     }
 }
 
+// 3c. Fused Q4 Gate+Up+SiLU GEMM (1 <= M <= 8, K % 32 == 0): reads A once, computes silu(gate)*up in registers
+template <int TILE_M>
+__global__ void __launch_bounds__(128) k_q4df2_gemm_gate_up_silu_q4(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ Wg_q4,
+    const __nv_bfloat16* __restrict__ Wg_sc,
+    const uint8_t* __restrict__ Wu_q4,
+    const __nv_bfloat16* __restrict__ Wu_sc,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const int cnt = min(TILE_M, M);
+    const int K32 = K >> 5;
+    const uint4* wg32 = reinterpret_cast<const uint4*>(Wg_q4 + (size_t)row * (K >> 1));
+    const uint4* wu32 = reinterpret_cast<const uint4*>(Wu_q4 + (size_t)row * (K >> 1));
+    const __nv_bfloat16* scg_row = Wg_sc + (size_t)row * K32;
+    const __nv_bfloat16* scu_row = Wu_sc + (size_t)row * K32;
+
+    float acc_g[TILE_M], acc_u[TILE_M];
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
+
+    for (int blk = lane; blk < K32; blk += 32) {
+        const uint4 wgv = wg32[blk];
+        const uint4 wuv = wu32[blk];
+        const float scg = bf16_to_f32(scg_row[blk]);
+        const float scu = bf16_to_f32(scu_row[blk]);
+        const uint32_t wg_w[4] = {wgv.x, wgv.y, wgv.z, wgv.w};
+        const uint32_t wu_w[4] = {wuv.x, wuv.y, wuv.z, wuv.w};
+        float wgf[32], wuf[32];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t gw = wg_w[p];
+            const uint32_t uw = wu_w[p];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t gb = (gw >> (j * 8)) & 0xFFu;
+                const uint32_t ub = (uw >> (j * 8)) & 0xFFu;
+                wgf[p * 8 + j * 2 + 0] = float(int(gb & 0x0Fu) - 8) * scg;
+                wgf[p * 8 + j * 2 + 1] = float(int(gb >> 4) - 8) * scg;
+                wuf[p * 8 + j * 2 + 0] = float(int(ub & 0x0Fu) - 8) * scu;
+                wuf[p * 8 + j * 2 + 1] = float(int(ub >> 4) - 8) * scu;
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < TILE_M; ++m) {
+            if (m < cnt) {
+                const uint4* x8 = reinterpret_cast<const uint4*>(A + (size_t)m * K) + blk * 4;
+                float dg = 0.0f, du = 0.0f;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint4 xv = x8[g];
+                    const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float xf = bf16_to_f32(xb[i]);
+                        dg = fmaf(wgf[g * 8 + i], xf, dg);
+                        du = fmaf(wuf[g * 8 + i], xf, du);
+                    }
+                }
+                acc_g[m] += dg;
+                acc_u[m] += du;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        if (m < cnt) {
+            const float g = warp_sum(acc_g[m]);
+            const float u = warp_sum(acc_u[m]);
+            if (lane == 0) {
+                const float sg = g / (1.0f + expf(-g));
+                C[(size_t)m * N + row] = f32_to_bf16(sg * u);
+            }
+        }
+    }
+}
+
 // 4. Weighted RMSNorm [M, H] BF16 -> [M, H] BF16
 __global__ void __launch_bounds__(256) k_q4df2_rmsnorm(
     const __nv_bfloat16* __restrict__ x,
@@ -1699,6 +1782,12 @@ void Qwen4DFlash2::forward_block8_hidden(
                     d_act_q8_, d_act_sc_,
                     static_cast<const int8_t*>(lw.gate_proj.w), lw.gate_proj.scale,
                     static_cast<const int8_t*>(lw.up_proj.w),   lw.up_proj.scale,
+                    d_gate_, BLOCK_SIZE, INTER, H);
+            } else if (prec_ == WeightPrec::Q4) {
+                k_q4df2_gemm_gate_up_silu_q4<8><<<(INTER + 3) / 4, 128, 0, stream>>>(
+                    d_conv_out_,
+                    static_cast<const uint8_t*>(lw.gate_proj.w), lw.gate_proj.scale,
+                    static_cast<const uint8_t*>(lw.up_proj.w),   lw.up_proj.scale,
                     d_gate_, BLOCK_SIZE, INTER, H);
             } else {
                 launch_gemm(d_conv_out_, lw.gate_proj, d_gate_, BLOCK_SIZE, INTER, H);
