@@ -15,7 +15,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#29](https://github.com/catonooka/nefon/issues/29) | **P0** | DONE (`PR #119`) | `performance`, `cuda`, `rocm` | perf(runtime): Extend 40-layer CUDA/HIP Graph capture to `--mtp` draft loops, bucketed verify widths, and TPOT jitter metrics |
 | [#30](https://github.com/catonooka/nefon/issues/30) | **P0** | DONE (`PR #117`) | `performance`, `memory` | perf(memory): Implement Layer-0 lookahead async `io_uring` NVMe prefetch for 20.5B/51B Engram (PLE) tables |
 | [#31](https://github.com/catonooka/nefon/issues/31) | **P1** | DONE (`PR #43, #44`) | `enhancement`, `memory`, `long-context` | feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context |
-| [#32](https://github.com/catonooka/nefon/issues/32) | **P2** | TODO in `v0.4.13` | `experiment`, `memory`, `prefix-cache` | feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills |
+| [#32](https://github.com/catonooka/nefon/issues/32) | **P2** | DONE (`v0.7.20`, [PR #130](https://github.com/catonooka/nefon/pull/130)) | `experiment`, `memory`, `prefix-cache` | feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills |
 | [#33](https://github.com/catonooka/nefon/issues/33) | **P1** | DONE (`v0.7.16`, [PR #126](https://github.com/catonooka/nefon/pull/126)) | `enhancement`, `speculative-decoding` | feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix |
 | [#34](https://github.com/catonooka/nefon/issues/34) | **P1** | DONE (`v0.7.18`, [PR #128](https://github.com/catonooka/nefon/pull/128)) | `experiment`, `speculative-decoding`, `performance` | perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification |
 | [#35](https://github.com/catonooka/nefon/issues/35) | **P2** | DONE (`v0.7.15`, [PR #125](https://github.com/catonooka/nefon/pull/125)) | `enhancement`, `serving`, `performance` | feat(serving): Add Copy-on-Write GDN state and refcounted paged QSA KV to continuous micro-batching (`B=2..8`) |
@@ -55,7 +55,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 - [x] **[#31](https://github.com/catonooka/nefon/issues/31) — [P1] feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context** *(DONE via PR #43 & #44)*
   - **Labels:** `P1`, `enhancement`, `memory`, `long-context`
   - **Target:** Enable lossless **512K–1M** context execution on a single **24 GB GPU** (without lossy Mode B compaction) with **< 20%** decode throughput drop and 100% needle recall.
-- [ ] **[#32](https://github.com/catonooka/nefon/issues/32) — [P2] feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills** *(TODO in `v0.4.13`)*
+- [x] **[#32](https://github.com/catonooka/nefon/issues/32) — [P2] feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills** *(DONE in `v0.7.20`, [PR #130](https://github.com/catonooka/nefon/pull/130))*
   - **Labels:** `P2`, `experiment`, `memory`, `prefix-cache`
   - **Target:** Cut L2 RAM and L3 NVMe prefix spill footprint by **4–8x** while preserving RULER multi-needle retrieval scores within **< 1%** of uncompacted KVarN spills.
 
