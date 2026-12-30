@@ -17,7 +17,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 | [#31](https://github.com/catonooka/nefon/issues/31) | **P1** | DONE (`PR #43, #44`) | `enhancement`, `memory`, `long-context` | feat(kv-cache): Decouple QSA Compressed Index Keys (L1 VRAM) from unselected Main KV (L2 Host RAM) for 512K–1M context |
 | [#32](https://github.com/catonooka/nefon/issues/32) | **P2** | TODO in `v0.4.13` | `experiment`, `memory`, `prefix-cache` | feat(kv-cache): Experiment with Attention-Matching KV compaction for L2/L3 prefix spills |
 | [#33](https://github.com/catonooka/nefon/issues/33) | **P1** | DONE (`v0.7.16`, [PR #126](https://github.com/catonooka/nefon/pull/126)) | `enhancement`, `speculative-decoding` | feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix |
-| [#34](https://github.com/catonooka/nefon/issues/34) | **P1** | PARTIAL in `v0.4.13` | `experiment`, `speculative-decoding`, `performance` | perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification |
+| [#34](https://github.com/catonooka/nefon/issues/34) | **P1** | DONE (`v0.7.18`, [PR #128](https://github.com/catonooka/nefon/pull/128)) | `experiment`, `speculative-decoding`, `performance` | perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification |
 | [#35](https://github.com/catonooka/nefon/issues/35) | **P2** | DONE (`v0.7.15`, [PR #125](https://github.com/catonooka/nefon/pull/125)) | `enhancement`, `serving`, `performance` | feat(serving): Add Copy-on-Write GDN state and refcounted paged QSA KV to continuous micro-batching (`B=2..8`) |
 | [#36](https://github.com/catonooka/nefon/issues/36) | **P1** | DONE (`PR #76`) | `enhancement`, `tool-calling`, `serving` | feat(serving): Integrate zero-overhead CPU-async FSM constrained decoding for JSON Schema and tool calls |
 | [#37](https://github.com/catonooka/nefon/issues/37) | **P2** | PARTIAL in `v0.4.13` | `enhancement`, `offload`, `compatibility` | feat(offload): Support cold-expert CPU offloading for 16 GB GPUs and `config.json`-driven EXL3 model loading |
@@ -64,7 +64,7 @@ Want to pick up an item? Comment on its GitHub Issue to claim it and review [`CO
 - [x] **[#33](https://github.com/catonooka/nefon/issues/33) — [P1] feat(spec): Standalone EXL3 MTP quantizer/exporter, PrefixRing MTP catch-up, and drafter benchmark matrix** *(DONE in `v0.7.16`, [PR #126](https://github.com/catonooka/nefon/pull/126))*
   - **Labels:** `P1`, `enhancement`, `speculative-decoding`
   - **Target:** Load standalone `~430 MB` EXL3 MTP sidecars cleanly on any checkpoint and publish measured wall-clock `tok/s` + acceptance-rate gains across codegen and `<think>` workloads on CUDA & HIP.
-- [ ] **[#34](https://github.com/catonooka/nefon/issues/34) — [P1] perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification** *(PARTIAL in `v0.4.13`)*
+- [x] **[#34](https://github.com/catonooka/nefon/issues/34) — [P1] perf(spec): Add recursive self-distillation drafter sweeps and expert-coalesced tree verification** *(DONE in `v0.7.18`, [PR #128](https://github.com/catonooka/nefon/pull/128))*
   - **Labels:** `P1`, `experiment`, `speculative-decoding`, `performance`
   - **Target:** Increase mean draft acceptance rate by **+10–15%** on quantized EXL3 checkpoints without increasing unique routed-expert weight reads per verification step, translating directly into net wall-clock `tok/s` gains.
 
