@@ -473,6 +473,26 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.vram_experts_explicit = true;
         }
         else if (a == "--hot-experts") opt.ecfg.hot_experts_path = next();
+        else if (a == "--prefix-spill-compact") opt.ecfg.prefix_spill_compact = true;
+        else if (a == "--no-prefix-spill-compact") opt.ecfg.prefix_spill_compact = false;
+        else if (a == "--prefix-spill-compact-ratio") {
+            int r = std::stoi(next());
+            if (r != 4 && r != 8) {
+                throw std::invalid_argument("--prefix-spill-compact-ratio must be 4 or 8");
+            }
+            opt.ecfg.prefix_spill_compact = true;
+            opt.ecfg.prefix_spill_compact_ratio = r;
+        }
+        else if (a == "--prefix-spill-compact-min-hits") {
+            int mh = std::stoi(next());
+            if (mh < 0) throw std::invalid_argument("--prefix-spill-compact-min-hits must be >= 0");
+            opt.ecfg.prefix_spill_compact_min_hits = mh;
+        }
+        else if (a == "--prefix-spill-compact-cos") {
+            float c = std::stof(next());
+            if (!(c >= 0.0f && c <= 1.0f)) throw std::invalid_argument("--prefix-spill-compact-cos must be in [0.0, 1.0]");
+            opt.ecfg.prefix_spill_compact_cos = c;
+        }
         else if (a == "--moe-tail-skip") {
             float ts = std::stof(next());
             if (!(ts >= 0.0f) || ts > 0.5f) throw std::invalid_argument("--moe-tail-skip must be in [0.0, 0.5]");
@@ -611,7 +631,7 @@ inline void print_serve_usage() {
     std::printf("Usage: nefon-serve [--config <file.json>] [--preset <balanced|long-context|low-vram|auto>] [--save-preset <file.json>] [--doctor] [--list-models] [--dry-run] [--inspect-model] [--init-config [--interactive]] [--install-service] --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
-                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
+                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--prefix-spill-compact] [--prefix-spill-compact-ratio <4|8>] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
                 "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--mtp-model <path>] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--no-dflash2] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "

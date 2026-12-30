@@ -70,7 +70,8 @@ public:
     // `model_fp` identifies the model/tokenizer/decensor fingerprint so files from another model
     // revision or decensor config are never cross-loaded.
     bool init(const std::string& dir, size_t max_bytes, size_t kv_payload_bytes, size_t state_payload_bytes,
-              uint32_t kv_layout_tag = 0, uint64_t model_fp = 0, bool scan_siblings = false);
+              uint32_t kv_layout_tag = 0, uint64_t model_fp = 0, bool scan_siblings = false,
+              bool allow_variable_kv = false);
     void release();
     // Blocks until all queued writes finish. Returns true if enabled, not stopped,
     // and no write/directory-sync errors occurred since the previous flush()
@@ -96,6 +97,8 @@ public:
 
     // Synchronous read directly into a pinned L2 slot buffer (checks pending queue first).
     bool read_kv(Hash128 hash, void* dst_payload, size_t payload_bytes, KvDiskMeta* out_meta = nullptr);
+    // Variable-size KV read supporting compacted (NFKC) and raw payloads when allow_variable_kv is enabled.
+    bool read_kv_var(Hash128 hash, std::vector<uint8_t>& out_payload, KvDiskMeta* out_meta = nullptr);
     bool read_state(Hash128 hash, void* dst_payload, size_t payload_bytes, StateDiskMeta* out_meta = nullptr);
 
     // Per-prefix PHOTON-DSA FP16 GDN checkpoints on L3 disk (keeps 200K+ heap usage ~0).
@@ -176,6 +179,7 @@ private:
 
     std::atomic<bool> enabled_{false};
     bool scan_siblings_ = false;
+    bool allow_variable_kv_ = false;
     std::string dir_;
     std::string kv_dir_;
     std::string st_dir_;

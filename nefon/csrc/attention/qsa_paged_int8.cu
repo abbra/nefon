@@ -287,13 +287,18 @@ void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta)
 #endif
 }
 
-void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode, int num_batch_slots) {
+void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode,
+                                                int num_batch_slots, bool enable_spill_compact) {
     size_t rem_bytes = 0;
     void* base = arena.alloc_remaining(&rem_bytes, "qsa_paged_kv_pool", 256);
 
     kvarn_mode = mode;
     const int k_slots = std::max(1, num_batch_slots);
     kvarn_max_slots = k_slots;
+    d_blk_sel_hits = nullptr;
+    tok_attn_bias = nullptr;
+    has_compacted_bias = false;
+    const bool alloc_compact_meta = enable_spill_compact && (mode == kvarn::KVarNMode::OFF);
     // NEFON_QSA_IDX_INT8=1: allocate INT8 indexer keys + per-block scales instead of the FP16 pool.
     const bool idx_i8 = qsa_idx_int8_enabled();
     const size_t idx_key_bytes = idx_i8 ? sizeof(int8_t) : sizeof(half);
@@ -303,6 +308,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
                                 + align_up(10ULL * 8 * IDX_DIM * sizeof(half), 256);
     const size_t lazy_meta_bytes = align_up(MAX_LAZY_BLOCKS * sizeof(uint8_t), 256)
                                  + align_up(MAX_LAZY_BLOCKS * sizeof(uint32_t), 256)
+                                 + (alloc_compact_meta ? align_up(MAX_LAZY_BLOCKS * sizeof(uint32_t), 256) : 0ULL)
                                  + 256;
     const size_t kvarn_fixed = (mode != kvarn::KVarNMode::OFF)
         ? (align_up(static_cast<size_t>(k_slots) * 10ULL * 128 * KV_HEADS * HEAD_DIM * sizeof(half), 256) * 2
@@ -367,10 +373,13 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     }
 
     // Legacy per-page INT8 footprint across ALL 10 QSA layers (256 tokens/page):
+    const size_t compact_bias_per_page_10L = alloc_compact_meta
+        ? (10ULL * PAGE_SIZE * KV_HEADS * sizeof(half)) : 0ULL;
     const size_t bytes_per_page_10L =
         10ULL * (2ULL * PAGE_SIZE * KV_HEADS * HEAD_DIM * sizeof(int8_t) +
                  2ULL * PAGE_SIZE * KV_HEADS * GROUPS_HEAD * sizeof(half) +
-                 1ULL * BLOCKS_PAGE * (IDX_DIM * idx_key_bytes + idx_scale_per_block_bytes));
+                 1ULL * BLOCKS_PAGE * (IDX_DIM * idx_key_bytes + idx_scale_per_block_bytes))
+        + compact_bias_per_page_10L;
 
     num_pages  = static_cast<int>(usable / bytes_per_page_10L);
     max_tokens = num_pages * PAGE_SIZE;
@@ -405,6 +414,12 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
     d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMemset(d_lazy_max_blk, 0, sizeof(int32_t)));
+    if (alloc_compact_meta) {
+        d_blk_sel_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
+        tok_attn_bias  = static_cast<half*>(slice(10ULL * max_tokens * KV_HEADS * sizeof(half)));
+        HF_CUDA_CHECK(cudaMemset(d_blk_sel_hits, 0, MAX_LAZY_BLOCKS * sizeof(uint32_t)));
+        HF_CUDA_CHECK(cudaMemset(tok_attn_bias,  0, 10ULL * max_tokens * KV_HEADS * sizeof(half)));
+    }
 
     std::fprintf(stderr,
                  "[QSA KV] Allocated %.2f MiB -> %d pages (%d tokens Mode-A exact, up to %dM Mode-B RecGen)\n",
@@ -1978,7 +1993,9 @@ void qsa_select_top512_blocks_kernel(
     const int32_t* __restrict__ d_kv_base = nullptr,
     const int32_t* __restrict__ d_step_causal_end = nullptr,
     const int32_t* const* __restrict__ d_batch_pt_ptrs = nullptr,
-    const int32_t* __restrict__ d_prefill_pt = nullptr
+    const int32_t* __restrict__ d_prefill_pt = nullptr,
+    uint32_t* __restrict__ d_blk_sel_hits = nullptr,
+    int sel_hits_max_blk = 0
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -2289,6 +2306,9 @@ void qsa_select_top512_blocks_kernel(
             if (b < lazy_max_b && d_exact_blk_mask[b] == 0) {
                 atomicAdd(&d_unexact_blk_hits[b], 1u);
             }
+            if (d_blk_sel_hits != nullptr && b >= 0 && b < sel_hits_max_blk) {
+                atomicAdd(&d_blk_sel_hits[b], 1u);
+            }
         }
         __syncthreads();
         if (tid == 0) {
@@ -2319,7 +2339,12 @@ void qsa_select_top512_blocks_kernel(
                 if (w < warp) cta_off += s_warp_cnt[w];
             }
             const uint32_t pos = s_base + cta_off + w_off;
-            if (keep && pos < static_cast<uint32_t>(KSEL)) dst[pos] = b;
+            if (keep && pos < static_cast<uint32_t>(KSEL)) {
+                dst[pos] = b;
+                if (d_blk_sel_hits != nullptr && b >= 0 && b < sel_hits_max_blk) {
+                    atomicAdd(&d_blk_sel_hits[b], 1u);
+                }
+            }
             __syncthreads();
             if (tid == 0) {
                 s_base += s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3]
@@ -2460,7 +2485,8 @@ void qsa_gqa_int8_attend_gate_kernel(
     const int32_t* __restrict__ d_batch_past_len = nullptr,
     const int32_t* __restrict__ d_batch_kv_base = nullptr,
     const int32_t* const* __restrict__ d_batch_pt_ptrs = nullptr,
-    const int32_t* __restrict__ d_prefill_pt = nullptr
+    const int32_t* __restrict__ d_prefill_pt = nullptr,
+    const half* __restrict__ tok_attn_bias = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
@@ -2515,7 +2541,10 @@ void qsa_gqa_int8_attend_gate_kernel(
 
         const char4 v0 = *reinterpret_cast<const char4*>(&vw.x);
         const char4 v1 = *reinterpret_cast<const char4*>(&vw.y);
-        const float logit = dot;
+        float logit = dot;
+        if (tok_attn_bias != nullptr && tok < vram_cap) {
+            logit += __half2float(__ldg(tok_attn_bias + static_cast<size_t>(tok) * 2 + kvh));
+        }
         if (logit > max_l) {
             const float corr = expf(max_l - logit);
             sum_e = sum_e * corr + 1.0f;
@@ -2662,7 +2691,8 @@ void qsa_gqa8_splitkv_attend_kernel(
     const int8_t* __restrict__ t2_ring_k = nullptr, const int8_t* __restrict__ t2_ring_v = nullptr,
     const half* __restrict__ t2_ring_ks = nullptr, const half* __restrict__ t2_ring_vs = nullptr,
     const int32_t* const* __restrict__ d_batch_pt_ptrs = nullptr,
-    const int32_t* __restrict__ d_prefill_pt = nullptr
+    const int32_t* __restrict__ d_prefill_pt = nullptr,
+    const half* __restrict__ tok_attn_bias = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
@@ -2741,6 +2771,9 @@ void qsa_gqa8_splitkv_attend_kernel(
                     if (lazy_max_blk > 0) {
                         const int blk = tok >> 2;
                         if (blk < lazy_max_blk && __ldg(exact_blk_mask + blk) == 0) bp = comp_logit_bias;
+                    }
+                    if (tok_attn_bias != nullptr && tok < vram_cap) {
+                        bp -= __half2float(__ldg(tok_attn_bias + static_cast<size_t>(tok) * 2 + kvh));
                     }
                     s_bias[lt] = bp;
                 }
@@ -3423,7 +3456,8 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
     const uint8_t* __restrict__ exact_blk_mask = nullptr,
     const int32_t* __restrict__ d_lazy_max_blk = nullptr,
-    float comp_logit_bias = 0.0f
+    float comp_logit_bias = 0.0f,
+    const half* __restrict__ tok_attn_bias = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
@@ -3482,6 +3516,7 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     __shared__ int32_t s_blk[4];
     __shared__ uint8_t s_msk[4];
     __shared__ float   s_blk_bias[4];
+    __shared__ float   s_tok_bias[TILE_T];
 
     if (lane < 8) {
         s_max[warp][lane] = -1e30f;
@@ -3544,11 +3579,20 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
                     const uint2 kw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
                     const half  ks = __ldg((in_t2 ? t2_ks : k_scales) + sc_off);
                     *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
+                    if (lane == 0) {
+                        float tb = s_blk_bias[ti >> 2];
+                        if (tok_attn_bias != nullptr && tok < vram_cap) {
+                            tb -= __half2float(__ldg(tok_attn_bias + static_cast<size_t>(tok) * 2 + kvh));
+                        }
+                        s_tok_bias[ti] = tb;
+                    }
                 } else {
                     *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+                    if (lane == 0) s_tok_bias[ti] = 0.0f;
                 }
             } else {
                 *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+                if (lane == 0) s_tok_bias[ti] = 0.0f;
             }
         }
         __syncthreads();
@@ -3593,7 +3637,7 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
             const uint8_t b_msk_l = s_msk[ti_l >> 2];
             const int tok_l = b_id_l * 4 + (ti_l & 3);
             const bool tok_ok = (b_id_l >= 0) && (((b_msk_l >> warp) & 1u) != 0u) && (tok_l <= abs_pos_m);
-            const float b_bias_l = s_blk_bias[ti_l >> 2];
+            const float b_bias_l = s_tok_bias[ti_l];
             #pragma unroll
             for (int qp = 0; qp < 4; ++qp) {
                 const int q = qp * 2 + sub_q;
@@ -3765,7 +3809,8 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     const half* __restrict__ t2_ring_ks = nullptr, const half* __restrict__ t2_ring_vs = nullptr,
     int ring_lo = 0x7fffffff,
     const int32_t* __restrict__ d_step_causal_end = nullptr,
-    const int32_t* __restrict__ d_prefill_pt = nullptr
+    const int32_t* __restrict__ d_prefill_pt = nullptr,
+    const half* __restrict__ tok_attn_bias = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
@@ -3825,6 +3870,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     __shared__ float s_max[8];
     __shared__ float s_sum[8];
     __shared__ float s_blk_bias[8];
+    __shared__ float s_tok_bias[TILE_T];
     __shared__ float s_corr[8];
     __shared__ int   s_need_v; // Total = 21.2 KiB -> 4 CTAs/SM = 32 warps/SM!
 
@@ -3900,8 +3946,16 @@ void qsa_gqa8_int8_attend_prefill_kernel(
                 const uint2 kw = __ldg(reinterpret_cast<const uint2*>(kp + kv_off));
                 const half  ks = __ldg(ksp + sc_off);
                 *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
+                if (lane == 0) {
+                    float tb = s_blk_bias[warp];
+                    if (tok_attn_bias != nullptr && tok < vram_cap) {
+                        tb -= __half2float(__ldg(tok_attn_bias + static_cast<size_t>(tok) * 2 + kvh));
+                    }
+                    s_tok_bias[ti] = tb;
+                }
             } else {
                 *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
+                if (lane == 0) s_tok_bias[ti] = 0.0f;
             }
         }
         __syncthreads();
@@ -3947,7 +4001,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
         {
             const float val = (lane < n_valid)
                 ? (((s_S_part[0][lane][warp] + s_S_part[1][lane][warp]) +
-                    (s_S_part[2][lane][warp] + s_S_part[3][lane][warp])) - s_blk_bias[lane >> 2])
+                    (s_S_part[2][lane][warp] + s_S_part[3][lane][warp])) - s_tok_bias[lane])
                 : -1e30f;
             float tmax = val;
             #pragma unroll
@@ -8019,7 +8073,9 @@ void launch_qsa_forward(
                     nullptr, 0, 0, d_span_starts, m_off,
                     nullptr, nullptr, nullptr, (diag_hard_mask && !coarse_8x && !d_span_starts) || apply_v4_pre, eff_ksel,
                     nullptr, nullptr, 0, 256, 0, 0.65f, nullptr, 0, nullptr,
-                    d_step_causal_end ? (d_step_causal_end + m_off) : nullptr);
+                    d_step_causal_end ? (d_step_causal_end + m_off) : nullptr,
+                    nullptr, d_prefill_page_table,
+                    nullptr, 0);
                 static const int diag_pf_mode = []() {
                     const char* s = std::getenv("HF_DIAG_POST_FILTER");
                     return s ? std::atoi(s) : 0; // 1 = all layers, 2 = qsa[5..9] only
@@ -8115,7 +8171,8 @@ void launch_qsa_forward(
                 ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx, nullptr,
                 prefill_full_k ? 0 : scfg_d.enable_adaptive_k, scfg_d.min_k,
                 prefill_full_k ? 0 : scfg_d.enable_wavefront, scfg_d.wavefront_tau,
-                idx_pool_l, vram_blocks, nullptr, nullptr, nullptr, d_prefill_page_table);
+                idx_pool_l, vram_blocks, nullptr, nullptr, nullptr, d_prefill_page_table,
+                prefill_full_k ? nullptr : kv.d_blk_sel_hits, kv.max_blocks);
             static const int diag_pf_mode_d = []() {
                 const char* s = std::getenv("HF_DIAG_POST_FILTER");
                 return s ? std::atoi(s) : 0;
@@ -8333,6 +8390,8 @@ void launch_qsa_forward(
             auto* p_max = sb.alloc_typed<float>(n_slots);
             auto* p_sum = sb.alloc_typed<float>(n_slots);
             auto* p_acc = sb.alloc_typed<float>(n_slots * ModelConfig::QSA_HEAD_DIM);
+            const half* tok_bias_l = (kv.has_compacted_bias && kv.tok_attn_bias != nullptr)
+                ? (kv.tok_attn_bias + static_cast<size_t>(qsa_ord) * kv.max_tokens * 2) : nullptr;
             qsa_gqa8_splitkv_attend_kernel<<<dim3(S_SPLITS, 2, M), 256, 0, stream>>>(
                 q_f32, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 sel_blks, sel_cnts, p_max, p_sum, p_acc,
@@ -8342,22 +8401,27 @@ void launch_qsa_forward(
                 nullptr, nullptr,
                 t2_b2s_l, t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l,
                 t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l,
-                nullptr, d_prefill_page_table);
+                nullptr, d_prefill_page_table, tok_bias_l);
             qsa_gqa8_splitkv_merge_gate_wht_kernel<false><<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
         } else {
+            const half* tok_bias_l = (kv.has_compacted_bias && kv.tok_attn_bias != nullptr)
+                ? (kv.tok_attn_bias + static_cast<size_t>(qsa_ord) * kv.max_tokens * 2) : nullptr;
             qsa_gqa_int8_attend_gate_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 sel_blks, sel_cnts, qsa.o_proj.suh, attn_f16, past_len, d_past_len, M, false,
                 kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_branch_b_idx,
-                nullptr, nullptr, nullptr, d_prefill_page_table);
+                nullptr, nullptr, nullptr, d_prefill_page_table, tok_bias_l);
         }
         launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
         if (qsa.lora.active() && out_f32 != nullptr) {
             launch_qsa_lora_o_add(attn_f16, qsa.lora, /*prerotated=*/true, out_f32, lin_scratch, M, cublas, stream);
         }
     } else {
-        if (!use_sparse && d_span_starts == nullptr && d_step_causal_end == nullptr && d_prefill_page_table == nullptr) {
+        const half* tok_bias_l = (kv.has_compacted_bias && kv.tok_attn_bias != nullptr)
+            ? (kv.tok_attn_bias + static_cast<size_t>(qsa_ord) * kv.max_tokens * 2) : nullptr;
+        if (!use_sparse && d_span_starts == nullptr && d_step_causal_end == nullptr &&
+            d_prefill_page_table == nullptr && tok_bias_l == nullptr) {
             // 8-Query-Per-CTA Dense Tensor-Core FlashAttention-2 (8x less KV DRAM/L2 & dequant!)
             qsa_gqa8_dense_fa2_8q_kernel<<<dim3((M + 7) / 8, 2), 256, 0, stream>>>(
                 q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
@@ -8453,7 +8517,8 @@ void launch_qsa_forward(
                         use_ring ? t2_rk_l : nullptr, use_ring ? t2_rv_l : nullptr,
                         use_ring ? t2_rks_l : nullptr, use_ring ? t2_rvs_l : nullptr,
                         prefill_ring_lo,
-                        d_step_causal_end ? (d_step_causal_end + m0) : nullptr);
+                        d_step_causal_end ? (d_step_causal_end + m0) : nullptr,
+                        nullptr, tok_bias_l);
                 }
             } else if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr && d_step_causal_end == nullptr && d_prefill_page_table == nullptr) {
                 const int n_groups = (M + 7) / 8;
@@ -8467,7 +8532,7 @@ void launch_qsa_forward(
                     q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                     u_blks, u_msks, u_cnts, attn_f16, past_len, M, query_stride,
                     kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
-                    kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
+                    kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias, tok_bias_l);
             } else {
                 qsa_gqa8_int8_attend_prefill_kernel<<<dim3(M, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
@@ -8476,7 +8541,7 @@ void launch_qsa_forward(
                     kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias,
                     nullptr, nullptr, nullptr, nullptr, nullptr,
                     nullptr, nullptr, nullptr, nullptr, 0x7fffffff,
-                    d_step_causal_end, d_prefill_page_table);
+                    d_step_causal_end, d_prefill_page_table, tok_bias_l);
             }
         }
         launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
@@ -9581,6 +9646,242 @@ int test_mtp_ring_catchup_gpu_parity() {
     cudaFree(d_q); cudaFree(d_iq); cudaFree(d_scores);
     cudaFree(d_gate); cudaFree(d_suh); cudaFree(d_out_dense); cudaFree(d_out_sparse);
     cudaFree(d_sel); cudaFree(d_cnt);
+    cudaStreamDestroy(stream);
+    return fails;
+}
+
+// Issue #32 GPU parity helper (cross-TU safe for CUDA & HIP):
+// Verifies (1) `d_blk_sel_hits` top-512 selection counter increments only selected blocks,
+// (2) `qsa_gqa8_splitkv_attend_kernel` and `qsa_gqa8_int8_attend_prefill_kernel` with
+// Attention-Matching `(k_bar, v_bar, +beta)` + `-1e4` masked duplicate slots match exact
+// uncompacted attention (`max_err < 5e-3`), while omitting `beta` degrades error by > 5x,
+// and (3) `tok_attn_bias == nullptr` gives bit-exact `0.000e+00` parity vs zero bias.
+int test_attn_match_qsa_bias_gpu_parity() {
+    cudaStream_t stream = nullptr;
+    HF_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    constexpr int MAX_TOK   = 4096;
+    constexpr int MAX_BLKS  = MAX_TOK / 4; // 1024 blocks (> 512 so Top-512 radix runs!)
+    constexpr int D         = ModelConfig::QSA_HEAD_DIM; // 256
+    constexpr int G         = ModelConfig::QSA_HEAD_DIM / ModelConfig::KV_QUANT_GROUP; // 8
+    constexpr int Q_DIM     = ModelConfig::QSA_O_IN_DIM; // 4096
+
+    // 1. Verify QSA selection-frequency hit counter on 1024 blocks (512 high-score, 512 low-score)
+    std::vector<float> h_scores(MAX_BLKS, -5.0f);
+    for (int b = 0; b < 512; ++b) {
+        h_scores[b * 2] = 10.0f - 0.01f * static_cast<float>(b); // even blocks are HOT
+    }
+    float*    d_scores = nullptr;
+    int32_t*  d_sel    = nullptr;
+    int32_t*  d_cnt    = nullptr;
+    uint32_t* d_hits   = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_scores, MAX_BLKS * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_sel,    512 * sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_cnt,    sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_hits,   MAX_BLKS * sizeof(uint32_t)));
+    HF_CUDA_CHECK(cudaMemcpy(d_scores, h_scores.data(), MAX_BLKS * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemset(d_hits, 0, MAX_BLKS * sizeof(uint32_t)));
+
+    qsa_select_top512_blocks_kernel<<<1, 256, 0, stream>>>(
+        d_scores, d_sel, d_cnt, MAX_TOK - 1, nullptr, 1, MAX_BLKS, 1,
+        nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
+        512, nullptr, nullptr, 0, 256, 0, 0.65f, nullptr, 0, nullptr,
+        nullptr, nullptr, nullptr, d_hits, MAX_BLKS);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<uint32_t> h_hits(MAX_BLKS, 0u);
+    HF_CUDA_CHECK(cudaMemcpy(h_hits.data(), d_hits, MAX_BLKS * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+    int fails = 0;
+    int hot_ok = 0, cold_ok = 0;
+    for (int b = 0; b < MAX_BLKS; ++b) {
+        if ((b & 1) == 0) { if (h_hits[b] == 1u) ++hot_ok; }
+        else              { if (h_hits[b] == 0u) ++cold_ok; }
+    }
+    std::fprintf(stderr, "[AttnMatch-GPU] d_blk_sel_hits: even_hot=%d/512 odd_cold_zero=%d/512\n", hot_ok, cold_ok);
+    if (hot_ok != 512 || cold_ok != 512) ++fails;
+
+    // 2. Verify bias-aware QSA attend: exact 4-tok identical clusters vs 1 centroid + beta=ln(4) & -1e4 mask
+    constexpr int N_TOK = 2048;
+    std::vector<int8_t> h_k_exact(static_cast<size_t>(N_TOK) * 2 * D, 0);
+    std::vector<int8_t> h_v_exact(static_cast<size_t>(N_TOK) * 2 * D, 0);
+    std::vector<half>   h_ks_exact(static_cast<size_t>(N_TOK) * 2 * G, __float2half(0.05f));
+    std::vector<half>   h_vs_exact(static_cast<size_t>(N_TOK) * 2 * G, __float2half(0.05f));
+
+    for (int b = 0; b < 510; ++b) {
+        const int8_t kv_a = static_cast<int8_t>(((b * 17) % 80) - 40);
+        const int8_t vv_a = static_cast<int8_t>(((b * 31) % 90) - 45);
+        for (int r = 0; r < 4; ++r) {
+            const int t = b * 4 + r;
+            for (int h = 0; h < 2; ++h) {
+                for (int d = 0; d < D; ++d) {
+                    const int sign = ((d + b + h) & 1) ? 1 : -1;
+                    h_k_exact[(static_cast<size_t>(t) * 2 + h) * D + d] = static_cast<int8_t>(kv_a * sign);
+                    h_v_exact[(static_cast<size_t>(t) * 2 + h) * D + d] = static_cast<int8_t>(vv_a * (((d + h) & 1) ? 1 : -1));
+                }
+            }
+        }
+    }
+    for (int t = 2040; t < N_TOK; ++t) {
+        for (int h = 0; h < 2; ++h) {
+            for (int d = 0; d < D; ++d) {
+                h_k_exact[(static_cast<size_t>(t) * 2 + h) * D + d] = static_cast<int8_t>((d == (t - 2040) * 16) ? 110 : 12);
+                h_v_exact[(static_cast<size_t>(t) * 2 + h) * D + d] = static_cast<int8_t>(60 + ((t - 2040) * 5));
+            }
+        }
+    }
+
+    std::vector<int8_t> h_k_comp = h_k_exact;
+    std::vector<int8_t> h_v_comp = h_v_exact;
+    std::vector<half>   h_ks_comp = h_ks_exact;
+    std::vector<half>   h_vs_comp = h_vs_exact;
+    std::vector<half>   h_bias(static_cast<size_t>(N_TOK) * 2, __float2half(0.0f));
+    std::vector<half>   h_bias_nobeta(static_cast<size_t>(N_TOK) * 2, __float2half(0.0f));
+    const half h_ln4  = __float2half(std::log(4.0f));
+    const half h_mask = __float2half(-10000.0f);
+    for (int b = 0; b < 510; ++b) {
+        const int t0 = b * 4;
+        for (int h = 0; h < 2; ++h) {
+            h_bias[static_cast<size_t>(t0) * 2 + h] = h_ln4;
+            h_bias_nobeta[static_cast<size_t>(t0) * 2 + h] = __float2half(0.0f);
+            for (int r = 1; r < 4; ++r) {
+                const int tr = t0 + r;
+                h_bias[static_cast<size_t>(tr) * 2 + h] = h_mask;
+                h_bias_nobeta[static_cast<size_t>(tr) * 2 + h] = h_mask;
+                std::memset(&h_k_comp[(static_cast<size_t>(tr) * 2 + h) * D], 0, D);
+                std::memset(&h_v_comp[(static_cast<size_t>(tr) * 2 + h) * D], 0, D);
+            }
+        }
+    }
+
+    std::vector<float> h_q(Q_DIM);
+    std::vector<half>  h_gate(Q_DIM, __float2half(1.0f));
+    std::vector<half>  h_suh(Q_DIM, __float2half(1.0f));
+    for (int i = 0; i < Q_DIM; ++i) h_q[i] = 0.25f * std::sin(0.03f * static_cast<float>(i));
+    std::vector<int32_t> h_sel512(512);
+    for (int b = 0; b < 512; ++b) h_sel512[b] = b;
+    int32_t h_cnt512 = 512;
+
+    int8_t *d_ke, *d_ve, *d_kc, *d_vc;
+    half *d_kse, *d_vse, *d_ksc, *d_vsc, *d_bias, *d_bias_nb, *d_gate, *d_suh;
+    half *d_out_dec_ex, *d_out_dec_cp, *d_out_dec_nb, *d_out_dec_z0;
+    half *d_out_pre_ex, *d_out_pre_cp;
+    float *d_q, *d_pmax, *d_psum, *d_pacc;
+    constexpr int S_SPLITS = 16;
+
+    HF_CUDA_CHECK(cudaMalloc(&d_ke, h_k_exact.size()));
+    HF_CUDA_CHECK(cudaMalloc(&d_ve, h_v_exact.size()));
+    HF_CUDA_CHECK(cudaMalloc(&d_kc, h_k_comp.size()));
+    HF_CUDA_CHECK(cudaMalloc(&d_vc, h_v_comp.size()));
+    HF_CUDA_CHECK(cudaMalloc(&d_kse, h_ks_exact.size() * 2));
+    HF_CUDA_CHECK(cudaMalloc(&d_vse, h_vs_exact.size() * 2));
+    HF_CUDA_CHECK(cudaMalloc(&d_ksc, h_ks_comp.size() * 2));
+    HF_CUDA_CHECK(cudaMalloc(&d_vsc, h_vs_comp.size() * 2));
+    HF_CUDA_CHECK(cudaMalloc(&d_bias, h_bias.size() * 2));
+    HF_CUDA_CHECK(cudaMalloc(&d_bias_nb, h_bias_nobeta.size() * 2));
+    HF_CUDA_CHECK(cudaMalloc(&d_q, Q_DIM * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_gate, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_suh, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_pmax, 16 * S_SPLITS * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_psum, 16 * S_SPLITS * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_pacc, 16 * S_SPLITS * D * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_dec_ex, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_dec_cp, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_dec_nb, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_dec_z0, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_pre_ex, Q_DIM * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_pre_cp, Q_DIM * sizeof(half)));
+
+    HF_CUDA_CHECK(cudaMemcpy(d_ke, h_k_exact.data(), h_k_exact.size(), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_ve, h_v_exact.data(), h_v_exact.size(), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_kc, h_k_comp.data(), h_k_comp.size(), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_vc, h_v_comp.data(), h_v_comp.size(), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_kse, h_ks_exact.data(), h_ks_exact.size() * 2, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_vse, h_vs_exact.data(), h_vs_exact.size() * 2, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_ksc, h_ks_comp.data(), h_ks_comp.size() * 2, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_vsc, h_vs_comp.data(), h_vs_comp.size() * 2, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * 2, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_bias_nb, h_bias_nobeta.data(), h_bias_nobeta.size() * 2, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), Q_DIM * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), Q_DIM * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), Q_DIM * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_sel, h_sel512.data(), 512 * sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_cnt, &h_cnt512, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    half* d_zero_bias = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_zero_bias, h_bias.size() * 2));
+    HF_CUDA_CHECK(cudaMemset(d_zero_bias, 0, h_bias.size() * 2));
+
+    auto run_splitkv = [&](const int8_t* dk, const int8_t* dv, const half* dks, const half* dvs,
+                           const half* db, half* dout) {
+        qsa_gqa8_splitkv_attend_kernel<<<dim3(S_SPLITS, 2, 1), 256, 0, stream>>>(
+            d_q, dk, dv, dks, dvs, d_sel, d_cnt, d_pmax, d_psum, d_pacc,
+            N_TOK - 1, nullptr, 1, S_SPLITS, true, N_TOK,
+            nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, 0.0f, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, db);
+        qsa_gqa8_splitkv_merge_gate_wht_kernel<false><<<dim3(1, 16), 256, 0, stream>>>(
+            d_pmax, d_psum, d_pacc, d_gate, d_suh, dout, 1, S_SPLITS);
+    };
+
+    run_splitkv(d_ke, d_ve, d_kse, d_vse, nullptr,     d_out_dec_ex);
+    run_splitkv(d_ke, d_ve, d_kse, d_vse, d_zero_bias, d_out_dec_z0);
+    run_splitkv(d_kc, d_vc, d_ksc, d_vsc, d_bias,      d_out_dec_cp);
+    run_splitkv(d_kc, d_vc, d_ksc, d_vsc, d_bias_nb,   d_out_dec_nb);
+
+    qsa_gqa8_int8_attend_prefill_kernel<<<dim3(1, 2), 256, 0, stream>>>(
+        d_q, d_gate, d_ke, d_ve, d_kse, d_vse, d_sel, d_cnt, d_out_pre_ex,
+        N_TOK - 1, 1, true, 1, N_TOK, nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0.0f, nullptr, nullptr, 0.0f,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, 0x7fffffff, nullptr, nullptr, nullptr);
+    qsa_gqa8_int8_attend_prefill_kernel<<<dim3(1, 2), 256, 0, stream>>>(
+        d_q, d_gate, d_kc, d_vc, d_ksc, d_vsc, d_sel, d_cnt, d_out_pre_cp,
+        N_TOK - 1, 1, true, 1, N_TOK, nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0.0f, nullptr, nullptr, 0.0f,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, 0x7fffffff, nullptr, nullptr, d_bias);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    auto fetch = [&](const half* d) {
+        std::vector<half> h(Q_DIM);
+        HF_CUDA_CHECK(cudaMemcpy(h.data(), d, Q_DIM * sizeof(half), cudaMemcpyDeviceToHost));
+        return h;
+    };
+    auto max_diff = [&](const std::vector<half>& a, const std::vector<half>& b) {
+        float me = 0.0f;
+        for (int i = 0; i < Q_DIM; ++i) me = std::max(me, std::fabs(__half2float(a[i]) - __half2float(b[i])));
+        return me;
+    };
+    const auto h_dex = fetch(d_out_dec_ex);
+    const auto h_dz0 = fetch(d_out_dec_z0);
+    const auto h_dcp = fetch(d_out_dec_cp);
+    const auto h_dnb = fetch(d_out_dec_nb);
+    const auto h_pex = fetch(d_out_pre_ex);
+    const auto h_pcp = fetch(d_out_pre_cp);
+
+    const float err_z0  = max_diff(h_dex, h_dz0);
+    const float err_dec = max_diff(h_dex, h_dcp);
+    const float err_nb  = max_diff(h_dex, h_dnb);
+    const float err_pre = max_diff(h_pex, h_pcp);
+    std::fprintf(stderr,
+                 "[AttnMatch-GPU] SplitKV zero-bias_err=%.3e | beta_comp_err=%.3e (no_beta_err=%.3e) | Prefill beta_comp_err=%.3e\n",
+                 err_z0, err_dec, err_nb, err_pre);
+    if (err_z0 > 0.0f) ++fails;
+    if (err_dec > 5e-3f) ++fails;
+    if (!(err_nb > err_dec * 5.0f)) ++fails;
+    if (err_pre > 5e-3f) ++fails;
+
+    cudaFree(d_scores); cudaFree(d_sel); cudaFree(d_cnt); cudaFree(d_hits);
+    cudaFree(d_ke); cudaFree(d_ve); cudaFree(d_kc); cudaFree(d_vc);
+    cudaFree(d_kse); cudaFree(d_vse); cudaFree(d_ksc); cudaFree(d_vsc);
+    cudaFree(d_bias); cudaFree(d_bias_nb); cudaFree(d_zero_bias);
+    cudaFree(d_q); cudaFree(d_gate); cudaFree(d_suh);
+    cudaFree(d_pmax); cudaFree(d_psum); cudaFree(d_pacc);
+    cudaFree(d_out_dec_ex); cudaFree(d_out_dec_cp); cudaFree(d_out_dec_nb); cudaFree(d_out_dec_z0);
+    cudaFree(d_out_pre_ex); cudaFree(d_out_pre_cp);
     cudaStreamDestroy(stream);
     return fails;
 }

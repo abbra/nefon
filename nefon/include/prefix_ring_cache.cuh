@@ -12,6 +12,7 @@
 #include "kernel_contract.cuh"
 #include "prefix_hash.hpp"
 #include "prefix_disk_spill.hpp"
+#include "prefix_spill_compact.hpp"
 #include "photon_adapter.cuh" // Tier2ColdKvPool (Tier-2 aware capture/restore)
 
 namespace hf {
@@ -68,6 +69,16 @@ public:
               kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF,
               int gdn_state_int8_override = -1);
     bool init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag = 0);
+    void set_spill_compact_config(const SpillCompactConfig& cfg) { spill_compact_cfg_ = cfg; }
+    const SpillCompactConfig& spill_compact_config() const noexcept { return spill_compact_cfg_; }
+    // Snapshot QSA selection-frequency hits [512] for a cached KV chunk so hot anchor/needle
+    // blocks stay 1:1 exact if the chunk is later evicted & compacted on L2->L3 spill.
+    void update_chunk_sel_hits(const Hash128& chunk_hash, const uint32_t* blk_sel_hits_512);
+    void update_vram_chain_sel_hits(const uint32_t* d_blk_sel_hits, int seq_len, cudaStream_t stream);
+    uint64_t spill_compact_chunks() const noexcept { return spill_compact_chunks_.load(std::memory_order_relaxed); }
+    uint64_t spill_compact_raw_bytes() const noexcept { return spill_compact_raw_bytes_.load(std::memory_order_relaxed); }
+    uint64_t spill_compact_disk_bytes() const noexcept { return spill_compact_disk_bytes_.load(std::memory_order_relaxed); }
+    int last_restore_compacted_chunks() const noexcept { return last_restore_compacted_chunks_.load(std::memory_order_relaxed); }
     void spill_all_live_to_disk();
     void flush_disk_spill();
     void clear(bool clear_disk = false);
@@ -115,7 +126,8 @@ public:
     // require serialization with ring users; the async engine path runs them under its gate.
     bool has_resident_kv(const Hash128& hash) const;
     bool install_prefetched_kv_chunk(const Hash128& hash, const uint8_t* payload,
-                                     const PrefixDiskSpill::KvDiskMeta& meta);
+                                     const PrefixDiskSpill::KvDiskMeta& meta,
+                                     const std::vector<uint16_t>* tok_bias_f16 = nullptr);
     size_t prefetch_blocks_from_disk(const int64_t* tokens, int total_len,
                                      const std::atomic<bool>* stop = nullptr);
     uint64_t prefetch_warmed_chunks() const {
@@ -328,6 +340,15 @@ private:
     mutable std::vector<uint8_t>  kv_slot_pinned_;
     mutable std::vector<uint8_t>  kv_slot_has_exact_mask_;
     mutable std::vector<uint64_t> kv_slot_exact_mask_; // [num_kv_slots_ * 8]
+    // Issue #32: Optional per-slot QSA selection-hit histogram & rehydrated per-token attention bias
+    // (empty vectors when --prefix-spill-compact is OFF -> 0 bytes overhead!).
+    SpillCompactConfig spill_compact_cfg_{};
+    mutable std::vector<std::vector<uint32_t>> kv_slot_sel_hits_;  // [num_kv_slots_] (size 0 or 512)
+    mutable std::vector<std::vector<uint16_t>> kv_slot_tok_bias_;  // [num_kv_slots_] (size 0 or 10*2048*2 FP16)
+    mutable std::atomic<uint64_t> spill_compact_chunks_{0};
+    mutable std::atomic<uint64_t> spill_compact_raw_bytes_{0};
+    mutable std::atomic<uint64_t> spill_compact_disk_bytes_{0};
+    mutable std::atomic<int> last_restore_compacted_chunks_{0};
 
     mutable std::vector<uint64_t> state_slot_gen_;
     mutable std::vector<Hash128>  state_slot_owner_;

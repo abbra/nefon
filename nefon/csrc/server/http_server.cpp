@@ -1607,6 +1607,12 @@ void OpenAiHttpServer::run() {
                 {"dram_hits", engine_.prefix_ring().dram_chunk_hits()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
                 {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
+                {"spill_compact_enabled", engine_.prefix_ring().spill_compact_config().active()},
+                {"spill_compact_ratio", engine_.prefix_ring().spill_compact_config().ratio},
+                {"spill_compact_chunks", engine_.prefix_ring().spill_compact_chunks()},
+                {"spill_compact_raw_mib", std::round(engine_.prefix_ring().spill_compact_raw_bytes() / 104857.6) / 10.0},
+                {"spill_compact_disk_mib", std::round(engine_.prefix_ring().spill_compact_disk_bytes() / 104857.6) / 10.0},
+                {"last_restore_compacted_chunks", engine_.prefix_ring().last_restore_compacted_chunks()},
                 {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0},
                 {"last_restore_ms", engine_.prefix_ring().last_restore_ms()},
                 {"last_restore_copied_chunks", engine_.prefix_ring().last_restore_copied_chunks()},
@@ -1752,6 +1758,10 @@ void OpenAiHttpServer::run() {
             {"prefix_l3_kv_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
             {"prefix_l3_state_hits", engine_.prefix_ring().disk_spill().l3_state_hits()},
             {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
+            {"prefix_spill_compact_enabled", engine_.prefix_ring().spill_compact_config().active()},
+            {"prefix_spill_compact_chunks", engine_.prefix_ring().spill_compact_chunks()},
+            {"prefix_spill_compact_raw_bytes", engine_.prefix_ring().spill_compact_raw_bytes()},
+            {"prefix_spill_compact_disk_bytes", engine_.prefix_ring().spill_compact_disk_bytes()},
             {"prefix_ring_dram_hits", engine_.prefix_ring().dram_chunk_hits()}
         };
         res.set_content(j.dump(), "application/json");

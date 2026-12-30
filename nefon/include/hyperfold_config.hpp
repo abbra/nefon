@@ -228,6 +228,11 @@ struct EngineRuntimeConfig {
     int vram_experts = 0;
     bool vram_experts_explicit = false;
     std::string hot_experts_path;        // Optional per-layer router histogram file (--hot-experts)
+    // Issue #32: Opt-in Attention-Matching KV compaction for L2->L3 prefix spills (default OFF = 0 overhead).
+    bool  prefix_spill_compact = false;
+    int   prefix_spill_compact_ratio = 4;        // 4 (4:1, ~3.8x) or 8 (8:1, ~7.5x)
+    int   prefix_spill_compact_min_hits = 4;     // QSA decode top-512 hits >= N stays 1:1 exact
+    float prefix_spill_compact_cos = 0.65f;      // Anti-needle-washout min-cosine guard (0 = off)
     // Optional PEFT QSA LoRA adapter directory (adapter_config.json + adapter_model.safetensors)
     std::string lora_dir;
     float lora_scale = 1.0f;

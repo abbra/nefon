@@ -919,8 +919,30 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,
                    cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib,
                    cfg_.mmap_ngram, cfg_.prefix_ring_file, tier2_kv_bytes);
+    // Issue #32: Resolve opt-in Attention-Matching spill compaction config (NEFON_PREFIX_SPILL_COMPACT=0 forces OFF).
+    SpillCompactConfig spill_compact_cfg{};
+    {
+        bool sc_en = cfg_.prefix_spill_compact;
+        if (const char* env_sc = std::getenv("NEFON_PREFIX_SPILL_COMPACT")) {
+            sc_en = (std::atoi(env_sc) != 0);
+        }
+        spill_compact_cfg.enabled           = sc_en && (kv_mode == kvarn::KVarNMode::OFF);
+        spill_compact_cfg.ratio             = (cfg_.prefix_spill_compact_ratio == 8) ? 8 : 4;
+        spill_compact_cfg.min_hot_hits      = static_cast<uint32_t>(std::max(0, cfg_.prefix_spill_compact_min_hits));
+        spill_compact_cfg.needle_cos_thresh = std::clamp(cfg_.prefix_spill_compact_cos, 0.0f, 1.0f);
+        if (sc_en && kv_mode != kvarn::KVarNMode::OFF) {
+            std::fprintf(stderr,
+                         "[Engine] --prefix-spill-compact is only active with INT8 KV layout (current kv=%s already 2.38x compact); disabling\n",
+                         kvarn::kvarn_mode_name(kv_mode));
+        } else if (spill_compact_cfg.active()) {
+            std::fprintf(stderr,
+                         "[Engine] Issue #32 Attention-Matching Spill Compaction ON (ratio=%d:1, min_hot_hits=%u, needle_cos_guard=%.2f)\n",
+                         spill_compact_cfg.ratio, spill_compact_cfg.min_hot_hits, spill_compact_cfg.needle_cos_thresh);
+        }
+    }
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct, kv_mode);
+        prefix_ring_.set_spill_compact_config(spill_compact_cfg);
         if (!cfg_.prefix_spill_dir.empty()) {
             const uint32_t kv_layout_tag =
                 ((kv_mode == kvarn::KVarNMode::K4V2) ? 1u
@@ -1131,7 +1153,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
 
     // 7. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
-    kv_.init_from_remaining_arena(arena_, kv_mode, max_batch_slots_);
+    kv_.init_from_remaining_arena(arena_, kv_mode, max_batch_slots_, spill_compact_cfg.active());
     if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
         const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
         kv_.num_pages  = capped_pages;
@@ -2223,7 +2245,19 @@ void HyperFoldEngine::reset_state(bool skip_state_reset) {
     session_tenant_salt_ = Hash128{};
     ckpt_sys_.len = ckpt_last_.len = 0;
     invalidate_live_cursor();
+    if (kv_.d_blk_sel_hits != nullptr && kv_.seq_len >= PrefixRingCache::BLOCK_TOKENS) {
+        prefix_ring_.update_vram_chain_sel_hits(kv_.d_blk_sel_hits, kv_.seq_len, stream_compute_);
+    }
     prefix_ring_.invalidate_vram_tracking(kv_.seq_len);
+    if (kv_.d_blk_sel_hits != nullptr && kv_.seq_len > 0) {
+        const size_t n_blks = std::min<size_t>(kv_.max_blocks, static_cast<size_t>((kv_.seq_len + 3) >> 2) + 1);
+        HF_CUDA_CHECK(cudaMemsetAsync(kv_.d_blk_sel_hits, 0, n_blks * sizeof(uint32_t), stream_compute_));
+    }
+    if (kv_.tok_attn_bias != nullptr && kv_.has_compacted_bias) {
+        HF_CUDA_CHECK(cudaMemsetAsync(kv_.tok_attn_bias, 0,
+                                      10ULL * static_cast<size_t>(kv_.max_tokens) * QsaPagedKvCache::KV_HEADS * sizeof(half),
+                                      stream_compute_));
+    }
     if (!skip_state_reset) {
         state_.reset(stream_compute_);
     } else {

@@ -100,6 +100,12 @@ struct QsaPagedKvCache {
     int32_t*  d_lazy_max_blk     = nullptr; // [1] active compressed block upper bound (0 when inactive!)
     int       max_blocks         = 0;
 
+    // Issue #32: Opt-in Attention-Matching Spill Compaction telemetry & bias-aware scoring
+    // (allocated ONLY when --prefix-spill-compact is active -> 0 bytes / 0 overhead when OFF!).
+    uint32_t* d_blk_sel_hits     = nullptr; // [max_blocks] cumulative QSA Top-512 selection count per 4-tok block
+    half*     tok_attn_bias      = nullptr; // [10][max_tokens][2] FP16 per-token log-mass logit bias (+beta / -1e4 mask)
+    bool      has_compacted_bias = false;   // true iff at least one promoted compacted chunk wrote non-zero tok_attn_bias
+
     int num_pages = 0;
     int max_tokens = 0;
     int seq_len = 0;            // committed token count currently in KV cache
@@ -116,13 +122,14 @@ struct QsaPagedKvCache {
     half* v_kvarn_tail    = nullptr; // [kvarn_max_slots][10][256][2][256] rotated FP16 256-slot tail ring
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
-    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF, int num_batch_slots = 1);
+    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF,
+                                   int num_batch_slots = 1, bool enable_spill_compact = false);
     int idx_reuse_num_blks = 0;            // host telemetry (device cnt is authoritative)
     int idx_reuse_base_pos = -1;           // logical past_len at snapshot (-1 = none)
     int32_t* idx_reuse_top_blks = nullptr; // [QSA_IDX_TOPK_BLOCKS] selected block snapshot (MTP only)
     int32_t* idx_reuse_cnt = nullptr;      // [1] snapshot selection count (MTP only)
 
-    void reset() { seq_len = 0; ring_wrapped_flag = 0; idx_reuse_base_pos = -1; idx_reuse_num_blks = 0; }
+    void reset() { seq_len = 0; ring_wrapped_flag = 0; idx_reuse_base_pos = -1; idx_reuse_num_blks = 0; has_compacted_bias = false; }
 
     // Optional windowed sliding sink+ring mode (MTP drafter KV cache only; default off).
     // Logical position -> physical slot mapping is identity while logical_pos < max_tokens,
@@ -794,6 +801,10 @@ void launch_commit_qsa_indexer_state(
 bool mtp_catchup_enabled();
 kvarn::KVarNMode mtp_kvarn_env_mode();
 int test_mtp_ring_catchup_gpu_parity();
+
+// Issue #32 GPU parity helper: verifies QSA selection-frequency hit counter (`d_blk_sel_hits`)
+// and bias-aware QSA decode/prefill attention (`tok_attn_bias` +beta & masked duplicate slots).
+int test_attn_match_qsa_bias_gpu_parity();
 void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens,
                        kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF);
 void launch_mtp_single_step(
