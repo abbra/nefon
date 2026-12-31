@@ -6076,6 +6076,7 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 linear_bf16_in(lw.ffn_down, reinterpret_cast<const __nv_bfloat16*>(d_ffn_gate_), d_res_, cur_m);
             } else if (cur_m > 16 &&
                 !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
+                !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
                 !lw.ffn_gate.is_iq_t32 && !lw.ffn_up.is_iq_t32 &&
                 ggml_q::launch_ggml_linear_gate_up_silu_bf16_in(
                     lw.ffn_gate.type, lw.ffn_gate.ptr,
