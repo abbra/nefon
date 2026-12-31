@@ -1,4 +1,5 @@
 #include "muse_glimmer_kernels.cuh"
+#include "rdna_barrier.cuh"
 #include "fused_norm.cuh"
 #include "kvarn_kv.cuh"
 
@@ -2518,7 +2519,7 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
             #pragma unroll
             for (int j = 0; j < 8; ++j) s_V[ld].v[j][lt] = z;
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
 
         if (valid_m) {
             wmma_f32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -2570,7 +2571,7 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
                 if ((dc & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
     }
 
     if (valid_m) {
@@ -2748,7 +2749,7 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kv32_kernel(
                 for (int j = 0; j < 8; ++j) s_V[h][ld].v[j][lt] = z;
             }
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
 
         if (valid_m) {
             wmma_f32x8_t s_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -2820,7 +2821,7 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kv32_kernel(
                 }
             }
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
     }
 
     if (valid_m) {
@@ -2979,10 +2980,12 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     wmma_u32x8_t q_vec[8];
     if (t0 < t1) {
         // Each warp runs FWHT on its own token's 16 heads (2 passes of 4 warps -> 2 barriers vs 16).
+        // Keep outer pass/hr loops rolled (#pragma unroll 1) to avoid 32x FWHT code bloat & VGPR spikes.
+        #pragma unroll 1
         for (int pass = 0; pass < 2; ++pass) {
             if ((warp >> 2) == pass && valid_m) {
                 const int slot_w = warp & 3;
-                #pragma unroll
+                #pragma unroll 1
                 for (int hr = 0; hr < 16; ++hr) {
                     const int qh = kvh * 16 + hr;
                     const float* qp = q + (size_t(m) * size_t(n_q_heads) + size_t(qh)) * 128;
@@ -3002,7 +3005,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                     q_vec[kc] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
                 }
             }
-            __syncthreads();
+            ::hf::nefon_lds_barrier();
         }
     }
 
@@ -3032,7 +3035,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                 *reinterpret_cast<uint4*>(&smem.attn.s_vsc[ld * 8]) =
                     *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(cached_tbase + L.v_s_col_off) + ld * 8);
             }
-            __syncthreads();
+            ::hf::nefon_lds_barrier();
         }
         const uint8_t* tbase = cached_tbase;
         if (lt < tile_len) {
@@ -3057,6 +3060,8 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                 reinterpret_cast<uint32_t*>(&ku)[j] = pack_f32x2_u32(k0, k1);
             }
             *reinterpret_cast<uint4*>(&smem.attn.s_K[lt][ld * 8]) = ku;
+            // End K-dequant temporaries before starting V-dequant so both never overlap in VGPRs.
+            __builtin_amdgcn_sched_barrier(0);
 
             const float vsr = __half2float(reinterpret_cast<const __half*>(tbase + L.v_s_row_off)[g]);
             const float vzp = __half2float(reinterpret_cast<const __half*>(tbase + L.v_zp_off)[g]);
@@ -3084,7 +3089,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
             #pragma unroll
             for (int j = 0; j < 8; ++j) smem.attn.s_V[ld].v[j][lt] = z;
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
 
         if (valid_m) {
             wmma_f32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -3097,7 +3102,6 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
             const int k_pos = kp_base + l16;
             const bool k_ok = (l16 < tile_len) & mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
             const float kb = smem.attn.s_bias[l16];
-            float alpha_arr[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float s = k_ok ? (s_acc[i] + kb) : -1e30f;
@@ -3116,25 +3120,25 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                 tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 8);
                 l_sum[i] = l_sum[i] * alpha + tsum;
                 m_max[i] = new_max;
-                alpha_arr[i] = alpha;
+                #pragma unroll
+                for (int dc = 0; dc < 8; ++dc) o_acc[dc][i] *= alpha;
                 smem.attn.s_P[warp][2 * i + hi][l16] = cvt_f32_to_elem(p_val);
             }
             __syncwarp();
             const wmma_vec_t pa = load_lds_vec(&smem.attn.s_P[warp][l16][0]);
             #pragma unroll
             for (int dc = 0; dc < 8; ++dc) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) o_acc[dc][i] *= alpha_arr[i];
                 const wmma_vec_t vb = load_lds_vec(&smem.attn.s_V[dc * 2 + (l16 >> 3)].v[l16 & 7][0]);
                 o_acc[dc] = wmma_mma(pa, vb, o_acc[dc]);
                 if ((dc & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
     }
 
     // Inverse-FWHT o_acc from Hadamard space to unrotated space (4 passes of 2 warps -> 4 barriers vs 16).
     if (t0 < t1) {
+        #pragma unroll 1
         for (int pass = 0; pass < 4; ++pass) {
             if ((warp >> 1) == pass && valid_m) {
                 const int slot_w = warp & 1;
@@ -3145,7 +3149,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                     for (int dc = 0; dc < 8; ++dc) smem.s_O_m[slot_w][hr][dc * 16 + l16] = o_acc[dc][i];
                 }
                 __syncwarp();
-                #pragma unroll
+                #pragma unroll 1
                 for (int hr = 0; hr < 16; ++hr) {
                     float ov[4];
                     #pragma unroll
@@ -3162,7 +3166,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                     for (int dc = 0; dc < 8; ++dc) o_acc[dc][i] = smem.s_O_m[slot_w][hr][dc * 16 + l16];
                 }
             }
-            __syncthreads();
+            ::hf::nefon_lds_barrier();
         }
     }
 
@@ -3180,6 +3184,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                     qv[j * 2 + 1] = pack_f32x2_u32(f4.z * kScale, f4.w * kScale);
                 }
                 q_vec[kc] = qv;
+                __builtin_amdgcn_sched_barrier(0);
             }
         }
         const int tail_base = total_full_pages * G;
@@ -3219,17 +3224,17 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) smem.attn.s_V[ld].v[j][lt] = z;
             }
-            __syncthreads();
+            ::hf::nefon_lds_barrier();
             if (valid_m) {
                 wmma_f32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
                 #pragma unroll
                 for (int kc = 0; kc < 8; ++kc) {
                     const wmma_vec_t kb = load_lds_vec(&smem.attn.s_K[l16][kc * 16]);
                     s_acc = wmma_mma(__builtin_bit_cast(wmma_vec_t, q_vec[kc]), kb, s_acc);
+                    if ((kc & 1) == 1) __builtin_amdgcn_sched_barrier(0);
                 }
                 const int k_pos = tail_base + g0 + l16;
                 const bool k_ok = (l16 < tile_len) && mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
-                float alpha_arr[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float s = k_ok ? s_acc[i] : -1e30f;
@@ -3248,20 +3253,20 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                     tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 8);
                     l_sum[i] = l_sum[i] * alpha + tsum;
                     m_max[i] = new_max;
-                    alpha_arr[i] = alpha;
+                    #pragma unroll
+                    for (int dc = 0; dc < 8; ++dc) o_acc[dc][i] *= alpha;
                     smem.attn.s_P[warp][2 * i + hi][l16] = cvt_f32_to_elem(p_val);
                 }
                 __syncwarp();
                 const wmma_vec_t pa = load_lds_vec(&smem.attn.s_P[warp][l16][0]);
                 #pragma unroll
                 for (int dc = 0; dc < 8; ++dc) {
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) o_acc[dc][i] *= alpha_arr[i];
                     const wmma_vec_t vb = load_lds_vec(&smem.attn.s_V[dc * 2 + (l16 >> 3)].v[l16 & 7][0]);
                     o_acc[dc] = wmma_mma(pa, vb, o_acc[dc]);
+                    if ((dc & 1) == 1) __builtin_amdgcn_sched_barrier(0);
                 }
             }
-            __syncthreads();
+            ::hf::nefon_lds_barrier();
         }
     }
 
@@ -3966,26 +3971,12 @@ void launch_mg_gqa_attention(
                 if (M <= 32 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                     if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
-                        static const int swa_cu_sk = []() -> int {
-                            int dev = 0;
-                            if (cudaGetDevice(&dev) != cudaSuccess) return 24;
-                            cudaDeviceProp prop{};
-                            if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 24;
-                            if (prop.integrated != 0 ||
-                                (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0)) {
-                                return 24;
-                            }
-                            if (std::getenv("NEFON_NO_SWA_SK32") != nullptr) return 24;
-                            // On 48-WGP / 96-CU RDNA3 (RX 7900 XTX), HIP reports multiProcessorCount == 48 (WGPs).
-                            // For M=16 (4 base CTAs), sk=24 gives 96 CTAs (exact 2 CTAs/WGP, zero wave tail)
-                            // and M=32 gives 192 CTAs (exact 4 CTAs/WGP), avoiding sk=32's 33% wave tail.
-                            if (prop.multiProcessorCount == 48 || prop.multiProcessorCount == 96) return 24;
-                            return 32;
-                        }();
-                        const int swa_wide_sk = swa_cu_sk;
+                        const auto& gprof = ::hf::nefon_gpu_profile();
+                        const int swa_wide_sk = (gprof.attn_base_sk >= 32 && std::getenv("NEFON_NO_SWA_SK32") != nullptr)
+                            ? 24 : gprof.attn_base_sk;
                         const int split_k = (d_past_len != nullptr)
-                            ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : swa_wide_sk)
-                            : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? swa_wide_sk : 16));
+                            ? ((sliding_window > 0 && sliding_window <= 2080) ? std::min(12, swa_wide_sk) : swa_wide_sk)
+                            : ((past_len >= 65536) ? std::min(32, swa_wide_sk * 2) : ((past_len >= 4096) ? swa_wide_sk : std::min(16, swa_wide_sk)));
                         const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? 1 : 0;
                         const bool use_f16 = (std::getenv("NEFON_NO_WMMA_F16_ATTN") == nullptr);
                         const bool use_kv32 = use_f16 && (std::getenv("NEFON_NO_KV32_ATTN") == nullptr);
@@ -7048,7 +7039,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
             s_buf.q_rot[hr][lane * 4 + i] = qr[i];
         }
     }
-    __syncthreads();
+    ::hf::nefon_lds_barrier();
 
     wmma_bf16x16_t q_bf16[8];
     #pragma unroll
@@ -7067,7 +7058,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
         }
         q_bf16[kc] = __builtin_bit_cast(wmma_bf16x16_t, qv);
     }
-    __syncthreads();
+    ::hf::nefon_lds_barrier();
 
     float m_max[8];
     float l_sum[8];
@@ -7093,7 +7084,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
         const __half* v_s_row = reinterpret_cast<const __half*>(tbase + L.v_s_row_off);
         const __half* v_zp    = reinterpret_cast<const __half*>(tbase + L.v_zp_off);
 
-        #pragma unroll
+        #pragma unroll 1
         for (int pass = 0; pass < 2; ++pass) {
             const int g_base = pass * 64 + warp * 16;
             const int g = g_base + l16;
@@ -7113,6 +7104,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                     reinterpret_cast<uint32_t*>(&ku)[j] = *reinterpret_cast<const uint32_t*>(&kb);
                 }
                 *reinterpret_cast<uint4*>(&s_buf.kv[warp].k[l16][d_base]) = ku;
+                if ((c & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
             __syncwarp();
 
@@ -7121,8 +7113,8 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
             for (int kc = 0; kc < 8; ++kc) {
                 const wmma_bf16x16_t kb = load_lds_bf16(&s_buf.kv[warp].k[l16][kc * 16]);
                 s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_bf16[kc], kb, s_acc);
+                if ((kc & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
-            float alpha_arr[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float s = s_acc[i];
@@ -7141,7 +7133,8 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                 tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, 8);
                 l_sum[i] = l_sum[i] * alpha + tsum;
                 m_max[i] = new_max;
-                alpha_arr[i] = alpha;
+                #pragma unroll
+                for (int dc = 0; dc < 8; ++dc) o_acc[dc][i] *= alpha;
                 s_P[warp][2 * i + hi][l16] = __float2bfloat16(p_val);
             }
             __syncwarp();
@@ -7160,6 +7153,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                         const float vv = (float((vp >> (j * 2)) & 0x3u) * vsr + vzp) * __half2float(v_s_col[d_base + j]);
                         s_buf.kv[warp].v[d_base + j][l16] = __float2bfloat16(vv);
                     }
+                    if ((c & 1) == 1) __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
                 const uint8_t* vrow = tbase + L.v_packed_off + size_t(g) * L.v_row_bytes + size_t(hi) * 32;
@@ -7172,6 +7166,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                         const float vv = (float((vp >> (j * 4)) & 0xFu) * vsr + vzp) * __half2float(v_s_col[d_base + j]);
                         s_buf.kv[warp].v[d_base + j][l16] = __float2bfloat16(vv);
                     }
+                    if ((c & 1) == 1) __builtin_amdgcn_sched_barrier(0);
                 }
             }
             __syncwarp();
@@ -7179,10 +7174,9 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
             const wmma_bf16x16_t pa = load_lds_bf16(&s_P[warp][l16][0]);
             #pragma unroll
             for (int dc = 0; dc < 8; ++dc) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) o_acc[dc][i] *= alpha_arr[i];
                 const wmma_bf16x16_t vb = load_lds_bf16(&s_buf.kv[warp].v[dc * 16 + l16][0]);
                 o_acc[dc] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pa, vb, o_acc[dc]);
+                if ((dc & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
             __syncwarp();
         }
@@ -7196,7 +7190,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
             s_merge_l[warp][2 * i + hi] = l_sum[i];
         }
     }
-    __syncthreads();
+    ::hf::nefon_lds_barrier();
 
     // Merge 4 warps into per-warp 4 Q heads (2 passes of 8 heads to keep LDS <= 28 KiB).
     float m_final[4];
@@ -7221,7 +7215,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                 s_buf.merge_o[warp][hr_local][dc * 16 + l16] = o_acc[dc][ii];
             }
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
 
         // Warps 0,1 own half_h==0 (heads 0..7); warps 2,3 own half_h==1 (heads 8..15).
         if ((warp >> 1) == half_h) {
@@ -7254,7 +7248,7 @@ void mg_gqa_attention_d128_batched_gqa16_kvarn_wmma_kernel(
                 for (int i = 0; i < 4; ++i) out_vec[pr][i] = acc4[i];
             }
         }
-        __syncthreads();
+        ::hf::nefon_lds_barrier();
     }
 
     // Inverse-FWHT merged rotated output to unrotated space.
@@ -7569,35 +7563,21 @@ void launch_mg_gqa_attention_kvarn(
         return;
     }
     if (M >= 2 && M <= 32 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
-        d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
-        static const bool allow_sk32 = []() {
-            if (std::getenv("NEFON_NO_KVARN_SK32") != nullptr) return false;
-#if defined(__HIP_PLATFORM_AMD__)
-#if defined(NEFON_HIP_ARCH_RDNA35) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-            return false;
-#else
-            int dev = 0;
-            cudaDeviceProp prop{};
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-                const bool is_rdna35 = (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0);
-                // On 48-WGP / 96-CU RDNA3 (RX 7900 XTX), HIP reports multiProcessorCount == 48 (WGPs).
-                // For M=16 (4 base CTAs), sk=24 gives 96 CTAs (exact 1 wave) and M=32 gives 192 CTAs
-                // (exact 2 waves), eliminating the 33% wave tail of sk=32.
-                if (prop.multiProcessorCount == 48 || prop.multiProcessorCount == 96) return false;
-                return (prop.integrated == 0 && !is_rdna35 && prop.multiProcessorCount >= 32);
-            }
-            return false;
-#endif
-#else
-            return true;
-#endif
-        }();
-        const int split_k = allow_sk32
-            ? (d_past_len ? 32 : ((total_full_pages >= 64) ? 32 : ((total_full_pages >= 16) ? 16 : 8)))
-            : (d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 8) ? 24 : 8)));
+        d_partial != nullptr) {
+        const auto& gprof = ::hf::nefon_gpu_profile();
+        const bool allow_sk32 = (gprof.attn_base_sk >= 32) && (std::getenv("NEFON_NO_KVARN_SK32") == nullptr);
+        const int split_k = gprof.is_small_uma
+            ? (d_past_len ? 8 : ((total_full_pages >= 512) ? 16 : 8))
+            : (allow_sk32
+                ? (d_past_len ? 32 : ((total_full_pages >= 64) ? 32 : ((total_full_pages >= 16) ? 16 : 8)))
+                : (d_past_len ? gprof.attn_base_sk
+                              : ((total_full_pages >= 512) ? std::min(32, gprof.attn_base_sk * 2)
+                                                           : ((total_full_pages >= 8) ? gprof.attn_base_sk : 8))));
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
             const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? 1 : 0;
+            // FP16 KVarN WMMA compiles with 0 spills on both gfx1100 and gfx1150 (vgpr=249..250);
+            // keep NEFON_NO_WMMA_F16_ATTN=1 as opt-out toggle to fall back to BF16 WMMA.
             const bool use_f16 = (std::getenv("NEFON_NO_WMMA_F16_ATTN") == nullptr);
             dim3 grid((M + 7) / 8, n_kv_heads, split_k);
             if (v_bits == 2) {
