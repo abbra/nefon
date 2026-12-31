@@ -1339,37 +1339,53 @@ int main() {
         {
             check(!has_token_repeat_loop({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
                   "has_token_repeat_loop ignores non-repeating tokens");
-            check(!has_token_repeat_loop(std::vector<int64_t>(11, 42)),
-                  "has_token_repeat_loop requires >=12 tokens for period-1");
-            check(has_token_repeat_loop(std::vector<int64_t>(12, 42)),
-                  "has_token_repeat_loop detects period-1 at 12 tokens");
-            check(has_token_repeat_loop({9, 10, 11, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
-                  "has_token_repeat_loop detects period-2 at 10 tokens (5 cycles)");
-            // Period-3: ['\n', '\n', '.'] x 7 = 21 tokens
+            check(!has_token_repeat_loop(std::vector<int64_t>(63, 42)),
+                  "has_token_repeat_loop requires >=64 tokens for period-1");
+            check(has_token_repeat_loop(std::vector<int64_t>(64, 42)),
+                  "has_token_repeat_loop detects period-1 at 64 tokens");
+            std::vector<int64_t> p2 = {9, 10, 11};
+            for (int i = 0; i < 31; ++i) { p2.push_back(1); p2.push_back(2); }
+            check(!has_token_repeat_loop(p2),
+                  "has_token_repeat_loop ignores 31 cycles of period-2 (62 tok)");
+            p2.push_back(1); p2.push_back(2);
+            check(has_token_repeat_loop(p2),
+                  "has_token_repeat_loop detects period-2 at 64 tokens (32 cycles)");
+            // Regression: valid code tuples like `(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)` (period-5 x 6 = 30 tok)
+            // and 16-element float arrays (period-5 x 16 = 80 tok) must NEVER false-trigger.
+            std::vector<int64_t> p5_code = {99, 98};
+            for (int i = 0; i < 16; ++i) {
+                for (int64_t t : {28, 26, 28, 24, 220}) p5_code.push_back(t);
+            }
+            check(!has_token_repeat_loop(p5_code),
+                  "has_token_repeat_loop ignores 16-element 0.0 array literal (period-5 x 16 = 80 tok)");
+            // Period-3: ['\n', '\n', '.'] x 32 = 96 tokens MUST trigger
             std::vector<int64_t> p3 = {99, 98};
-            for (int i = 0; i < 7; ++i) { p3.push_back(10); p3.push_back(10); p3.push_back(46); }
+            for (int i = 0; i < 32; ++i) { p3.push_back(10); p3.push_back(10); p3.push_back(46); }
             check(has_token_repeat_loop(p3),
-                  "has_token_repeat_loop detects period-3 loop");
-            // Period-6 phrase repeated 3 times (18 tok) must NOT trigger; 4 times (24 tok) MUST trigger
+                  "has_token_repeat_loop detects period-3 loop at 96 tokens");
+            // Period-6 phrase repeated 15 times (90 tok) must NOT trigger; 16 times (96 tok) MUST trigger
             std::vector<int64_t> p6 = {500, 501};
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 15; ++i) {
                 for (int64_t t : {101, 102, 103, 104, 105, 106}) p6.push_back(t);
             }
             check(!has_token_repeat_loop(p6),
-                  "has_token_repeat_loop ignores 3 cycles of period-6");
+                  "has_token_repeat_loop ignores 15 cycles of period-6 (90 tok)");
             for (int64_t t : {101, 102, 103, 104, 105, 106}) p6.push_back(t);
             check(has_token_repeat_loop(p6),
-                  "has_token_repeat_loop detects 4 cycles of period-6");
-            // Period-16 repeated 4 times (64 tok) MUST trigger
+                  "has_token_repeat_loop detects 16 cycles of period-6 (96 tok)");
+            // Period-16 repeated 7 times (112 tok) must NOT trigger; 8 times (128 tok) MUST trigger
             std::vector<int64_t> p16 = {777};
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 7; ++i) {
                 for (int64_t t = 1; t <= 16; ++t) p16.push_back(t);
             }
+            check(!has_token_repeat_loop(p16),
+                  "has_token_repeat_loop ignores 7 cycles of period-16 (112 tok)");
+            for (int64_t t = 1; t <= 16; ++t) p16.push_back(t);
             check(has_token_repeat_loop(p16),
-                  "has_token_repeat_loop detects 4 cycles of period-16");
+                  "has_token_repeat_loop detects 8 cycles of period-16 (128 tok)");
             // int32_t overload (Inkling-2 / 32-bit token vectors)
             std::vector<int32_t> p3_i32 = {99, 98};
-            for (int i = 0; i < 7; ++i) { p3_i32.push_back(10); p3_i32.push_back(10); p3_i32.push_back(46); }
+            for (int i = 0; i < 32; ++i) { p3_i32.push_back(10); p3_i32.push_back(10); p3_i32.push_back(46); }
             check(has_token_repeat_loop(p3_i32),
                   "has_token_repeat_loop(int32_t) detects period-3 loop");
             check(!has_token_repeat_loop(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),

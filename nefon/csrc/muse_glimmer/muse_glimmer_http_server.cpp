@@ -1548,7 +1548,11 @@ void MuseGlimmerHttpServer::batch_loop() {
             return trigger_think_switch(s);
         }
         if (has_repeat_loop(as.req->res.gen_ids)) {
-            if (in_reasoning_channel(as)) {
+            const bool in_r = in_reasoning_channel(as);
+            std::fprintf(stderr,
+                "[MuseGlimmerHttpServer] repeat-loop breaker triggered (slot=%d gen=%zu in_reasoning=%d)\n",
+                s, as.req->res.gen_ids.size(), in_r ? 1 : 0);
+            if (in_r) {
                 return trigger_think_switch(s);
             }
             finish_slot(s, "stop", "", false);
@@ -3035,7 +3039,11 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 break;
                             }
                             if (has_repeat_loop(as.req->res.gen_ids)) {
-                                if (in_reasoning_channel(as)) {
+                                const bool in_r = in_reasoning_channel(as);
+                                std::fprintf(stderr,
+                                    "[MuseGlimmerHttpServer] repeat-loop breaker triggered (solo_df2 slot=%d gen=%zu in_reasoning=%d)\n",
+                                    solo_s, as.req->res.gen_ids.size(), in_r ? 1 : 0);
+                                if (in_r) {
                                     want_think_switch = true;
                                 } else {
                                     stopped = true;
@@ -4248,10 +4256,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         }
         // Degenerate periodic token-loop breaker (periods 1..16)
         if (hf::has_token_repeat_loop(res.gen_ids)) {
-            if (!think_budget_hit &&
+            const bool in_r = (!think_budget_hit &&
                 generated_text.find("to=user<|message|>") == std::string::npos &&
                 generated_text.find("<atem:function_calls>") == std::string::npos &&
-                generated_text.find("<|call|>") == std::string::npos) {
+                generated_text.find("<|call|>") == std::string::npos);
+            std::fprintf(stderr,
+                "[MuseGlimmerHttpServer] repeat-loop breaker triggered (rid=%llu gen=%zu in_reasoning=%d)\n",
+                static_cast<unsigned long long>(rid), res.gen_ids.size(), in_r ? 1 : 0);
+            if (in_r) {
                 think_budget_hit = true;
                 return 4;
             }
