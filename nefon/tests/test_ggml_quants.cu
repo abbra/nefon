@@ -1563,7 +1563,7 @@ int main() {
                         uint32_t(GgmlType::Q2_K), uint32_t(GgmlType::Q2_0),
                     };
                     for (uint32_t ct : all_iq) {
-                        for (int Mc : {1, 16, 64}) {
+                        for (int Mc : {1, 8, 16, 64}) {
                             const int Nc = 512, Kc = 1024;
                             std::vector<uint8_t> hcr, hct;
                             fill_valid_quant_bytes(ct, hcr, Nc, Kc, rng);
@@ -1959,6 +1959,110 @@ int main() {
             (void)cudaFree(dw); (void)cudaFree(dwt32); (void)cudaFree(dw2); (void)cudaFree(dw2t32);
         }
         std::printf("  [PASS] IQ_T32 BF16+rocBLAS (multi-tile M=136), BM64 split-K & fused gate+up+SiLU (M=59) across all 12 types\n");
+
+        // 4) Fused IQ_T32 gate+up+SiLU BF16 WMMA parity at M=136 (covers BM=128 specialized pairs
+        //    in both forward & swapped order, dual-LUT pairs, compact 2-bit IQ2 LUTs, Q2_K reg4-LUT,
+        //    and the runtime-switch fallback).
+        {
+            struct PairCase { uint32_t tg; uint32_t tu; };
+            const PairCase pairs[] = {
+                { uint32_t(GgmlType::IQ3_XXS), uint32_t(GgmlType::IQ2_S)   },
+                { uint32_t(GgmlType::IQ2_S),   uint32_t(GgmlType::IQ3_XXS) }, // swap_gu=true
+                { uint32_t(GgmlType::IQ3_S),   uint32_t(GgmlType::IQ3_XXS) },
+                { uint32_t(GgmlType::IQ2_S),   uint32_t(GgmlType::Q2_K)    },
+                { uint32_t(GgmlType::IQ3_S),   uint32_t(GgmlType::IQ2_S)   }, // dual 2 KiB LUTs
+                { uint32_t(GgmlType::IQ3_XXS), uint32_t(GgmlType::IQ3_XXS) },
+                { uint32_t(GgmlType::IQ1_M),   uint32_t(GgmlType::Q3_K)    },
+                { uint32_t(GgmlType::IQ2_XXS), uint32_t(GgmlType::IQ2_S)   },
+                { uint32_t(GgmlType::IQ3_S),   uint32_t(GgmlType::IQ3_S)   },
+                { uint32_t(GgmlType::IQ2_S),   uint32_t(GgmlType::IQ2_S)   },
+                { uint32_t(GgmlType::IQ2_XS),  uint32_t(GgmlType::Q2_0)    }, // runtime-switch fallback
+            };
+            __nv_bfloat16 *dg_tile = nullptr, *du_tile = nullptr, *dy_gus = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dg_tile, 136ULL * Np * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&du_tile, 136ULL * Np * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_gus,  136ULL * Np * sizeof(__nv_bfloat16)));
+            std::vector<float> hrg(136ULL * Np), hru(136ULL * Np);
+            std::vector<__nv_bfloat16> hgus(136ULL * Np);
+            for (const auto& pc : pairs) {
+                const size_t rbg = row_bytes(pc.tg, Kp), rbu = row_bytes(pc.tu, Kp);
+                std::vector<uint8_t> hwg(size_t(Np) * rbg), hwu(size_t(Np) * rbu);
+                fill_valid_quant_bytes(pc.tg, hwg, Np, Kp, rng);
+                fill_valid_quant_bytes(pc.tu, hwu, Np, Kp, rng);
+                std::vector<uint8_t> hwgt(size_t(Np) * rbg), hwut(size_t(Np) * rbu);
+                repack_iq_to_t32_cpu(pc.tg, hwg.data(), hwgt.data(), Np, Kp);
+                repack_iq_to_t32_cpu(pc.tu, hwu.data(), hwut.data(), Np, Kp);
+                uint8_t *dwg = nullptr, *dwu = nullptr, *dwgt = nullptr, *dwut = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dwg,  hwg.size()));
+                HF_CUDA_CHECK(cudaMalloc(&dwu,  hwu.size()));
+                HF_CUDA_CHECK(cudaMalloc(&dwgt, hwgt.size()));
+                HF_CUDA_CHECK(cudaMalloc(&dwut, hwut.size()));
+                HF_CUDA_CHECK(cudaMemcpy(dwg,  hwg.data(),  hwg.size(),  cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dwu,  hwu.data(),  hwu.size(),  cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dwgt, hwgt.data(), hwgt.size(), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dwut, hwut.data(), hwut.size(), cudaMemcpyHostToDevice));
+                launch_ggml_linear_bf16_in(pc.tg, dwg, dxbf, dy_ref,  136, Np, Kp, dwbf, wbf_elems, dybf, cublas, nullptr);
+                launch_ggml_linear_bf16_in(pc.tu, dwu, dxbf, dy_ref2, 136, Np, Kp, dwbf, wbf_elems, dybf, cublas, nullptr);
+                if (!launch_ggml_iq_t32_gate_up_silu_bf16_in(
+                        pc.tg, dwgt, pc.tu, dwut, dxbf, dy_gus, 136, Np, Kp,
+                        dwbf, wbf_elems, dg_tile, du_tile, cublas, nullptr)) {
+                    std::fprintf(stderr, "FAIL iq_t32_gate_up_silu_bf16 M=136 (%s,%s)\n",
+                                 ggml_type_name(pc.tg), ggml_type_name(pc.tu));
+                    return 1;
+                }
+                HF_CUDA_CHECK(cudaMemcpy(hrg.data(),  dy_ref,  hrg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hru.data(),  dy_ref2, hru.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hgus.data(), dy_gus,  hgus.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                double ma = 0.0, mr = 1e-6, dot = 0.0, nr2 = 0.0, nt2 = 0.0;
+                for (size_t i = 0; i < hrg.size(); ++i) {
+                    const double g = hrg[i], u = hru[i];
+                    const double ref_v = (g / (1.0 + std::exp(-g))) * u;
+                    const double got_v = double(__bfloat162float(hgus[i]));
+                    ma = std::max(ma, std::fabs(ref_v - got_v));
+                    mr = std::max(mr, std::fabs(ref_v));
+                    dot += ref_v * got_v; nr2 += ref_v * ref_v; nt2 += got_v * got_v;
+                }
+                const double cos_sim = dot / (std::sqrt(nr2 * nt2) + 1e-12);
+                if (ma / mr > 1.5e-2 || cos_sim < 0.9999 || std::isnan(ma)) {
+                    std::fprintf(stderr, "FAIL iq_t32_gate_up_silu_bf16 M=136 (%s,%s) rel=%.4f cos=%.6f\n",
+                                 ggml_type_name(pc.tg), ggml_type_name(pc.tu), ma / mr, cos_sim);
+                    return 1;
+                }
+                // 4b) Fused IQ_T32 gate+up+SiLU Q8_in parity at M in {7, 8, 13, 16} (covers MAX_M=8 & MAX_M=16,
+                //     compact 2-bit IQ2 LUTs, specialized pairs, and runtime-typed fallback).
+                for (int mt : {7, 8, 13, 16}) {
+                    if (!launch_ggml_iq_t32_gate_up_silu_q8_in(
+                            pc.tg, dwgt, pc.tu, dwut, dxi8, dxs, dyi8, dys, mt, Np, Kp, nullptr)) {
+                        std::fprintf(stderr, "FAIL iq_t32_gate_up_silu_q8in M=%d (%s,%s)\n",
+                                     mt, ggml_type_name(pc.tg), ggml_type_name(pc.tu));
+                        return 1;
+                    }
+                    std::vector<int8_t> hyi8_m(size_t(mt) * Np);
+                    std::vector<float> hys_m(size_t(mt) * (Np / 32));
+                    HF_CUDA_CHECK(cudaMemcpy(hyi8_m.data(), dyi8, hyi8_m.size(), cudaMemcpyDeviceToHost));
+                    HF_CUDA_CHECK(cudaMemcpy(hys_m.data(), dys, hys_m.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    double qma = 0.0, qmr = 1e-6;
+                    for (int m = 0; m < mt; ++m) {
+                        for (int n = 0; n < Np; ++n) {
+                            const size_t idx = size_t(m) * Np + n;
+                            const float g = hrg[idx], u = hru[idx];
+                            const float ref_s = (g / (1.0f + std::exp(-g))) * u;
+                            const float got_s = float(hyi8_m[idx]) * hys_m[size_t(m) * (Np / 32) + (n / 32)];
+                            qma = std::max(qma, double(std::fabs(ref_s - got_s)));
+                            qmr = std::max(qmr, double(std::fabs(ref_s)));
+                        }
+                    }
+                    if (qma / qmr > 0.05 || std::isnan(qma)) {
+                        std::fprintf(stderr, "FAIL iq_t32_gate_up_silu_q8in M=%d (%s,%s) rel=%.4f\n",
+                                     mt, ggml_type_name(pc.tg), ggml_type_name(pc.tu), qma / qmr);
+                        return 1;
+                    }
+                }
+                (void)cudaFree(dwg); (void)cudaFree(dwu); (void)cudaFree(dwgt); (void)cudaFree(dwut);
+            }
+            (void)cudaFree(dg_tile); (void)cudaFree(du_tile); (void)cudaFree(dy_gus);
+            std::printf("  [PASS] IQ_T32 fused gate+up+SiLU BF16 (M=136) & Q8_in (M=7/8/13/16, 11 spec/swapped/RT pairs)\n");
+        }
         (void)cudaFree(dxf); (void)cudaFree(dxi8); (void)cudaFree(dxs);
         (void)cudaFree(dyi8); (void)cudaFree(dys);
         (void)cudaFree(dxbf); (void)cudaFree(dwbf); (void)cudaFree(dybf);
