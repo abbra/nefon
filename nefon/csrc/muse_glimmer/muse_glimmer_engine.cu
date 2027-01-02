@@ -5,6 +5,7 @@
 #include "inkling2_config.hpp"
 #include "kernel_contract.cuh"
 #include "muse_glimmer_kernels.cuh"
+#include "rdna_barrier.cuh"
 #include "safetensors_loader.hpp"
 #include "server_helpers.hpp"
 
@@ -292,7 +293,19 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     device_id_ = opt.device_id;
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
     HF_CUDA_CHECK(cudaStreamCreate(&stream_));
-    HF_CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking));
+    bool want_aux_stream = (std::getenv("NEFON_NO_PAR_STREAMS") == nullptr);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (want_aux_stream && std::getenv("NEFON_PAR_STREAMS") == nullptr) {
+        if (hf::nefon_gpu_profile(device_id_).is_small_uma) {
+            // On small UMA iGPUs (e.g. 8-WGP / 16-CU gfx1150), single FFN/QKV kernels already saturate all WGPs;
+            // running gate+up concurrently on aux_stream_ adds 100+ cross-stream HIP Graph barriers and L2 thrash.
+            want_aux_stream = false;
+        }
+    }
+#endif
+    if (want_aux_stream) {
+        HF_CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking));
+    }
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming));
     if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
@@ -467,23 +480,15 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     const int QD = cfg_.q_dim();
     const int KVD = cfg_.kv_dim();
     const int max_act = std::max({H, QD, FF});
-    w_bf16_elems_ = is_exl3_ ? 0ULL : []() -> size_t {
+    w_bf16_elems_ = is_exl3_ ? 0ULL : [this]() -> size_t {
         const char* e = std::getenv("NEFON_W_BF16_SCRATCH_MB");
         if (e && e[0]) return size_t(std::max(16, std::atoi(e))) << 19; // MiB -> BF16 elems
 #if defined(__HIP_PLATFORM_AMD__)
-#if defined(NEFON_HIP_ARCH_RDNA35) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-        return 8ULL << 20; // 16 MiB on RDNA3.5 UMA iGPUs
-#else
-        int dev = 0;
-        cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            const bool is_rdna35 = (std::strncmp(prop.gcnArchName, "gfx115", 6) == 0);
-            if (prop.integrated == 0 && !is_rdna35 && prop.totalGlobalMem >= (16ULL << 30)) {
-                return 32ULL << 20; // 64 MiB fits inside 96 MiB Infinity Cache (4 tiles vs 16)
-            }
+        const auto& gprof = hf::nefon_gpu_profile(device_id_);
+        if (!gprof.is_uma && !gprof.is_rdna35 && gprof.total_vram_bytes >= (16ULL << 30)) {
+            return 32ULL << 20; // 64 MiB fits inside 96 MiB Infinity Cache (4 tiles vs 16)
         }
         return 8ULL << 20;
-#endif
 #else
         return 32ULL << 20;
 #endif
@@ -1024,13 +1029,12 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         if (repacked_iq_t32 > 0 && req_chunk <= 0 && max_chunk_ >= 1024 &&
             std::getenv("NEFON_NO_IQ_CHUNK1024") == nullptr &&
             std::getenv("NEFON_NO_IQ_WMMA_PREFILL") == nullptr) {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, device_id_) == cudaSuccess &&
-                prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            const auto& gprof = hf::nefon_gpu_profile(device_id_);
+            if (!gprof.is_uma && gprof.num_cus >= 32) {
                 dense_chunk_ = std::min(max_chunk_, 1024);
                 std::fprintf(stderr,
                     "[MuseGlimmerEngine] Discrete RDNA3/4 IQ_T32 WMMA prefill: dense_chunk=%d (repacked=%d, CUs=%d)\n",
-                    dense_chunk_, repacked_iq_t32, prop.multiProcessorCount);
+                    dense_chunk_, repacked_iq_t32, gprof.num_cus);
             }
         }
 #endif
