@@ -82,6 +82,10 @@ set(NEFON_GPU_SOURCES
     csrc/inkling2/inkling2_dspark.cu
     csrc/inkling2/inkling2_dflash2.cu
     csrc/qwen4exp/ggml_quants.cu
+    csrc/qwen4exp/ggml_quants_iq_decode.cu
+    csrc/qwen4exp/ggml_quants_iq_wmma.cu
+    csrc/qwen4exp/ggml_quants_q4k.cu
+    csrc/qwen4exp/ggml_quants_u16.cu
     csrc/qwen4exp/qwen4exp_kernels.cu
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
@@ -89,6 +93,7 @@ set(NEFON_GPU_SOURCES
     csrc/muse_glimmer/muse_glimmer_kernels.cu
     csrc/muse_glimmer/muse_glimmer_engine.cu
     csrc/muse_glimmer/muse_glimmer_dflash2.cu
+    csrc/muse_glimmer/muse_glimmer_eagle3.cu
     csrc/muse_glimmer/muse_glimmer_mtp1.cu
     csrc/muse_glimmer/muse_glimmer_vision_gpu.cu
 )
@@ -199,6 +204,15 @@ target_link_libraries(nefon-calibrate-photon PRIVATE nefon_core)
 
 add_executable(nefon-mtp1-calib csrc/muse_glimmer/mtp1_calib_dump.cpp)
 target_link_libraries(nefon-mtp1-calib PRIVATE nefon_core)
+
+add_executable(nefon-eagle3-calib csrc/muse_glimmer/eagle3_calib_dump.cpp)
+target_link_libraries(nefon-eagle3-calib PRIVATE nefon_core)
+
+if(NEFON_USE_HIP)
+    set_source_files_properties(csrc/muse_glimmer/eagle3_train.cu PROPERTIES LANGUAGE HIP)
+endif()
+add_executable(nefon-eagle3-train csrc/muse_glimmer/eagle3_train.cu)
+target_link_libraries(nefon-eagle3-train PRIVATE nefon_core)
 
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.

@@ -598,7 +598,9 @@ __global__ void __launch_bounds__(512) k_df2_select_chain(
     const __nv_bfloat16* __restrict__ succ,// [V, 256]
     int V, float cap,
     int32_t* __restrict__ ids_out,         // [7]
-    float* __restrict__ conf_out)          // [7]
+    float* __restrict__ conf_out,          // [7]
+    int32_t* __restrict__ alt_ids_out,     // [7]
+    float* __restrict__ alt_conf_out)      // [7]
 {
     __shared__ float pg[kRank];
     __shared__ float sc_sh[kTopK];
@@ -654,9 +656,26 @@ __global__ void __launch_bounds__(512) k_df2_select_chain(
             }
             const float my_cap = (lane < kTopK) ? df2_softcap(my_sc, cap) : -FLT_MAX;
             const float z16 = warp_sum((lane < kTopK) ? __expf(my_cap - m_ref) : 0.0f);
+            // Runner-up candidate (excluding winner `bi`) for 2-branch tree verify
+            const int32_t my_id = (lane < kTopK) ? cand_ids[d * kTopK + lane] : -1;
+            float av = (lane < kTopK && my_id != bi) ? my_sc : -FLT_MAX;
+            int32_t ai = (lane < kTopK && my_id != bi) ? my_id : -1;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, av, o);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, ai, o);
+                if (ov > av) { av = ov; ai = oi; }
+            }
             if (lane == 0) {
+                const float denom = z16 + tail_term;
                 ids_out[d] = bi;
-                conf_out[d] = __expf(top - m_ref) / (z16 + tail_term);
+                conf_out[d] = __expf(top - m_ref) / denom;
+                if (alt_ids_out) alt_ids_out[d] = ai;
+                if (alt_conf_out) {
+                    alt_conf_out[d] = (ai >= 0 && av > -1e20f)
+                        ? (__expf(df2_softcap(av, cap) - m_ref) / denom)
+                        : 0.0f;
+                }
                 prev_s = bi;
             }
         }
@@ -881,6 +900,8 @@ void DFlash2Drafter::init(const std::string& safetensors_path, Inkling2Engine& e
     d_tail_l_      = arena.alloc_typed<float>(B - 1, "df2_tl");
     d_draft_out_   = arena.alloc_typed<int32_t>(B - 1, "df2_out");
     d_conf_out_    = arena.alloc_typed<float>(B - 1, "df2_conf");
+    d_alt_out_     = arena.alloc_typed<int32_t>(B - 1, "df2_alt_out");
+    d_alt_conf_out_= arena.alloc_typed<float>(B - 1, "df2_alt_conf");
     d_anchor_tok_  = arena.alloc_typed<int32_t>(1, "df2_atok");
     d_anchor_pos_  = arena.alloc_typed<int32_t>(1, "df2_apos");
 
@@ -999,7 +1020,8 @@ void DFlash2Drafter::run_draft_block8_body() {
     // 6. 7-step rank-256 bilinear candidate selector
     k_df2_select_chain<<<1, 512, 0, stream>>>(
         d_anchor_tok_, d_cand_ids_, d_cand_raw_, d_tail_m_, d_tail_l_, d_gsel_,
-        d_pred_, d_succ_, vocab_unpadded_, logit_cap_, d_draft_out_, d_conf_out_);
+        d_pred_, d_succ_, vocab_unpadded_, logit_cap_, d_draft_out_, d_conf_out_,
+        d_alt_out_, d_alt_conf_out_);
 }
 
 int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out_draft[7], float out_conf[7]) {
@@ -1023,6 +1045,8 @@ int DFlash2Drafter::draft_block8(int32_t anchor_tok, int anchor_pos, int32_t out
 
     HF_CUDA_CHECK(cudaMemcpyAsync(out_draft, d_draft_out_, (B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     HF_CUDA_CHECK(cudaMemcpyAsync(out_conf,  d_conf_out_,  (B - 1) * sizeof(float),   cudaMemcpyDeviceToHost, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(last_alt_tok_,  d_alt_out_,      (B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(last_alt_conf_, d_alt_conf_out_, (B - 1) * sizeof(float),   cudaMemcpyDeviceToHost, stream));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     return B - 1;
 }

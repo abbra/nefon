@@ -896,8 +896,9 @@ MuseGlimmerHttpServer::MuseGlimmerHttpServer(
     const ServerConfig& cfg,
     MuseGlimmerDFlash2* dflash,
     MuseGlimmerMtp1* mtp1,
-    MuseGlimmerVisionTower* vision)
-    : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash), mtp1_(mtp1), vision_(vision)
+    MuseGlimmerVisionTower* vision,
+    MuseGlimmerEagle3* eagle3)
+    : engine_(engine), tok_(tokenizer), cfg_(cfg), dflash_(dflash), eagle3_(eagle3), mtp1_(mtp1), vision_(vision)
 {
     svr_ = std::make_unique<httplib::Server>();
     std::string corpus_path = cfg_.draft_corpus_path;
@@ -2740,6 +2741,7 @@ void MuseGlimmerHttpServer::batch_loop() {
                 }
                 return 0.08f;
             }();
+            const bool use_echo_fastpath = (std::getenv("NEFON_NO_ECHO_FASTPATH") == nullptr);
             const float df2_expand_floor_8 = []() {
                 if (const char* ef = std::getenv("NEFON_DF2_EXPAND_FLOOR_8"); ef && ef[0] != '\0') {
                     return std::max(0.0f, static_cast<float>(std::atof(ef)));
@@ -2791,15 +2793,16 @@ void MuseGlimmerHttpServer::batch_loop() {
                         const bool kvarn_fits_16 = (!engine_.use_kvarn_global() || ((base_pos & 127) + 16 < 128));
                         const bool kvarn_fits_8  = (!engine_.use_kvarn_global() || ((base_pos & 127) + 8 < 128));
                         const bool want_tree_b32 = (max_tree_B >= 32) && want_ngram_b32;
-                        const bool eff_cap_8 = adaptive_verify_b && !as.adaptive_b16;
+                        const bool eff_cap_8 = adaptive_verify_b && !as.adaptive_b16 && (as.req->res.spec_steps > 0);
                         const int eff_max_tree_B = eff_cap_8 ? std::min(max_tree_B, 8) : max_tree_B;
                         const int tree_cap = (want_tree_b32 && !eff_cap_8) ? 32 : ((eff_max_tree_B >= 16 && kvarn_fits_16) ? 16 : 8);
                         const int ngram_B = std::min(B_df2, max_ngram_B);
                         const int ngram_min_avail = std::min(8, ngram_B);
                         int verify_B = std::min(B_df2, eff_max_tree_B);
                         bool ngram_hit = false;
+                        bool echo_fp_hit = false;
                         if (use_df2_ngram) {
-                            const int b32_req_len = as.ngram.has_streak() ? 4 : 6;
+                            const int b32_req_len = as.ngram.has_streak() ? 8 : 12;
                             if (want_ngram_b32 && as.ngram.try_match_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, b32_req_len)) {
                                 ngram_hit = true;
                                 verify_B = 32;
@@ -2808,18 +2811,39 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 verify_B = ngram_B;
                             }
                         }
-                        if (!ngram_hit && draft_corpus_ && df2_greedy) {
+                        if (!ngram_hit && (use_echo_fastpath || draft_corpus_ || (use_df2_dyn_tree && dflash_->has_selector()))) {
                             if (as.planner_rid != as.req->rid && as.req->prompt_ids != nullptr) {
+                                as.planner.reset_step_state();
                                 as.planner.echo.follow(as.req->prompt_ids->data(), as.req->prompt_ids->size());
                                 for (int64_t gt : as.req->res.gen_ids) as.planner.echo.push_token(gt);
+                                if (dflash_ && dflash_->is_initialized()) {
+                                    dflash_->update_session_hot_tokens(as.req->prompt_ids->data(), as.req->prompt_ids->size());
+                                }
                                 as.planner_rid = as.req->rid;
+                                as.df2_ema_acc = 2.5;
+                                as.df2_last_acc = 0;
+                                as.adaptive_b16 = true;
                             }
-                            if (want_ngram_b32 && as.planner.echo.try_corpus_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, /*min_match=*/8)) {
-                                ngram_hit = true;
-                                verify_B = 32;
-                            } else if (as.planner.echo.try_corpus_fastpath(as.next_tok, ngram_B, draft_block, ngram_min_avail, /*min_match=*/6)) {
-                                ngram_hit = true;
-                                verify_B = ngram_B;
+                            if (use_echo_fastpath && as.planner_rid == as.req->rid) {
+                                const int e_b32_req = as.planner.echo.has_fastpath_streak() ? 10 : 14;
+                                if (want_ngram_b32 && as.planner.echo.try_history_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, e_b32_req)) {
+                                    ngram_hit = true;
+                                    echo_fp_hit = true;
+                                    verify_B = 32;
+                                } else if (as.planner.echo.try_history_fastpath(as.next_tok, ngram_B, draft_block, ngram_min_avail, /*min_match=*/6)) {
+                                    ngram_hit = true;
+                                    echo_fp_hit = true;
+                                    verify_B = ngram_B;
+                                }
+                            }
+                            if (!ngram_hit && draft_corpus_) {
+                                if (want_ngram_b32 && as.planner.echo.try_corpus_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, /*min_match=*/12)) {
+                                    ngram_hit = true;
+                                    verify_B = 32;
+                                } else if (as.planner.echo.try_corpus_fastpath(as.next_tok, ngram_B, draft_block, ngram_min_avail, /*min_match=*/6)) {
+                                    ngram_hit = true;
+                                    verify_B = ngram_B;
+                                }
                             }
                         }
                         const bool can_tree = (B_df2 == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
@@ -2836,12 +2860,25 @@ void MuseGlimmerHttpServer::batch_loop() {
                                 int32_t sel_ids[15 * 16];
                                 float sel_lattice[15 * 256];
                                 if (dflash_->draft_lattice_slot(solo_s, as.next_tok, df2_base_pos, sel_ids, sel_lattice, draft_block)) {
-                                    dyn_tree = as.planner.build(
-                                        as.next_tok, sel_ids, sel_lattice,
-                                        engine_.config().logit_scale,
-                                        df2_greedy ? 0.0 : static_cast<double>(p.temperature),
-                                        tree_cap, as.req->rng_state,
-                                        df2_expand_floor, df2_expand_floor_8);
+                                    int32_t dr_c0 = 0, dr_c1 = 0, dr_c2 = 0;
+                                    float dr_p0 = 1.0f, dr_p1 = 0.0f;
+                                    int64_t dr_b0[6] = {}, dr_b1[6] = {};
+                                    const bool use_dr = (tree_cap >= 16) && kvarn_fits_16 &&
+                                        as.planner.check_dual_root_fork(
+                                            sel_ids, sel_lattice, engine_.config().logit_scale,
+                                            df2_greedy ? 0.0 : static_cast<double>(p.temperature),
+                                            dr_c0, dr_c1, dr_c2, dr_p0, dr_p1) &&
+                                        dflash_->draft_dual_root_slot(solo_s, as.next_tok, dr_c0, dr_c1, df2_base_pos, dr_b0, dr_b1);
+                                    if (use_dr) {
+                                        dyn_tree = as.planner.build_dual_root_tree(as.next_tok, dr_c0, dr_c1, dr_c2, dr_b0, dr_b1);
+                                    } else {
+                                        dyn_tree = as.planner.build(
+                                            as.next_tok, sel_ids, sel_lattice,
+                                            engine_.config().logit_scale,
+                                            df2_greedy ? 0.0 : static_cast<double>(p.temperature),
+                                            tree_cap, as.req->rng_state,
+                                            df2_expand_floor, df2_expand_floor_8);
+                                    }
                                     const int nn = static_cast<int>(dyn_tree.nodes.size());
                                     verify_B = (nn <= 8) ? 8 : ((nn <= 16) ? 16 : 32);
                                     while (static_cast<int>(dyn_tree.nodes.size()) < verify_B) {
@@ -3111,15 +3148,23 @@ void MuseGlimmerHttpServer::batch_loop() {
                         engine_.rewind_slot_to(solo_s, base_pos + k_acc);
                         dflash_->accept_context_slot(solo_s, df2_base_pos, k_acc, dflash_->taps_buffer(), verify_B, 0);
                         as.mtp_hidden_row = can_tree ? accepted_slots[k_acc - 1] : (k_acc - 1);
-                        if (ngram_hit) as.ngram.note_fastpath_result(k_acc);
+                        if (used_dyn_tree) as.planner.note_step_acceptance(k_acc);
+                        {
+                            const int acc_draft = std::max(0, k_acc - 1);
+                            as.df2_last_acc = acc_draft;
+                            as.df2_ema_acc = 0.75 * as.df2_ema_acc + 0.25 * double(acc_draft);
+                            if (acc_draft >= 6) as.adaptive_b16 = true;
+                            else if (acc_draft <= 4) as.adaptive_b16 = false;
+                        }
+                        as.planner.target_cache.observe_step(
+                            accepted_toks, k_acc, stopped ? -1 : bonus_tok,
+                            as.planner.echo.tail_at(k_acc + 1), as.planner.echo.tail_at(k_acc));
+                        if (echo_fp_hit) as.planner.echo.note_fastpath_result(k_acc);
+                        else as.planner.echo.note_non_fastpath();
+                        if (ngram_hit && !echo_fp_hit) as.ngram.note_fastpath_result(k_acc);
                         else as.ngram.note_non_fastpath();
                         ++as.req->res.spec_steps;
-                        const int acc_draft = std::max(0, k_acc - 1);
-                        as.req->res.spec_accepted += static_cast<uint64_t>(acc_draft);
-                        as.df2_last_acc = acc_draft;
-                        as.df2_ema_acc = 0.85 * as.df2_ema_acc + 0.15 * double(acc_draft);
-                        if (acc_draft >= 6) as.adaptive_b16 = true;
-                        else if (acc_draft <= 4) as.adaptive_b16 = false;
+                        as.req->res.spec_accepted += static_cast<uint64_t>(k_acc - 1);
 
                         if (stopped) {
                             finish_slot(solo_s, stop_reason, stop_seq, stop_aborted);
@@ -3872,7 +3917,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         return res;
     }
 
-    const bool use_df2 = (dflash_ != nullptr && dflash_->is_initialized());
+    const bool use_eagle3 = (eagle3_ != nullptr && eagle3_->is_initialized());
+    const bool use_df2 = !use_eagle3 && (dflash_ != nullptr && dflash_->is_initialized());
+    const bool use_spec = use_eagle3 || use_df2;
     const size_t prev_hist_size = engine_.history_ids().size();
 
     auto compute_lcp_for_engine = [&](size_t& out_raw_lcp, bool& out_swa_clamped, bool& out_photon_cleared) -> size_t {
@@ -4029,6 +4076,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             } else {
                 engine_.reset();
                 if (use_df2) dflash_->reset();
+                if (use_eagle3) eagle3_->reset();
                 engine_.add_slot_pinned_exact_ranges(0, esc_spans);
                 res.prefix_hit = 0;
             }
@@ -4122,14 +4170,23 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             if (active) eng.clear_slot_visual_spans(0);
         }
     } visual_guard(engine_, visual_spans);
-    if (use_df2) {
+    int e3_pending_pos = -1;
+    if (use_spec) {
         const int df2_init_pos = engine_.fixed_frame_enabled()
             ? static_cast<int>(engine_.slot_logical_pos(0))
             : engine_.cur_pos();
-        if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(df2_init_pos)) {
-            dflash_->reset();
+        if (use_df2) {
+            if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(df2_init_pos)) {
+                dflash_->reset();
+            }
+        } else if (use_eagle3) {
+            if (res.prefix_hit == 0 || !eagle3_->restore_checkpoint_slot(0, df2_init_pos)) {
+                eagle3_->reset_slot(0);
+            }
         }
-        const int tap_window = std::min(rem_len, (rem_len >= 4096) ? 1024 : 512);
+        const int tap_window = use_eagle3
+            ? std::min(rem_len, eagle3_->swa_window())
+            : std::min(rem_len, (rem_len >= 4096) ? 1024 : 512);
         const int head_no_tap = rem_len - tap_window;
         if (head_no_tap > 0) {
             if (check_prefill_abort()) return res;
@@ -4154,12 +4211,31 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
         }
         if (check_prefill_abort()) return res;
+        float* taps_buf = use_eagle3 ? eagle3_->taps_buffer() : dflash_->taps_buffer();
+        int e3_chunk_off = 0;
+        const size_t tail_base = res.prefix_hit + size_t(head_no_tap);
         next_tok = engine_.prefill_with_taps(
-            prompt_ids.data() + res.prefix_hit + head_no_tap,
+            prompt_ids.data() + tail_base,
             tap_window,
-            dflash_->taps_buffer(),
+            taps_buf,
             [&](int past_len, int chunk_len, const float* d_taps) {
-                dflash_->accept_context(past_len, chunk_len, d_taps);
+                if (use_df2) {
+                    dflash_->accept_context(past_len, chunk_len, d_taps);
+                } else if (use_eagle3) {
+                    const size_t p_start = tail_base + size_t(e3_chunk_off);
+                    const bool is_final = (e3_chunk_off + chunk_len >= tap_window);
+                    const int n_known = is_final ? (chunk_len - 1) : chunk_len;
+                    if (n_known > 0 && p_start + size_t(n_known) < prompt_ids.size()) {
+                        eagle3_->accept_context_slot(
+                            0, past_len, n_known, d_taps, chunk_len, 0,
+                            prompt_ids.data() + p_start + 1, /*compute_last_logits=*/false);
+                    }
+                    if (is_final && chunk_len > 0) {
+                        eagle3_->stash_pending_tap_slot(0, d_taps, chunk_len, chunk_len - 1);
+                        e3_pending_pos = past_len + chunk_len - 1;
+                    }
+                    e3_chunk_off += chunk_len;
+                }
             },
             greedy ? nullptr : logits.data());
     } else {
@@ -4214,6 +4290,13 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                                  params.min_p, params.repeat_penalty, params.presence_penalty, params.frequency_penalty,
                                  &res.gen_ids, params.return_logprobs ? &pending_lp : nullptr, params.top_logprobs);
         has_pending_lp = params.return_logprobs;
+    }
+    if (use_eagle3 && e3_pending_pos >= 0) {
+        eagle3_->commit_pending_tap_slot(0, e3_pending_pos, next_tok);
+        const int e3_ckpt_pos = engine_.fixed_frame_enabled()
+            ? static_cast<int>(engine_.slot_logical_pos(0))
+            : engine_.cur_pos();
+        eagle3_->save_checkpoint_slot(0, e3_ckpt_pos);
     }
 
     std::string generated_text;
@@ -4310,8 +4393,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                              params.frequency_penalty == 0.0f &&
                              params.top_k <= 64);
     bool df2_fallback_m1 = false;
-    if (use_df2 && limit > 1) {
-        const int B = dflash_->block_size();
+    if (use_spec && limit > 1) {
+        const int B = use_eagle3 ? 16 : dflash_->block_size();
+        float* spec_taps_buf = use_eagle3 ? eagle3_->taps_buffer() : dflash_->taps_buffer();
         const char* env_verify_b = std::getenv("NEFON_MUSE_VERIFY_B");
         const bool has_explicit_verify_b = (env_verify_b && env_verify_b[0] != '\0');
         const bool adaptive_verify_b = (!has_explicit_verify_b &&
@@ -4354,6 +4438,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
             return 0.08f;
         }();
+        const bool use_echo_fastpath = (std::getenv("NEFON_NO_ECHO_FASTPATH") == nullptr);
         const float df2_expand_floor_8 = []() {
             if (const char* ef = std::getenv("NEFON_DF2_EXPAND_FLOOR_8"); ef && ef[0] != '\0') {
                 return std::max(0.0f, static_cast<float>(std::atof(ef)));
@@ -4368,14 +4453,18 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         const bool df2_dbg = (std::getenv("NEFON_DF2_DEBUG") != nullptr);
         const bool use_ngram = (std::getenv("NEFON_NO_DF2_NGRAM") == nullptr);
         const bool use_df2_tree = (std::getenv("NEFON_NO_DF2_TREE") == nullptr);
-        const bool use_dyn_tree = (std::getenv("NEFON_DF2_NO_DYN_TREE") == nullptr) && dflash_->has_selector();
+        const bool use_dyn_tree = use_eagle3 || ((std::getenv("NEFON_DF2_NO_DYN_TREE") == nullptr) && dflash_->has_selector());
         NgramDraftMatcher& ngram = solo_ngram_;
         if (use_ngram) {
             ngram.follow(prompt_ids.data(), prompt_ids.size());
         }
         MuseDraftPlanner& planner = solo_planner_;
-        if (use_dyn_tree || draft_corpus_) {
+        if (use_dyn_tree || draft_corpus_ || use_echo_fastpath) {
+            planner.reset_step_state();
             planner.echo.follow(prompt_ids.data(), prompt_ids.size());
+        }
+        if (use_df2 && dflash_ && dflash_->is_initialized()) {
+            dflash_->update_session_hot_tokens(prompt_ids.data(), prompt_ids.size());
         }
         double dbg_draft_ms = 0.0, dbg_verify_ms = 0.0, dbg_accept_ms = 0.0;
         int mtp_hidden_row = -1;
@@ -4427,8 +4516,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const int ngram_min_avail = std::min(8, ngram_B);
             int verify_B = std::min(B, eff_max_tree_B);
             bool ngram_hit = false;
+            bool echo_fp_hit = false;
             if (use_ngram) {
-                const int b32_req_len = ngram.has_streak() ? 4 : 6;
+                const int b32_req_len = ngram.has_streak() ? 8 : 12;
                 if (want_ngram_b32 && ngram.try_match_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, b32_req_len)) {
                     ngram_hit = true;
                     verify_B = 32;
@@ -4437,8 +4527,20 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                     verify_B = ngram_B;
                 }
             }
-            if (!ngram_hit && draft_corpus_ && greedy) {
-                if (want_ngram_b32 && planner.echo.try_corpus_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, /*min_match=*/8)) {
+            if (!ngram_hit && use_echo_fastpath) {
+                const int e_b32_req = planner.echo.has_fastpath_streak() ? 10 : 14;
+                if (want_ngram_b32 && planner.echo.try_history_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, e_b32_req)) {
+                    ngram_hit = true;
+                    echo_fp_hit = true;
+                    verify_B = 32;
+                } else if (planner.echo.try_history_fastpath(next_tok, ngram_B, draft_block.data(), ngram_min_avail, /*min_match=*/6)) {
+                    ngram_hit = true;
+                    echo_fp_hit = true;
+                    verify_B = ngram_B;
+                }
+            }
+            if (!ngram_hit && draft_corpus_) {
+                if (want_ngram_b32 && planner.echo.try_corpus_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, /*min_match=*/12)) {
                     ngram_hit = true;
                     verify_B = 32;
                 } else if (planner.echo.try_corpus_fastpath(next_tok, ngram_B, draft_block.data(), ngram_min_avail, /*min_match=*/6)) {
@@ -4451,16 +4553,79 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             bool used_dyn_tree = false;
             MuseDraftTree dyn_tree;
             if (!ngram_hit) {
-                if (can_tree && use_dyn_tree) {
+                if (use_eagle3) {
+                    if (can_tree && eagle3_->draft_tree_slot(
+                            0, next_tok, df2_base_pos, dyn_tree, tree_cap,
+                            greedy ? 0.0 : static_cast<double>(params.temperature),
+                            &rng_state, &planner.echo)) {
+                        const int nn = static_cast<int>(dyn_tree.nodes.size());
+                        verify_B = (nn <= 8) ? 8 : ((nn <= 16) ? 16 : 32);
+                        while (static_cast<int>(dyn_tree.nodes.size()) < verify_B) {
+                            MuseDraftTreeNode pad;
+                            pad.token = static_cast<int32_t>(next_tok);
+                            pad.parent = 0;
+                            pad.depth = 1;
+                            dyn_tree.nodes.push_back(std::move(pad));
+                        }
+                        uint32_t tree_masks[32] = {};
+                        int32_t tree_depths[32] = {};
+                        dyn_tree.fill_gpu_tables(tree_masks, tree_depths);
+                        for (int i = 0; i < verify_B; ++i) {
+                            draft_block[static_cast<size_t>(i)] = static_cast<int64_t>(dyn_tree.nodes[static_cast<size_t>(i)].token);
+                        }
+                        engine_.set_dynamic_tree(tree_masks, tree_depths, verify_B);
+                        used_dyn_tree = true;
+                    } else if (eagle3_->draft_tree_slot(
+                            0, next_tok, df2_base_pos, dyn_tree, 8,
+                            greedy ? 0.0 : static_cast<double>(params.temperature),
+                            &rng_state, &planner.echo)) {
+                        // Linear greedy chain fallback when `!can_tree` (base_pos < 64 or KVarN 128-tok boundary)
+                        int cur = 0;
+                        int len = 0;
+                        draft_block[len++] = next_tok;
+                        while (len < 6) {
+                            int best_c = -1;
+                            float best_r = -1.0f;
+                            for (int i = cur + 1; i < static_cast<int>(dyn_tree.nodes.size()); ++i) {
+                                if (dyn_tree.nodes[size_t(i)].parent == cur && dyn_tree.nodes[size_t(i)].reach > best_r) {
+                                    best_r = dyn_tree.nodes[size_t(i)].reach;
+                                    best_c = i;
+                                }
+                            }
+                            if (best_c < 0) break;
+                            draft_block[len++] = static_cast<int64_t>(dyn_tree.nodes[size_t(best_c)].token);
+                            cur = best_c;
+                        }
+                        verify_B = std::max(2, len);
+                        if (len < 2) draft_block[1] = next_tok;
+                    } else {
+                        verify_B = 2;
+                        draft_block[0] = next_tok;
+                        draft_block[1] = next_tok;
+                    }
+                } else if (can_tree && use_dyn_tree) {
                     int32_t sel_ids[15 * 16];
                     float sel_lattice[15 * 256];
                     if (dflash_->draft_lattice_slot(0, next_tok, df2_base_pos, sel_ids, sel_lattice, draft_block.data())) {
-                        dyn_tree = planner.build(
-                            next_tok, sel_ids, sel_lattice,
-                            engine_.config().logit_scale,
-                            greedy ? 0.0 : static_cast<double>(params.temperature),
-                            tree_cap, rng_state,
-                            df2_expand_floor, df2_expand_floor_8);
+                        int32_t dr_c0 = 0, dr_c1 = 0, dr_c2 = 0;
+                        float dr_p0 = 1.0f, dr_p1 = 0.0f;
+                        int64_t dr_b0[6] = {}, dr_b1[6] = {};
+                        const bool use_dr = (tree_cap >= 16) && kvarn_fits_16 &&
+                            planner.check_dual_root_fork(
+                                sel_ids, sel_lattice, engine_.config().logit_scale,
+                                greedy ? 0.0 : static_cast<double>(params.temperature),
+                                dr_c0, dr_c1, dr_c2, dr_p0, dr_p1) &&
+                            dflash_->draft_dual_root_slot(0, next_tok, dr_c0, dr_c1, df2_base_pos, dr_b0, dr_b1);
+                        if (use_dr) {
+                            dyn_tree = planner.build_dual_root_tree(next_tok, dr_c0, dr_c1, dr_c2, dr_b0, dr_b1);
+                        } else {
+                            dyn_tree = planner.build(
+                                next_tok, sel_ids, sel_lattice,
+                                engine_.config().logit_scale,
+                                greedy ? 0.0 : static_cast<double>(params.temperature),
+                                tree_cap, rng_state,
+                                df2_expand_floor, df2_expand_floor_8);
+                        }
                         const int nn = static_cast<int>(dyn_tree.nodes.size());
                         verify_B = (nn <= 8) ? 8 : ((nn <= 16) ? 16 : 32);
                         while (static_cast<int>(dyn_tree.nodes.size()) < verify_B) {
@@ -4480,7 +4645,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         used_dyn_tree = true;
                     }
                 }
-                if (!used_dyn_tree) {
+                if (!used_dyn_tree && use_df2) {
                     int64_t mtp1_tok = -1;
                     if (mtp1_ && mtp1_->is_initialized() && mtp_hidden_row >= 0) {
                         const float* h_ptr = engine_.hidden_buffer() +
@@ -4504,14 +4669,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
             const auto td1 = std::chrono::steady_clock::now();
             if (!used_dyn_tree) {
-                engine_.set_tree_mode(can_tree);
+                engine_.set_tree_mode(can_tree && use_df2);
             }
             if (use_topk64) {
                 engine_.verify_block_topk64(draft_block.data(), verify_B, argmax_all.data(),
-                                            topk_ids.data(), topk_vals.data(), dflash_->taps_buffer());
+                                            topk_ids.data(), topk_vals.data(), spec_taps_buf);
             } else {
                 engine_.verify_block(draft_block.data(), verify_B, argmax_all.data(),
-                                     greedy ? nullptr : logits_all.data(), dflash_->taps_buffer());
+                                     greedy ? nullptr : logits_all.data(), spec_taps_buf);
             }
             engine_.set_tree_mode(false);
             const auto td2 = std::chrono::steady_clock::now();
@@ -4604,12 +4769,12 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 }
                 k_acc = emitted;
                 engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
-                                          dflash_->taps_buffer(), verify_B);
+                                          spec_taps_buf, verify_B);
                 mtp_hidden_row = accepted_slots[k_acc - 1];
                 if (stopped && stop_status == 4) {
                     stopped = false;
                 }
-            } else if (can_tree) {
+            } else if (can_tree && use_df2) {
                 TokenLogprobEntry row_lp;
                 const int32_t t0 = sample_row(0, &row_lp);
                 if (t0 == draft_block[1]) {
@@ -4704,7 +4869,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 }
                 k_acc = emitted;
                 engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
-                                          dflash_->taps_buffer(), B);
+                                          spec_taps_buf, verify_B);
                 mtp_hidden_row = accepted_slots[k_acc - 1];
                 if (stopped && stop_status == 4) {
                     // Signal outer post-rewind block to inject think->user switch and keep DFlash-2 active.
@@ -4712,7 +4877,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 }
             } else {
                 if (use_ngram) ngram.push_token(draft_block[0]);
-                if (use_dyn_tree) planner.echo.push_token(draft_block[0]);
+                if (use_dyn_tree || use_echo_fastpath) planner.echo.push_token(draft_block[0]);
                 int status = emit_tok(draft_block[0]);
                 if (status != 0) {
                     if (status != 4) stopped = true;
@@ -4724,7 +4889,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                             ++k_acc;
                             ++res.spec_accepted;
                             if (use_ngram) ngram.push_token(t_tok);
-                            if (use_dyn_tree) planner.echo.push_token(t_tok);
+                            if (use_dyn_tree || use_echo_fastpath) planner.echo.push_token(t_tok);
                             if (params.return_logprobs) {
                                 pending_lp = std::move(row_lp);
                                 has_pending_lp = true;
@@ -4749,11 +4914,26 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
 
             engine_.rewind_to(base_pos + k_acc);
-            if (ngram_hit) ngram.note_fastpath_result(k_acc);
+            if (used_dyn_tree) planner.note_step_acceptance(k_acc);
+            planner.target_cache.observe_step(
+                accepted_toks, k_acc, stopped ? -1 : bonus_tok,
+                planner.echo.tail_at(k_acc + 1), planner.echo.tail_at(k_acc));
+            if (echo_fp_hit) planner.echo.note_fastpath_result(k_acc);
+            else planner.echo.note_non_fastpath();
+            if (ngram_hit && !echo_fp_hit) ngram.note_fastpath_result(k_acc);
             else ngram.note_non_fastpath();
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();
-            dflash_->accept_context(df2_base_pos, k_acc, dflash_->taps_buffer(), verify_B);
+            if (use_eagle3) {
+                int64_t e3_next[32] = {};
+                for (int i = 0; i < k_acc - 1; ++i) {
+                    e3_next[i] = used_dyn_tree ? accepted_toks[i + 1] : draft_block[size_t(i + 1)];
+                }
+                e3_next[k_acc - 1] = bonus_tok;
+                eagle3_->accept_context_slot(0, df2_base_pos, k_acc, spec_taps_buf, verify_B, 0, e3_next, true);
+            } else {
+                dflash_->accept_context(df2_base_pos, k_acc, dflash_->taps_buffer(), verify_B);
+            }
             const auto td4 = std::chrono::steady_clock::now();
             if (df2_dbg) {
                 dbg_accept_ms += std::chrono::duration<double, std::milli>(td4 - td3).count();
@@ -4778,11 +4958,27 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                     }
                 }
                 if (res.aborted) break;
+                int sw_e3_off = 0;
+                int sw_e3_pend_pos = -1;
                 next_tok = engine_.prefill_with_taps(
                     switch_ids.data(), static_cast<int>(switch_ids.size()),
-                    dflash_->taps_buffer(),
+                    spec_taps_buf,
                     [&](int past_len, int chunk_len, const float* d_taps) {
-                        dflash_->accept_context(past_len, chunk_len, d_taps);
+                        if (use_eagle3) {
+                            const bool is_f = (sw_e3_off + chunk_len >= static_cast<int>(switch_ids.size()));
+                            const int nk = is_f ? (chunk_len - 1) : chunk_len;
+                            if (nk > 0) {
+                                eagle3_->accept_context_slot(0, past_len, nk, d_taps, chunk_len, 0,
+                                                             switch_ids.data() + sw_e3_off + 1, false);
+                            }
+                            if (is_f && chunk_len > 0) {
+                                eagle3_->stash_pending_tap_slot(0, d_taps, chunk_len, chunk_len - 1);
+                                sw_e3_pend_pos = past_len + chunk_len - 1;
+                            }
+                            sw_e3_off += chunk_len;
+                        } else {
+                            dflash_->accept_context(past_len, chunk_len, d_taps);
+                        }
                     },
                     greedy ? nullptr : logits.data());
                 if (!greedy) {
@@ -4790,6 +4986,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                                              params.min_p, params.repeat_penalty, params.presence_penalty, params.frequency_penalty,
                                              &res.gen_ids, params.return_logprobs ? &pending_lp : nullptr, params.top_logprobs);
                     has_pending_lp = params.return_logprobs;
+                }
+                if (use_eagle3 && sw_e3_pend_pos >= 0) {
+                    eagle3_->commit_pending_tap_slot(0, sw_e3_pend_pos, next_tok);
                 }
                 mtp_hidden_row = -1;
                 continue;

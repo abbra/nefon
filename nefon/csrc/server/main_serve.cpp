@@ -20,6 +20,7 @@
 #include "qwen4exp_http_server.hpp"
 #include "muse_glimmer_chat.hpp"
 #include "muse_glimmer_dflash2.cuh"
+#include "muse_glimmer_eagle3.cuh"
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_http_server.hpp"
 #include "muse_glimmer_mtp1.cuh"
@@ -245,6 +246,44 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "\n");
         }
     }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // UMA memory safety guard: on integrated APUs (e.g. Radeon 890M), VRAM arena and host
+    // prefix ring share the same system RAM pool. Cap their combined footprint to ~78% of live
+    // MemAvailable (-1.5 GiB OS/embed margin) so heavy configs cannot trigger the Linux OOM killer.
+    if (std::getenv("NEFON_NO_UMA_CAP") == nullptr && startup_pf.ram_avail_gib > 4.0) {
+        cudaDeviceProp uma_p{};
+        if (cudaGetDeviceProperties(&uma_p, opt.ecfg.device_id) == cudaSuccess && uma_p.integrated != 0) {
+            const double safe_total_gib = std::max(4.0, startup_pf.ram_avail_gib * 0.78 - 1.5);
+            double arena_gib = (opt.ecfg.vram_arena_mib > 0)
+                ? (double(opt.ecfg.vram_arena_mib) / 1024.0)
+                : (startup_pf.vram_total_gib * 0.75);
+            const size_t orig_ring = opt.ecfg.prefix_ring_gib;
+            const size_t orig_arena = opt.ecfg.vram_arena_mib;
+            if (opt.ecfg.alloc_prefix_ring && arena_gib + double(opt.ecfg.prefix_ring_gib) > safe_total_gib) {
+                const double avail_ring = std::max(0.0, safe_total_gib - arena_gib);
+                const size_t capped_ring = static_cast<size_t>(std::floor(avail_ring));
+                if (capped_ring < opt.ecfg.prefix_ring_gib) {
+                    opt.ecfg.prefix_ring_gib = std::max<size_t>(capped_ring, (avail_ring >= 1.0) ? 1 : 0);
+                    if (opt.ecfg.prefix_ring_gib == 0) opt.ecfg.alloc_prefix_ring = false;
+                }
+            }
+            if (arena_gib > safe_total_gib && safe_total_gib >= 8.0) {
+                const size_t capped_mib = (static_cast<size_t>(safe_total_gib * 1024.0) / 256ULL) * 256ULL;
+                if (capped_mib >= 8192 && (opt.ecfg.vram_arena_mib == 0 || capped_mib < opt.ecfg.vram_arena_mib)) {
+                    opt.ecfg.vram_arena_mib = capped_mib;
+                    opt.vram_arena_explicit = true;
+                }
+            }
+            if (opt.ecfg.prefix_ring_gib != orig_ring || opt.ecfg.vram_arena_mib != orig_arena) {
+                std::fprintf(stderr,
+                             "[nefon-serve] UMA memory guard (%s, MemAvail=%.1f GiB): capped arena=%zu MiB, prefix_ring=%zu GiB (override with NEFON_NO_UMA_CAP=1)\n",
+                             uma_p.gcnArchName, startup_pf.ram_avail_gib,
+                             opt.ecfg.vram_arena_mib, opt.ecfg.prefix_ring_gib);
+            }
+        }
+    }
+#endif
 
     apply_serve_cli_env(opt);
     if (opt.ecfg.session_resume) {
@@ -485,6 +524,9 @@ int main(int argc, char** argv) {
                     df2_path.clear();
                 }
             }
+            if (!opt.eagle3_model_path.empty() && opt.draft_model_path.empty()) {
+                df2_path.clear(); // --eagle3-model replaces auto-discovered DFlash-2 (~2.3 GiB less VRAM)
+            }
             if (!df2_path.empty()) {
                 int df2_slots_est = (std::getenv("NEFON_NO_MULTI_SLOT_DF2") != nullptr)
                                         ? 1
@@ -494,6 +536,9 @@ int main(int argc, char** argv) {
                 }
                 const size_t df2_reserve_mib = std::max<size_t>(3072ULL, 2880ULL + size_t(df2_slots_est) * 52ULL);
                 mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, df2_reserve_mib);
+            }
+            if (!opt.eagle3_model_path.empty()) {
+                mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, 640ULL);
             }
             if (!opt.mtp1_model_path.empty()) {
                 mopt.reserve_vram_mib += 512;
@@ -525,6 +570,12 @@ int main(int argc, char** argv) {
             if (!df2_path.empty()) {
                 dflash.init(df2_path, engine);
                 dflash_ptr = &dflash;
+            }
+            muse_glimmer::MuseGlimmerEagle3 eagle3;
+            muse_glimmer::MuseGlimmerEagle3* eagle3_ptr = nullptr;
+            if (!opt.eagle3_model_path.empty()) {
+                eagle3.init(opt.eagle3_model_path, engine);
+                eagle3_ptr = &eagle3;
             }
             muse_glimmer::MuseGlimmerMtp1 mtp1;
             muse_glimmer::MuseGlimmerMtp1* mtp1_ptr = nullptr;
@@ -580,10 +631,10 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "muse-glimmer-1.5-30b";
             }
-            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr, vision_ptr);
+            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr, vision_ptr, eagle3_ptr);
             g_muse_glimmer_server.store(&server, std::memory_order_release);
             print_startup_banner(opt, "muse-glimmer", engine.max_seq_len(),
-                                 mtp1_ptr ? "dflash2+mtp1" : (dflash_ptr ? "dflash2" : "none"),
+                                 eagle3_ptr ? "eagle3" : (mtp1_ptr ? "dflash2+mtp1" : (dflash_ptr ? "dflash2" : "none")),
                                  engine.photon_enabled());
             if (vision_ptr != nullptr) {
                 std::fprintf(stderr, "[nefon-serve] Vision: enabled (%s GGUF mmproj: %s)\n",
@@ -869,6 +920,20 @@ int main(int argc, char** argv) {
                 const size_t total = weights_est + kv_est + scratch_est + drafter_est + headroom;
                 iopt.vram_budget_bytes = (total + ((256ULL << 20) - 1)) & ~((256ULL << 20) - 1);
             }
+            {
+                std::error_code ec;
+                const bool has_embedded_dspark =
+                    (!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model));
+                if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
+                    std::getenv("NEFON_DSPARK") == nullptr &&
+                    std::filesystem::exists(df2_path, ec)) {
+                    iopt.reserve_drafter_bytes = 640ULL << 20;
+                } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
+                           (std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec) ||
+                            has_embedded_dspark)) {
+                    iopt.reserve_drafter_bytes = 1280ULL << 20;
+                }
+            }
             engine.init(resolved_model, iopt);
 
             inkling2::DSparkDrafter dspark;
@@ -1144,7 +1209,9 @@ int main(int argc, char** argv) {
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg);
         g_server.store(&server, std::memory_order_release);
-        print_startup_banner(opt, "qwen4", engine.total_context_capacity(), "gaad/mtp", false);
+        const char* qwen4_drafter = engine.has_dflash2() ? "dflash2"
+                                  : (engine.has_mtp() ? "gaad/mtp" : "none");
+        print_startup_banner(opt, "qwen4", engine.total_context_capacity(), qwen4_drafter, engine.has_photon());
 #if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
 #endif

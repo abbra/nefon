@@ -865,12 +865,14 @@ struct AdaptiveSpecController {
                 }
             } else {
                 const float true_ms_per_tok = ema_step_ms / std::max(1.0f, ema_emitted);
-                if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
+                // Never lock out DFlash-2 when steady-state acceptance is >= 1.15 (>= 2.15 tok/step),
+                // preventing transient thermal/echo-seeded M=1 baselines from causing spurious M=1 cooldowns.
+                if (ema_acc < 1.15f && true_ms_per_tok > m1_ms_per_tok * 1.05f) {
                     use_spec = false;
                     m1_cooldown = m1_backoff;
                     m1_backoff = std::min(18, m1_backoff + 4);
                     steps_in_mode = 0;
-                } else if (true_ms_per_tok < m1_ms_per_tok * 0.96f) {
+                } else if (ema_acc >= 1.15f || true_ms_per_tok < m1_ms_per_tok * 0.96f) {
                     m1_backoff = 10;
                 }
             }
@@ -910,12 +912,14 @@ struct AdaptiveSpecController {
                 }
             } else {
                 const float true_ms_per_tok = ema_step_ms / std::max(1.0f, ema_emitted);
-                if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
+                // Never lock out DFlash-2 when steady-state acceptance is >= 1.15 (>= 2.15 tok/step),
+                // preventing transient thermal/echo-seeded M=1 baselines from causing spurious M=1 cooldowns.
+                if (ema_acc < 1.15f && true_ms_per_tok > m1_ms_per_tok * 1.05f) {
                     use_spec = false;
                     m1_cooldown = m1_backoff;
                     m1_backoff = std::min(18, m1_backoff + 4);
                     steps_in_mode = 0;
-                } else if (true_ms_per_tok < m1_ms_per_tok * 0.96f) {
+                } else if (ema_acc >= 1.15f || true_ms_per_tok < m1_ms_per_tok * 0.96f) {
                     m1_backoff = 10;
                 }
             }

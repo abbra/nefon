@@ -1,7 +1,7 @@
 #include "muse_glimmer_kernels.cuh"
-#include "rdna_barrier.cuh"
 #include "fused_norm.cuh"
 #include "kvarn_kv.cuh"
+#include "rdna_barrier.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1561,7 +1561,7 @@ void mg_f32_to_i8_per128_kernel(
     int8_t* __restrict__ out_i8,
     float* __restrict__ out_scale,
     float* __restrict__ out_sum,
-    int M, int H)
+    int M, int H, bool wht128 = false)
 {
     const int m = int(blockIdx.y);
     const int g128 = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
@@ -1570,15 +1570,17 @@ void mg_f32_to_i8_per128_kernel(
     const int lane = int(threadIdx.x) & 31;
     const int d0 = g128 * 128 + lane * 4;
     const float4 x4 = *reinterpret_cast<const float4*>(x + size_t(m) * size_t(H) + size_t(d0));
-    float mx = fmaxf(fmaxf(fabsf(x4.x), fabsf(x4.y)), fmaxf(fabsf(x4.z), fabsf(x4.w)));
+    float vr[4] = {x4.x, x4.y, x4.z, x4.w};
+    if (wht128) hf::fused_norm::detail::fwht128_warp(vr, lane);
+    float mx = fmaxf(fmaxf(fabsf(vr[0]), fabsf(vr[1])), fmaxf(fabsf(vr[2]), fabsf(vr[3])));
     mx = warp_reduce_max32(mx);
     mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
     const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
     const float inv_xs = 1.0f / xs;
-    const int q0 = max(-127, min(127, __float2int_rn(x4.x * inv_xs)));
-    const int q1 = max(-127, min(127, __float2int_rn(x4.y * inv_xs)));
-    const int q2 = max(-127, min(127, __float2int_rn(x4.z * inv_xs)));
-    const int q3 = max(-127, min(127, __float2int_rn(x4.w * inv_xs)));
+    const int q0 = max(-127, min(127, __float2int_rn(vr[0] * inv_xs)));
+    const int q1 = max(-127, min(127, __float2int_rn(vr[1] * inv_xs)));
+    const int q2 = max(-127, min(127, __float2int_rn(vr[2] * inv_xs)));
+    const int q3 = max(-127, min(127, __float2int_rn(vr[3] * inv_xs)));
     const uint32_t packed = uint32_t(uint8_t(int8_t(q0))) |
                             (uint32_t(uint8_t(int8_t(q1))) << 8) |
                             (uint32_t(uint8_t(int8_t(q2))) << 16) |
@@ -1604,16 +1606,44 @@ void launch_mg_rmsnorm_i8(
     mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps, out_scale_mult, per128);
 }
 
+__global__ __launch_bounds__(256)
+void mg_fwht128_bf16_inplace_kernel(__nv_bfloat16* __restrict__ x, int M, int H) {
+    const int m = int(blockIdx.y);
+    const int g128 = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int ng128 = H >> 7;
+    if (m >= M || g128 >= ng128) return;
+    const int lane = int(threadIdx.x) & 31;
+    __nv_bfloat16* p = x + size_t(m) * size_t(H) + size_t(g128 * 128 + lane * 4);
+    float vr[4] = {
+        __bfloat162float(p[0]), __bfloat162float(p[1]),
+        __bfloat162float(p[2]), __bfloat162float(p[3])
+    };
+    hf::fused_norm::detail::fwht128_warp(vr, lane);
+    p[0] = __float2bfloat16(vr[0]);
+    p[1] = __float2bfloat16(vr[1]);
+    p[2] = __float2bfloat16(vr[2]);
+    p[3] = __float2bfloat16(vr[3]);
+}
+
+void launch_mg_fwht128_bf16_inplace(
+    __nv_bfloat16* x, int M, int H, cudaStream_t stream)
+{
+    if (M <= 0 || H <= 0 || (H & 127) != 0) return;
+    const int ng128 = H >> 7;
+    dim3 grid((ng128 + 7) / 8, M);
+    mg_fwht128_bf16_inplace_kernel<<<grid, 256, 0, stream>>>(x, M, H);
+}
+
 void launch_mg_f32_to_i8(
     const float* x,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, cudaStream_t stream, bool per128)
+    int M, int H, cudaStream_t stream, bool per128, bool wht128)
 {
     if (M <= 0 || H <= 0) return;
-    if (per128 && (H & 127) == 0) {
+    if ((per128 || wht128) && (H & 127) == 0) {
         const int ng128 = H >> 7;
         dim3 grid((ng128 + 7) / 8, M);
-        mg_f32_to_i8_per128_kernel<<<grid, 256, 0, stream>>>(x, out_i8, out_scale, out_sum, M, H);
+        mg_f32_to_i8_per128_kernel<<<grid, 256, 0, stream>>>(x, out_i8, out_scale, out_sum, M, H, wht128);
         return;
     }
     const int ng = H >> 5;
@@ -1657,18 +1687,18 @@ void launch_mg_rmsnorm_res_add_norm(
 void launch_mg_rmsnorm_res_add_norm_i8(
     float* residual, const float* x, const float* w_post, const float* w_next,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream, bool per128)
+    int M, int H, float eps, cudaStream_t stream, bool per128, bool wht128)
 {
     hf::fused_norm::launch_rmsnorm_res_add_norm_i8(
-        residual, x, w_post, w_next, out_i8, out_scale, out_sum, M, H, eps, stream, per128);
+        residual, x, w_post, w_next, out_i8, out_scale, out_sum, M, H, eps, stream, per128, wht128);
 }
 
 void launch_mg_rmsnorm_res_add_norm_bf16(
     float* residual, const float* x, const float* w_post, const float* w_next,
-    __nv_bfloat16* out_bf16, int M, int H, float eps, cudaStream_t stream)
+    __nv_bfloat16* out_bf16, int M, int H, float eps, cudaStream_t stream, bool wht128)
 {
     hf::fused_norm::launch_rmsnorm_res_add_norm_bf16(
-        residual, x, w_post, w_next, out_bf16, M, H, eps, stream);
+        residual, x, w_post, w_next, out_bf16, M, H, eps, stream, wht128);
 }
 
 void launch_mg_rmsnorm_res_add_norm_f16(
@@ -7751,7 +7781,7 @@ void launch_mg_gqa_attention_kvarn(
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
             const int use_ask = (std::getenv("NEFON_NO_ACTIVE_SPLITK") == nullptr) ? 1 : 0;
-            // FP16 KVarN WMMA compiles with 0 spills on both gfx1100 and gfx1150 (vgpr=249..250);
+            // FP16 KVarN WMMA now compiles with 0 spills on both gfx1100 and gfx1150 (vgpr=249..250);
             // keep NEFON_NO_WMMA_F16_ATTN=1 as opt-out toggle to fall back to BF16 WMMA.
             const bool use_f16 = (std::getenv("NEFON_NO_WMMA_F16_ATTN") == nullptr);
             dim3 grid((M + 7) / 8, n_kv_heads, split_k);
@@ -8158,6 +8188,186 @@ void launch_mg_gather_scatter_strided_bytes(
         if (vec16) mg_gather_scatter_strided_bytes_kernel<false, true><<<n_slices, 256, 0, stream>>>(pool_base, packed_buf, slice_stride_bytes, slice_offset_bytes, elem_bytes);
         else mg_gather_scatter_strided_bytes_kernel<false, false><<<n_slices, 256, 0, stream>>>(pool_base, packed_buf, slice_stride_bytes, slice_offset_bytes, elem_bytes);
     }
+}
+
+__global__ __launch_bounds__(128)
+void mg_f16_update_page_keys_kernel(
+    const __half* __restrict__ k_cache,
+    __half* __restrict__ d_page_keys,
+    const int32_t* __restrict__ d_page_table,
+    size_t layer_kv_stride_elems,
+    size_t layer_pk_stride_elems,
+    int start_page,
+    int n_kv_heads,
+    const int32_t* __restrict__ d_past_len)
+{
+    const int lp = (d_past_len != nullptr)
+        ? ((*d_past_len >> 7) - 1)
+        : (start_page + int(blockIdx.x));
+    if (lp < 0) return;
+    const int32_t pid = d_page_table[lp];
+    if (pid < 0) return;
+    const int h = int(blockIdx.y);
+    const int g = int(blockIdx.z);
+    const int d = int(threadIdx.x);
+    const size_t kvd = size_t(n_kv_heads) * 128ULL;
+    const __half* k_base = k_cache + size_t(g) * layer_kv_stride_elems
+                         + (size_t(pid) * 128ULL) * kvd
+                         + size_t(h) * 128ULL + size_t(d);
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (int t = 0; t < 128; ++t) {
+        sum += __half2float(k_base[size_t(t) * kvd]);
+    }
+    d_page_keys[size_t(g) * layer_pk_stride_elems + (size_t(pid) * size_t(n_kv_heads) + size_t(h)) * 128ULL + size_t(d)] =
+        __float2half(sum * (1.0f / 128.0f));
+}
+
+void launch_mg_f16_update_page_keys(
+    const __half* k_cache,
+    __half* d_page_keys,
+    const int32_t* d_page_table,
+    int n_layers, size_t layer_kv_stride_elems, size_t layer_pk_stride_elems,
+    int start_page, int n_pages, int n_kv_heads,
+    const int32_t* d_past_len,
+    cudaStream_t stream)
+{
+    if (n_layers <= 0 || n_pages <= 0 || n_kv_heads <= 0 || k_cache == nullptr ||
+        d_page_keys == nullptr || d_page_table == nullptr) {
+        return;
+    }
+    dim3 grid(d_past_len ? 1 : n_pages, n_kv_heads, n_layers);
+    mg_f16_update_page_keys_kernel<<<grid, 128, 0, stream>>>(
+        k_cache, d_page_keys, d_page_table,
+        layer_kv_stride_elems, layer_pk_stride_elems,
+        start_page, n_kv_heads, d_past_len);
+}
+
+__global__ __launch_bounds__(256)
+void mg_ff_select_pages_kernel(
+    const float* __restrict__ q,
+    const __half* __restrict__ page_keys,
+    const int32_t* __restrict__ d_page_table,
+    int32_t* __restrict__ d_out_page_table,
+    int32_t* __restrict__ d_out_eff_past,
+    int past_len_arg,
+    const int32_t* __restrict__ d_past_len,
+    int M, int n_q_heads, int n_kv_heads, int topk,
+    int anchor_pages, int recalled_lo, int recalled_hi, int tail_pin_pages)
+{
+    const int tid = int(threadIdx.x);
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int prev_pages = past_len >> 7;
+    const int last_page = (past_len + M - 1) >> 7;
+    const int tail_pages = last_page - prev_pages + 1;
+    const int total_pages = last_page + 1;
+
+    if (total_pages <= topk || prev_pages <= 0 || prev_pages > 512 ||
+        n_q_heads <= 0 || n_q_heads > 32 || n_kv_heads <= 0 ||
+        (n_q_heads / n_kv_heads) > 16) {
+        for (int p = tid; p < total_pages; p += 256) {
+            d_out_page_table[p] = d_page_table[p];
+        }
+        if (tid == 0) *d_out_eff_past = past_len;
+        return;
+    }
+
+    __shared__ float s_q_mean[32][128];
+    __shared__ float s_scores[512];
+    __shared__ uint8_t s_keep[512];
+
+    const int q_elems = n_q_heads * 128;
+    const float inv_m = 1.0f / float(M);
+    for (int idx = tid; idx < q_elems; idx += 256) {
+        const int h = idx >> 7;
+        const int d = idx & 127;
+        float acc = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            acc += q[(size_t(m) * size_t(n_q_heads) + size_t(h)) * 128ULL + size_t(d)];
+        }
+        s_q_mean[h][d] = acc * inv_m;
+    }
+    __syncthreads();
+
+    const int gqa = n_q_heads / n_kv_heads;
+    const int tail_pin_lo = prev_pages - tail_pin_pages;
+    for (int p = tid; p < prev_pages; p += 256) {
+        if (p < anchor_pages) {
+            s_scores[p] = 3e20f;
+        } else if (p >= tail_pin_lo) {
+            s_scores[p] = 2e20f;
+        } else if (p >= recalled_lo && p < recalled_hi) {
+            s_scores[p] = 1e20f;
+        } else {
+            const int32_t pid = d_page_table[p];
+            float total_s = 0.0f;
+            for (int hkv = 0; hkv < n_kv_heads; ++hkv) {
+                const uint2* pk4 = reinterpret_cast<const uint2*>(
+                    page_keys + (size_t(pid) * size_t(n_kv_heads) + size_t(hkv)) * 128ULL);
+                float hdot[16];
+                #pragma unroll
+                for (int g = 0; g < 16; ++g) hdot[g] = 0.0f;
+                for (int d4 = 0; d4 < 32; ++d4) {
+                    const float4 kv = unpack_h4(pk4[d4]);
+                    const int d = d4 * 4;
+                    for (int g = 0; g < gqa; ++g) {
+                        const float* qp = &s_q_mean[hkv * gqa + g][d];
+                        hdot[g] += qp[0] * kv.x + qp[1] * kv.y + qp[2] * kv.z + qp[3] * kv.w;
+                    }
+                }
+                float hmax = -1e30f;
+                for (int g = 0; g < gqa; ++g) hmax = fmaxf(hmax, hdot[g]);
+                total_s += hmax;
+            }
+            s_scores[p] = total_s;
+        }
+    }
+    __syncthreads();
+
+    const int k_keep = max(1, min(prev_pages, topk - tail_pages));
+    for (int p = tid; p < prev_pages; p += 256) {
+        const float sp = s_scores[p];
+        int rank = 0;
+        for (int j = 0; j < prev_pages; ++j) {
+            const float sj = s_scores[j];
+            if (sj > sp || (sj == sp && j < p)) ++rank;
+        }
+        s_keep[p] = (rank < k_keep) ? uint8_t(1) : uint8_t(0);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int out_n = 0;
+        for (int p = 0; p < prev_pages; ++p) {
+            if (s_keep[p]) {
+                d_out_page_table[out_n++] = d_page_table[p];
+            }
+        }
+        for (int t = 0; t < tail_pages; ++t) {
+            d_out_page_table[out_n + t] = d_page_table[prev_pages + t];
+        }
+        *d_out_eff_past = (out_n << 7) | (past_len & 127);
+    }
+}
+
+void launch_mg_ff_select_pages(
+    const float* q,
+    const __half* page_keys,
+    const int32_t* d_page_table,
+    int32_t* d_out_page_table,
+    int32_t* d_out_eff_past,
+    int past_len, const int32_t* d_past_len,
+    int M, int n_q_heads, int n_kv_heads, int topk,
+    int anchor_pages, int recalled_lo, int recalled_hi, int tail_pin_pages,
+    cudaStream_t stream)
+{
+    if (M <= 0 || topk <= 0 || d_page_table == nullptr || d_out_page_table == nullptr || d_out_eff_past == nullptr) {
+        return;
+    }
+    mg_ff_select_pages_kernel<<<1, 256, 0, stream>>>(
+        q, page_keys, d_page_table, d_out_page_table, d_out_eff_past,
+        past_len, d_past_len, M, n_q_heads, n_kv_heads, topk,
+        anchor_pages, recalled_lo, recalled_hi, tail_pin_pages);
 }
 
 } // namespace muse_glimmer

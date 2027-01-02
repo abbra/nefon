@@ -87,6 +87,146 @@ __global__ void mg_bf16_to_i8_kernel(
     if (lane == 0) out_scale[size_t(m) * size_t(ng) + size_t(g)] = sc;
 }
 
+__device__ __forceinline__ void mg_eng_fwht128_warp(float (&v)[4], int lane) {
+    constexpr uint32_t kRhtMask[4] = {0xBDC4E756u, 0x0DC2A961u, 0xF2AC7A92u, 0xA914A3BFu};
+    const uint32_t m4 = (kRhtMask[lane >> 3] >> ((lane & 7) << 2)) & 0xFu;
+    if (m4 & 1u) v[0] = -v[0];
+    if (m4 & 2u) v[1] = -v[1];
+    if (m4 & 4u) v[2] = -v[2];
+    if (m4 & 8u) v[3] = -v[3];
+    { float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; }
+    { float a = v[2], b = v[3]; v[2] = a + b; v[3] = a - b; }
+    { float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+      v[0] = a0 + b0; v[2] = a0 - b0; v[1] = a1 + b1; v[3] = a1 - b1; }
+    #pragma unroll
+    for (int s = 1; s <= 16; s <<= 1) {
+        const bool hi = (lane & s) != 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float other = __shfl_xor_sync(0xFFFFFFFFu, v[i], s);
+            v[i] = hi ? (other - v[i]) : (v[i] + other);
+        }
+    }
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= kInvSqrt128;
+}
+
+// In-place L2-resident rescale of group-32 Q8_0 (y_i8, y_scale, y_sum) -> group-128 X128 layout
+// (with optional orthonormal WHT-128 rotation for SpinQuant-style rotated Q2_U16 ffn_down).
+__global__ __launch_bounds__(128)
+void mg_i8_g32_to_x128_inplace_kernel(
+    int8_t* __restrict__ qi8,
+    float* __restrict__ scale,
+    float* __restrict__ sum,
+    int M, int N, bool wht128 = false)
+{
+    const int ng128 = N >> 7;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int g128 = int(blockIdx.x) * 4 + warp;
+    const int m = int(blockIdx.y);
+    if (m >= M || g128 >= ng128) return;
+
+    const int ng = N >> 5;
+    float* sc_p = scale + size_t(m) * size_t(ng) + size_t(g128 * 4);
+    float* sm_p = sum   + size_t(m) * size_t(ng) + size_t(g128 * 4);
+    const float4 s4 = *reinterpret_cast<const float4*>(sc_p);
+    const int sub = lane >> 3; // 0..3
+    const float old_s = (sub == 0) ? s4.x : ((sub == 1) ? s4.y : ((sub == 2) ? s4.z : s4.w));
+    uint32_t* p4 = reinterpret_cast<uint32_t*>(qi8 + size_t(m) * size_t(N) + size_t(g128 * 128 + lane * 4));
+    const uint32_t raw = *p4;
+
+    if (wht128) {
+        float vr[4] = {
+            float(static_cast<int8_t>(raw & 0xFFu)) * old_s,
+            float(static_cast<int8_t>((raw >> 8) & 0xFFu)) * old_s,
+            float(static_cast<int8_t>((raw >> 16) & 0xFFu)) * old_s,
+            float(static_cast<int8_t>((raw >> 24) & 0xFFu)) * old_s
+        };
+        mg_eng_fwht128_warp(vr, lane);
+        float mx = fmaxf(fmaxf(fabsf(vr[0]), fabsf(vr[1])), fmaxf(fabsf(vr[2]), fabsf(vr[3])));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        const float new_s = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+        const float inv_s = 1.0f / new_s;
+        const int q0 = max(-127, min(127, __float2int_rn(vr[0] * inv_s)));
+        const int q1 = max(-127, min(127, __float2int_rn(vr[1] * inv_s)));
+        const int q2 = max(-127, min(127, __float2int_rn(vr[2] * inv_s)));
+        const int q3 = max(-127, min(127, __float2int_rn(vr[3] * inv_s)));
+        *p4 = (uint32_t(uint8_t(int8_t(q0)))) |
+              (uint32_t(uint8_t(int8_t(q1))) << 8) |
+              (uint32_t(uint8_t(int8_t(q2))) << 16) |
+              (uint32_t(uint8_t(int8_t(q3))) << 24);
+        int qsum = q0 + q1 + q2 + q3;
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+        if ((lane & 7) == 0) {
+            sc_p[sub] = new_s;
+            sm_p[sub] = float(qsum) * new_s;
+        }
+        return;
+    }
+
+    const float new_s = fmaxf(fmaxf(s4.x, s4.y), fmaxf(s4.z, s4.w));
+    if (old_s >= new_s || new_s <= 1e-12f) return;
+
+    const float ratio = old_s / new_s;
+    const int q0 = max(-127, min(127, __float2int_rn(float(static_cast<int8_t>(raw & 0xFFu)) * ratio)));
+    const int q1 = max(-127, min(127, __float2int_rn(float(static_cast<int8_t>((raw >> 8) & 0xFFu)) * ratio)));
+    const int q2 = max(-127, min(127, __float2int_rn(float(static_cast<int8_t>((raw >> 16) & 0xFFu)) * ratio)));
+    const int q3 = max(-127, min(127, __float2int_rn(float(static_cast<int8_t>((raw >> 24) & 0xFFu)) * ratio)));
+    *p4 = (uint32_t(uint8_t(int8_t(q0)))) |
+          (uint32_t(uint8_t(int8_t(q1))) << 8) |
+          (uint32_t(uint8_t(int8_t(q2))) << 16) |
+          (uint32_t(uint8_t(int8_t(q3))) << 24);
+    int qsum = q0 + q1 + q2 + q3;
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+    if ((lane & 7) == 0) {
+        sc_p[sub] = new_s;
+        sm_p[sub] = float(qsum) * new_s;
+    }
+}
+
+// Compute per-128-channel active mask for dynamic ffn_down block skipping (1 CTA, ~2 us, Graph-safe).
+// Marks block g active iff max_{m<M} scale[m, g*4] >= skip_ratio * mean_g(max_{m<M} scale[m, g*4]).
+__global__ __launch_bounds__(256)
+void mg_ffn_active_mask_128_kernel(
+    const float* __restrict__ y_scale, // [M, FF/32] (after X128 rescale, g*4 holds block-128 scale)
+    uint8_t* __restrict__ out_mask,    // [FF/128]
+    int M, int FF, float skip_ratio)
+{
+    const int tid = int(threadIdx.x);
+    const int ng128 = FF >> 7;
+    const int ng32  = FF >> 5;
+    float local_sum = 0.0f;
+    for (int g = tid; g < ng128; g += 256) {
+        float bmax = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            bmax = fmaxf(bmax, y_scale[size_t(m) * size_t(ng32) + size_t(g * 4)]);
+        }
+        local_sum += bmax;
+    }
+    __shared__ float s_red[256];
+    s_red[tid] = local_sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        __syncthreads();
+    }
+    const float thresh = (s_red[0] / float(max(1, ng128))) * skip_ratio;
+    for (int g = tid; g < ng128; g += 256) {
+        float bmax = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            bmax = fmaxf(bmax, y_scale[size_t(m) * size_t(ng32) + size_t(g * 4)]);
+        }
+        out_mask[g] = (bmax >= thresh) ? 1u : 0u;
+    }
+}
+
 } // namespace
 
 MuseGlimmerEngine::~MuseGlimmerEngine() {
@@ -150,6 +290,10 @@ void MuseGlimmerEngine::release() {
         h_dma_bounce_ = nullptr;
         dma_bounce_bytes_ = 0;
     }
+    if (h_pinned_verify_) {
+        (void)cudaFreeHost(h_pinned_verify_);
+        h_pinned_verify_ = nullptr;
+    }
     if (cublas_) {
         cublasDestroy(cublas_);
         cublas_ = nullptr;
@@ -189,6 +333,20 @@ void MuseGlimmerEngine::linear_f32(const QuantWeight& w, const float* d_x, float
         const int blocks = static_cast<int>((n + 255) / 256);
         mg_f32_to_f16_kernel<<<blocks, 256, 0, stream_>>>(d_x, d_exl3_x_f16_, n);
         launch_exl3_linear(d_exl3_x_f16_, d_exl3_scratch_, w.exl3, d_y, nullptr, M, stream_);
+        return;
+    }
+    if (w.is_q2_u16) {
+        if (M <= 32) {
+            const bool x128 = w.is_wht128 || (std::getenv("NEFON_NO_X128") == nullptr);
+            launch_mg_f32_to_i8(d_x, d_x_i8_, d_x_scale_, d_x_sum_, M, w.cols, stream_, x128, w.is_wht128);
+            if (ggml_q::launch_ggml_q2_u16_linear_q8_in(w.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_y, M, w.rows, w.cols, stream_, x128)) {
+                return;
+            }
+        }
+        ggml_q::launch_f32_to_bf16(d_x, d_x_bf16_, size_t(M) * size_t(w.cols), stream_);
+        if (w.is_wht128) launch_mg_fwht128_bf16_inplace(d_x_bf16_, M, w.cols, stream_);
+        ggml_q::launch_ggml_q2_u16_linear_bf16_in(w.ptr, d_x_bf16_, d_y, M, w.rows, w.cols,
+                                                  d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
         return;
     }
     if (w.is_q3_u16) {
@@ -238,6 +396,11 @@ static int muse_iq_rocblas_min_m() {
 }
 
 void MuseGlimmerEngine::linear_bf16_in(const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M) {
+    if (w.is_q2_u16) {
+        ggml_q::launch_ggml_q2_u16_linear_bf16_in(w.ptr, d_x_bf16, d_y, M, w.rows, w.cols,
+                                                  d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
+        return;
+    }
     if (w.is_q3_u16) {
         ggml_q::launch_ggml_q3_u16_linear_bf16_in(w.ptr, d_x_bf16, d_y, M, w.rows, w.cols,
                                                   d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas_, stream_);
@@ -555,8 +718,27 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         : 0ULL;
     const size_t ff_mass_bytes = fixed_frame_global_
         ? (size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_global_layers)) *
-           size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) + 4096ULL)
+           size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) +
+           size_t(max_pages_per_slot_) * sizeof(int32_t) + 8192ULL)
         : 0ULL;
+    ff_topk_ = 0;
+    bool ff_topk_auto = false;
+    if (fixed_frame_global_ && !use_kvarn_global_ && !kv_int8_) {
+        if (const char* fe = std::getenv("NEFON_FF_TOPK"); fe && fe[0] != '\0') {
+            if (std::strcmp(fe, "0") == 0 || std::strcmp(fe, "off") == 0 || std::strcmp(fe, "none") == 0) {
+                ff_topk_ = 0;
+            } else if (std::strcmp(fe, "auto") == 0) {
+                ff_topk_auto = true;
+                ff_topk_ = (fixed_frame_cfg_.frame_cap() >= 24576) ? 80 : 0;
+            } else {
+                ff_topk_ = std::max(32, std::atoi(fe));
+            }
+        }
+    }
+    ffn_skip_ratio_ = 0.0f;
+    if (const char* sr = std::getenv("NEFON_FFN_SKIP_RATIO"); sr && sr[0] != '\0') {
+        ffn_skip_ratio_ = std::clamp(std::strtof(sr, nullptr), 0.0f, 1.5f);
+    }
     const size_t scratch_bytes =
         size_t(max_chunk_) * (3ULL * H + 3ULL * QD + 2ULL * KVD + 2ULL * FF) * sizeof(float) +
         (logits_elems + partial_elems) * sizeof(float) +
@@ -571,12 +753,13 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     size_t free_mem = 0, total_mem = 0;
     HF_CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
 
-    const size_t kv_page_bytes = use_kvarn_global_
+    size_t kv_page_bytes = use_kvarn_global_
         ? (size_t(std::max(1, cfg_.num_global_layers)) *
            (size_t(cfg_.num_kv_heads) * size_t(kvarn_layout_.tile_bytes) +
             ((dosa_topk_ > 0) ? (size_t(KVD) * sizeof(__half) * (dosa_far_field_ ? 2ULL : 1ULL)) : 0ULL)))
-        : (2ULL * size_t(std::max(1, cfg_.num_global_layers)) *
-           size_t(MG_KV_PAGE_SIZE) * (kv_dim * kv_elem_bytes + kv_scale_extra));
+        : (size_t(std::max(1, cfg_.num_global_layers)) *
+           (2ULL * size_t(MG_KV_PAGE_SIZE) * (kv_dim * kv_elem_bytes + kv_scale_extra) +
+            ((ff_topk_ > 0) ? (size_t(KVD) * sizeof(__half)) : 0ULL)));
     const size_t page_table_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
     size_t lora_bytes = 0;
     int lora_r = 0;
@@ -614,10 +797,16 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         const size_t old_pt_bytes = page_table_bytes;
         max_pages_per_slot_ = (fixed_frame_cfg_.frame_cap() + MG_KV_PAGE_SIZE - 1) / MG_KV_PAGE_SIZE;
         const size_t new_ff_mass = size_t(max_batch_slots_) * size_t(std::max(1, cfg_.num_global_layers)) *
-                                   size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) + 4096ULL;
+                                   size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap) * sizeof(float) +
+                                   size_t(max_pages_per_slot_) * sizeof(int32_t) + 8192ULL;
         const size_t new_pt_bytes = size_t(max_batch_slots_) * size_t(max_pages_per_slot_) * sizeof(int32_t);
         fixed_bytes = fixed_bytes - old_ff_mass - old_pt_bytes + new_ff_mass + new_pt_bytes;
         avail_for_kv = (free_mem > fixed_bytes + reserve_bytes) ? (free_mem - fixed_bytes - reserve_bytes) : 0ULL;
+    }
+    if (ff_topk_auto && fixed_frame_global_ && !use_kvarn_global_ && !kv_int8_ &&
+        ff_topk_ == 0 && fixed_frame_cfg_.frame_cap() >= 24576) {
+        ff_topk_ = 80;
+        kv_page_bytes += size_t(std::max(1, cfg_.num_global_layers)) * size_t(KVD) * sizeof(__half);
     }
 
     const size_t max_needed_pages = size_t(max_batch_slots_) * size_t(max_pages_per_slot_);
@@ -854,13 +1043,20 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
                                   size_t(cfg_.num_kv_heads) * size_t(fixed_frame_cfg_.gist_cap);
         d_ff_gist_mass_ = arena_.alloc_typed<float>(mass_elems, "mg_ff_mass", 256);
         hf::fixed_frame::launch_fixed_frame_init_mass(d_ff_gist_mass_, static_cast<int>(mass_elems), stream_);
+        if (ff_topk_ > 0 && !use_kvarn_global_ && !kv_int8_) {
+            const size_t pk_elems = size_t(std::max(1, cfg_.num_global_layers)) * size_t(num_global_pages_) * size_t(KVD);
+            d_ff_page_keys_ = arena_.alloc_typed<__half>(pk_elems, "mg_ff_pk", 256);
+            HF_CUDA_CHECK(cudaMemsetAsync(d_ff_page_keys_, 0, pk_elems * sizeof(__half), stream_));
+            d_ff_active_pt_ = arena_.alloc_typed<int32_t>(size_t(max_pages_per_slot_), "mg_ff_apt", 256);
+            d_ff_eff_past_  = arena_.alloc_typed<int32_t>(1, "mg_ff_epast", 256);
+        }
         std::fprintf(stderr,
-            "[MuseGlimmerEngine] Opt-in O(1) Fixed-Frame NoPE KV enabled: frame=%d [anchor=%d|gist=%d|recalled=%d|bridge=%d|window=%d], %.1f MiB/slot x %d slots\n",
+            "[MuseGlimmerEngine] Opt-in O(1) Fixed-Frame NoPE KV enabled: frame=%d [anchor=%d|gist=%d|recalled=%d|bridge=%d|window=%d], %.1f MiB/slot x %d slots (ff_topk=%d)\n",
             fixed_frame_cfg_.frame_cap(), fixed_frame_cfg_.anchor_cap, fixed_frame_cfg_.gist_cap,
             fixed_frame_cfg_.recalled_cap, fixed_frame_cfg_.bridge_cap, fixed_frame_cfg_.window_cap,
             double(hf::fixed_frame::FixedFrameConfig::bytes_per_slot(
                 std::max(1, cfg_.num_global_layers), cfg_.num_kv_heads, cfg_.head_dim, fixed_frame_cfg_, 2)) / (1024.0 * 1024.0),
-            max_batch_slots_);
+            max_batch_slots_, ff_topk_);
     }
 
     d_tok_ids_      = arena_.alloc_typed<int32_t>(size_t(max_chunk_), "mg_tok", 256);
@@ -872,6 +1068,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     d_tree_mask_    = arena_.alloc_typed<uint32_t>(32, "mg_tmask", 256);
     d_tree_depth_   = arena_.alloc_typed<int32_t>(32, "mg_tdepth", 256);
     d_tree_slots_   = arena_.alloc_typed<int32_t>(32, "mg_tslots", 256);
+    d_ffn_active_mask_ = arena_.alloc_typed<uint8_t>(size_t(std::max(1, FF >> 7)), "mg_ffn_amask", 256);
     d_batch_slots_  = arena_.alloc_typed<int32_t>(32, "mg_bslots", 256);
     d_batch_pos_    = arena_.alloc_typed<int32_t>(32, "mg_bpos", 256);
     d_swa_batch_pos_= arena_.alloc_typed<int32_t>(32, "mg_swabpos", 256);
@@ -887,6 +1084,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
     d_ffn_gate_ = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(FF), "mg_fgate", 256);
     d_ffn_up_   = arena_.alloc_typed<float>(size_t(max_chunk_) * size_t(FF), "mg_fup", 256);
     d_logits_   = arena_.alloc_typed<float>(logits_elems, "mg_logits", 256);
+    (void)cudaMallocHost(&h_pinned_verify_, sizeof(PinnedVerifyStage));
 
     if (is_exl3_) {
         d_exl3_x_f16_   = arena_.alloc_typed<__half>(size_t(max_chunk_) * size_t(max_act), "mg_exl3_xf16", 256);
@@ -957,30 +1155,68 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     if (!is_exl3_ && ggml_q::has_fused_moe_wmma() && std::getenv("NEFON_NO_Q4K_T16") == nullptr) {
         const bool check_uniform = (std::getenv("NEFON_NO_Q4K_UNIFORM") == nullptr);
-        int q4k_t16_cnt = 0, q4k_uniform_cnt = 0, q3_u16_cnt = 0;
+        int q4k_t16_cnt = 0, q4k_uniform_cnt = 0, q3_u16_cnt = 0, q2_u16_cnt = 0;
         int q3_mode = 0; // 0=off, 1=ffn, 2=all (attn+ffn)
         const char* q3_env = std::getenv("NEFON_Q3_U16");
         if (q3_env && q3_env[0]) {
             if (std::strcmp(q3_env, "ffn") == 0 || std::strcmp(q3_env, "1") == 0) q3_mode = 1;
             else if (std::strcmp(q3_env, "all") == 0 || std::strcmp(q3_env, "2") == 0) q3_mode = 2;
         }
+        // Opt-in Q2_U16 (2.25 bpw) modes:
+        //   ffn_mix     : Q2_U16 FFN on non-core layers + Q3_U16 FFN on sensitive mid-band [18..35] (~2.60 bpw)
+        //   ffn         : Q2_U16 FFN on all 52 layers (2.25 bpw)
+        //   ffn_mix_all : ffn_mix + Q3_U16 Attention (qkv/wo)
+        //   ffn_all     : ffn + Q3_U16 Attention (qkv/wo)
+        //   ffn_mix_qwo : ffn_mix + Q3_U16 wq/wgate/wo (keeping wk/wv lossless Q4K_U16 for clean KV cache)
+        //   ffn_wht     : SpinQuant-style WHT-128 rotated Q2_U16 FFN on all 52 layers (or keep_ends via NEFON_Q2_WHT_KEEP_ENDS)
+        //   ffn_wht_qwo : ffn_wht + Q3_U16 wq/wgate/wo
+        //   ffn_mix_wht : ffn_mix with WHT-128 rotation on Q2_U16 FFN layers
+        int q2_mode = 0; // 0=off, 1=ffn_mix, 2=ffn, 3=ffn_mix_all, 4=ffn_all, 5=ffn_mix_qwo, 6=ffn_wht_qwo
+        bool q2_wht = (std::getenv("NEFON_Q2_WHT") != nullptr && std::strcmp(std::getenv("NEFON_Q2_WHT"), "0") != 0);
+        const char* q2_env = std::getenv("NEFON_Q2_U16");
+        if (q2_env && q2_env[0]) {
+            if (std::strcmp(q2_env, "ffn_mix") == 0 || std::strcmp(q2_env, "mix") == 0 || std::strcmp(q2_env, "1") == 0) q2_mode = 1;
+            else if (std::strcmp(q2_env, "ffn") == 0 || std::strcmp(q2_env, "2") == 0) q2_mode = 2;
+            else if (std::strcmp(q2_env, "ffn_mix_all") == 0 || std::strcmp(q2_env, "mix_all") == 0) q2_mode = 3;
+            else if (std::strcmp(q2_env, "ffn_all") == 0 || std::strcmp(q2_env, "all") == 0) q2_mode = 4;
+            else if (std::strcmp(q2_env, "ffn_mix_qwo") == 0 || std::strcmp(q2_env, "mix_qwo") == 0 || std::strcmp(q2_env, "5") == 0) q2_mode = 5;
+            else if (std::strcmp(q2_env, "ffn_wht") == 0) { q2_mode = 2; q2_wht = true; }
+            else if (std::strcmp(q2_env, "ffn_wht_qwo") == 0) { q2_mode = 6; q2_wht = true; }
+            else if (std::strcmp(q2_env, "ffn_mix_wht") == 0) { q2_mode = 1; q2_wht = true; }
+        }
+        int q2_wht_keep_ends = (q2_wht && (q2_mode == 2 || q2_mode == 6)) ? 2 : 0;
+        if (const char* we = std::getenv("NEFON_Q2_WHT_KEEP_ENDS"); we && we[0]) {
+            q2_wht_keep_ends = std::max(0, std::atoi(we));
+        }
+        int q2_mid_lo = 18, q2_mid_hi = 35;
+        if (const char* km = std::getenv("NEFON_Q2_KEEP_MID"); km && km[0]) {
+            int lo = -1, hi = -1;
+            if (std::sscanf(km, "%d:%d", &lo, &hi) == 2) {
+                q2_mid_lo = lo; q2_mid_hi = hi;
+            }
+        }
         int q3_keep_ends = 0;
         if (const char* ke = std::getenv("NEFON_Q3_U16_KEEP_ENDS"); ke && ke[0]) {
             q3_keep_ends = std::max(0, std::atoi(ke));
         }
-        const bool q3_calib = (q3_mode > 0 && std::getenv("NEFON_NO_Q3_U16_CALIB") == nullptr &&
-                               d_swa_k_cache_ != nullptr && d_swa_v_cache_ != nullptr &&
-                               d_logits_ != nullptr && swa_cap_ >= 128 && max_chunk_ >= 64);
+        const bool q_calib = ((q3_mode > 0 || q2_mode > 0) &&
+                              std::getenv("NEFON_NO_Q3_U16_CALIB") == nullptr &&
+                              d_swa_k_cache_ != nullptr && d_swa_v_cache_ != nullptr &&
+                              d_logits_ != nullptr && swa_cap_ >= 128 && max_chunk_ >= 64);
         float q3_calib_pow = 0.5f;
         if (const char* cp = std::getenv("NEFON_Q3_CALIB_POW"); cp && cp[0]) {
             q3_calib_pow = std::clamp(std::strtof(cp, nullptr), 0.1f, 3.0f);
+        }
+        float q2_calib_pow = 1.5f; // E[x^2]^1.5 = rms^3 (empirical optimum for Q2_U16 WLS MSE)
+        if (const char* cp = std::getenv("NEFON_Q2_CALIB_POW"); cp && cp[0]) {
+            q2_calib_pow = std::clamp(std::strtof(cp, nullptr), 0.1f, 3.0f);
         }
         int M_cal = 0;
         float* d_imp_attn = nullptr;
         float* d_imp_wo   = nullptr;
         float* d_imp_ffn  = nullptr;
         float* d_imp_dn   = nullptr;
-        if (q3_calib) {
+        if (q_calib) {
             auto vocab_strs = gguf_.read_string_array("tokenizer.ggml.tokens");
             std::unordered_map<std::string, int32_t> tok_map;
             const size_t n_scan = std::min<size_t>(vocab_strs.size(), 100000);
@@ -995,11 +1231,13 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
                 "template <typename T> inline T clamp_val(T x, T lo, T hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
                 "{\"tool\": \"read_file\", \"args\": {\"path\": \"src/engine.cu\", \"start_line\": 128, \"end_line\": 256}}\n"
                 "For a 30B model quantized to 3.25 bits per weight, memory bandwidth determines decode throughput and latency. "
-                "def solve(matrix, eps=1e-6):\n    norm = sum(v * v for v in matrix) ** 0.5\n    return [v / (norm + eps) for v in matrix]\n";
+                "def solve(matrix, eps=1e-6):\n    norm = sum(v * v for v in matrix) ** 0.5\n    return [v / (norm + eps) for v in matrix]\n"
+                "In Linux virtual memory, 4-level page tables map virtual addresses to physical frames; munmap triggers TLB shootdown IPIs. "
+                "class SpscRing { std::atomic<size_t> head{0}, tail{0}; bool push(int v) { size_t t = tail.load(); return t < 64; } };\n";
             std::vector<int32_t> cal_ids;
-            cal_ids.reserve(160);
+            cal_ids.reserve(256);
             if (cfg_.vocab_size > 200000) cal_ids.push_back(200000); // BOS
-            const int target_m = std::min(128, max_chunk_);
+            const int target_m = std::min({256, max_chunk_, swa_cap_});
             for (size_t pos = 0; pos < cal_text.size() && int(cal_ids.size()) < target_m; ) {
                 int32_t best_id = -1;
                 size_t best_len = 0;
@@ -1040,6 +1278,26 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
                 d_imp_dn   = d_imp_ffn + H;
             }
         }
+        auto try_repack_q2_u16 = [&](QuantWeight& w, const float* d_col_imp, bool wht128 = false) -> bool {
+            if (w.is_exl3 || w.ptr == nullptr || w.type != uint32_t(GgmlType::Q4_K) ||
+                (w.rows & 15) != 0 || (w.cols & 255) != 0) return false;
+            const size_t rb = size_t(w.cols >> 8) * 144ULL;
+            int chunk_rows = std::max(16, int((w_bf16_elems_ * sizeof(__nv_bfloat16)) / rb) & ~15);
+            if (chunk_rows < 1024 && w.rows > chunk_rows) return false;
+            chunk_rows = std::min(1024, chunk_rows & ~1023);
+            if (chunk_rows == 0) chunk_rows = w.rows;
+            for (int r0 = 0; r0 < w.rows; r0 += chunk_rows) {
+                const int nr = std::min(chunk_rows, w.rows - r0);
+                uint8_t* src_p = static_cast<uint8_t*>(w.ptr) + size_t(r0) * rb;
+                uint8_t* dst_p = static_cast<uint8_t*>(w.ptr) + size_t(r0 >> 4) * size_t(w.cols >> 8) * ggml_q::kQ2U16TileBytes;
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_w_bf16_, src_p, size_t(nr) * rb, cudaMemcpyDeviceToDevice, stream_));
+                if (!ggml_q::launch_ggml_q4k_to_q2_u16(d_w_bf16_, dst_p, nr, w.cols, stream_, d_col_imp, wht128)) return false;
+            }
+            w.is_q2_u16 = true;
+            w.is_wht128 = wht128;
+            ++q2_u16_cnt;
+            return true;
+        };
         auto try_repack_q3_u16 = [&](QuantWeight& w, const float* d_col_imp) -> bool {
             if (w.is_exl3 || w.ptr == nullptr || w.type != uint32_t(GgmlType::Q4_K) ||
                 (w.rows & 15) != 0 || (w.cols & 255) != 0) return false;
@@ -1060,7 +1318,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
             return true;
         };
         auto try_repack = [&](QuantWeight& w, bool kmaj) {
-            if (w.is_exl3 || w.is_q3_u16 || w.ptr == nullptr || w.type != uint32_t(GgmlType::Q4_K) ||
+            if (w.is_exl3 || w.is_q3_u16 || w.is_q2_u16 || w.ptr == nullptr || w.type != uint32_t(GgmlType::Q4_K) ||
                 (w.rows & 15) != 0 || (w.cols & 255) != 0) return;
             bool is_unif = false;
             if (check_uniform && ggml_q::launch_ggml_q4k_check_uniform(w.ptr, w.rows, w.cols, d_argmax_, stream_)) {
@@ -1093,6 +1351,15 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
         const bool use_kmaj = (std::getenv("NEFON_NO_Q4K_KMAJ") == nullptr);
         for (int li = 0; li < int(layers_.size()); ++li) {
             auto& lw = layers_[size_t(li)];
+            const bool l_elig = (li >= q3_keep_ends && li < int(layers_.size()) - q3_keep_ends);
+            const bool is_q2_mix_core = (q2_mode == 1 || q2_mode == 3 || q2_mode == 5) && (li >= q2_mid_lo && li <= q2_mid_hi);
+            const bool is_q2_wht_end  = q2_wht && (q2_wht_keep_ends > 0) &&
+                                        (li < q2_wht_keep_ends || li >= int(layers_.size()) - q2_wht_keep_ends);
+            const bool q2_ffn  = (q2_mode > 0) && !is_q2_mix_core && !is_q2_wht_end;
+            const bool q3_attn = l_elig && (q3_mode >= 2 || q2_mode == 3 || q2_mode == 4);
+            const bool q3_qwo  = l_elig && (q3_attn || q2_mode == 5 || q2_mode == 6);
+            const bool q3_ffn  = !q2_ffn && ((q2_mode > 0 && (is_q2_mix_core || is_q2_wht_end)) || (l_elig && q3_mode >= 1));
+            const float ffn_pow = q2_ffn ? q2_calib_pow : q3_calib_pow;
             if (M_cal > 0) {
                 const int HQ  = cfg_.num_heads;
                 const int HKV = cfg_.num_kv_heads;
@@ -1116,25 +1383,25 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
                 linear_f32(lw.wo, d_attn_out_, d_res_, M_cal);
                 launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_attn_norm, M_cal, H, cfg_.rms_norm_eps, stream_);
                 launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, M_cal, H, cfg_.rms_norm_eps, stream_);
-                mg_col_imp_f32_kernel<<<(H + 255) / 256, 256, 0, stream_>>>(d_x_norm_, d_imp_ffn, M_cal, H, q3_calib_pow);
+                mg_col_imp_f32_kernel<<<(H + 255) / 256, 256, 0, stream_>>>(d_x_norm_, d_imp_ffn, M_cal, H, ffn_pow);
                 linear_f32(lw.ffn_gate, d_x_norm_, d_ffn_gate_, M_cal);
                 linear_f32(lw.ffn_up, d_x_norm_, d_ffn_up_, M_cal);
                 launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(M_cal) * size_t(FF), stream_);
-                mg_col_imp_f32_kernel<<<(FF + 255) / 256, 256, 0, stream_>>>(d_ffn_gate_, d_imp_dn, M_cal, FF, q3_calib_pow);
+                mg_col_imp_f32_kernel<<<(FF + 255) / 256, 256, 0, stream_>>>(d_ffn_gate_, d_imp_dn, M_cal, FF, ffn_pow);
                 linear_f32(lw.ffn_down, d_ffn_gate_, d_res_, M_cal);
                 launch_mg_rmsnorm_res_add(d_x_, d_res_, lw.post_ffw_norm, M_cal, H, cfg_.rms_norm_eps, stream_);
             }
-            const bool l_elig = (q3_mode > 0 && li >= q3_keep_ends && li < int(layers_.size()) - q3_keep_ends);
-            const bool q3_attn = l_elig && (q3_mode >= 2);
-            const bool q3_ffn  = l_elig && (q3_mode >= 1);
-            if (!(q3_attn && try_repack_q3_u16(lw.wq, d_imp_attn)))      try_repack(lw.wq, use_kmaj);
-            if (!(q3_attn && try_repack_q3_u16(lw.wgate, d_imp_attn)))   try_repack(lw.wgate, use_kmaj);
+            if (!(q3_qwo  && try_repack_q3_u16(lw.wq, d_imp_attn)))      try_repack(lw.wq, use_kmaj);
+            if (!(q3_qwo  && try_repack_q3_u16(lw.wgate, d_imp_attn)))   try_repack(lw.wgate, use_kmaj);
             if (!(q3_attn && try_repack_q3_u16(lw.wk, d_imp_attn)))      try_repack(lw.wk, use_kmaj);
             if (!(q3_attn && try_repack_q3_u16(lw.wv, d_imp_attn)))      try_repack(lw.wv, use_kmaj);
-            if (!(q3_attn && try_repack_q3_u16(lw.wo, d_imp_wo)))        try_repack(lw.wo, use_kmaj);
-            if (!(q3_ffn  && try_repack_q3_u16(lw.ffn_gate, d_imp_ffn))) try_repack(lw.ffn_gate, use_kmaj);
-            if (!(q3_ffn  && try_repack_q3_u16(lw.ffn_up, d_imp_ffn)))   try_repack(lw.ffn_up, use_kmaj);
-            if (!(q3_ffn  && try_repack_q3_u16(lw.ffn_down, d_imp_dn)))  try_repack(lw.ffn_down, use_kmaj);
+            if (!(q3_qwo  && try_repack_q3_u16(lw.wo, d_imp_wo)))        try_repack(lw.wo, use_kmaj);
+            if (!(q2_ffn  && try_repack_q2_u16(lw.ffn_gate, d_imp_ffn, q2_wht)) &&
+                !(q3_ffn  && try_repack_q3_u16(lw.ffn_gate, d_imp_ffn))) try_repack(lw.ffn_gate, use_kmaj);
+            if (!(q2_ffn  && try_repack_q2_u16(lw.ffn_up, d_imp_ffn, q2_wht)) &&
+                !(q3_ffn  && try_repack_q3_u16(lw.ffn_up, d_imp_ffn)))   try_repack(lw.ffn_up, use_kmaj);
+            if (!(q2_ffn  && try_repack_q2_u16(lw.ffn_down, d_imp_dn, q2_wht)) &&
+                !(q3_ffn  && try_repack_q3_u16(lw.ffn_down, d_imp_dn)))  try_repack(lw.ffn_down, use_kmaj);
         }
         if (std::getenv("NEFON_NO_EMBD_T16") == nullptr) {
             try_repack(w_embd_, use_kmaj);
@@ -1146,14 +1413,25 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
                 try_repack(w_output_, use_kmaj);
             }
         }
-        if (q4k_t16_cnt > 0 || q3_u16_cnt > 0) {
+        if (q4k_t16_cnt > 0 || q3_u16_cnt > 0 || q2_u16_cnt > 0) {
             std::fprintf(stderr, "[MuseGlimmerEngine] Repacked %d Q4_K tensors to T16/U16 (kmaj=%d, u16=%d/%d, x128=%d)\n",
                          q4k_t16_cnt, use_kmaj ? 1 : 0, q4k_uniform_cnt, q4k_t16_cnt,
                          (std::getenv("NEFON_NO_X128") == nullptr) ? 1 : 0);
             if (q3_u16_cnt > 0) {
                 std::fprintf(stderr, "[MuseGlimmerEngine] Converted %d Q4_K tensors to Q3_U16 (mode=%s, keep_ends=%d, calib=%s%d pow=%.2f, 3.25 bpw, kmaj=1)\n",
-                             q3_u16_cnt, (q3_mode == 2) ? "all" : "ffn", q3_keep_ends,
+                             q3_u16_cnt, (q2_mode == 5) ? "qwo+mid" : ((q3_mode == 2 || q2_mode >= 3) ? "all" : "ffn"), q3_keep_ends,
                              (M_cal > 0) ? "awq_m" : "off_", M_cal, q3_calib_pow);
+            }
+            if (q2_u16_cnt > 0) {
+                const char* mstr = (q2_mode == 1) ? (q2_wht ? "ffn_mix_wht" : "ffn_mix")
+                                 : (q2_mode == 2) ? (q2_wht ? "ffn_wht" : "ffn")
+                                 : (q2_mode == 3) ? "ffn_mix_all"
+                                 : (q2_mode == 4) ? "ffn_all"
+                                 : (q2_mode == 5) ? "ffn_mix_qwo"
+                                                  : "ffn_wht_qwo";
+                std::fprintf(stderr, "[MuseGlimmerEngine] Converted %d Q4_K tensors to Q2_U16 (mode=%s, wht128=%d, keep_mid=%d:%d, keep_ends=%d, calib=%s%d pow=%.2f, 2.25 bpw, kmaj=1)\n",
+                             q2_u16_cnt, mstr, q2_wht ? 1 : 0, q2_mid_lo, q2_mid_hi, q2_wht_keep_ends,
+                             (M_cal > 0) ? "awq_m" : "off_", M_cal, q2_calib_pow);
             }
         }
     }
@@ -2792,6 +3070,9 @@ bool MuseGlimmerEngine::restore_host_prefix_to_slot(
                 const size_t k_tot = size_t(n_glob) * size_t(p->n_pages) * nb;
                 dma_transfer_paged(reinterpret_cast<uint8_t*>(d_global_k_cache_), p->global_kv.data(), d_pt, n_glob, p->n_pages, k_layer_bytes, nb, false);
                 dma_transfer_paged(reinterpret_cast<uint8_t*>(d_global_v_cache_), p->global_kv.data() + k_tot, d_pt, n_glob, p->n_pages, k_layer_bytes, nb, false);
+                if (fixed_frame_global_ && ff_topk_ > 0 && d_ff_page_keys_ != nullptr) {
+                    refresh_ff_page_keys(slot, 0, p->n_pages);
+                }
             }
         }
     }
@@ -3173,6 +3454,9 @@ bool MuseGlimmerEngine::load_session(const std::string& path) {
         if (ff_swa_pos >= 128) {
             save_prefill_checkpoint();
         }
+        if (ff_topk_ > 0 && d_ff_page_keys_ != nullptr && n_pages > 0) {
+            refresh_ff_page_keys(0, 0, n_pages);
+        }
     }
     if (is_ff_v2) {
         std::fprintf(stderr,
@@ -3238,8 +3522,16 @@ void MuseGlimmerEngine::set_dynamic_tree(const uint32_t* masks, const int32_t* d
         return;
     }
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_, masks, size_t(n_nodes) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_depth_, depths, size_t(n_nodes) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    const uint32_t* src_m = masks;
+    const int32_t* src_d = depths;
+    if (h_pinned_verify_ != nullptr) {
+        std::memcpy(h_pinned_verify_->tree_mask, masks, size_t(n_nodes) * sizeof(uint32_t));
+        std::memcpy(h_pinned_verify_->tree_depth, depths, size_t(n_nodes) * sizeof(int32_t));
+        src_m = h_pinned_verify_->tree_mask;
+        src_d = h_pinned_verify_->tree_depth;
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_, src_m, size_t(n_nodes) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_depth_, src_d, size_t(n_nodes) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     tree_mode_ = true;
     tree_tables_uploaded_ = false; // re-upload static table if legacy set_tree_mode(true) is called later
 }
@@ -3260,7 +3552,8 @@ void MuseGlimmerEngine::commit_tree_slots(
     if (!needs_compact) return;
 
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
-    int32_t h_slots[32] = {};
+    int32_t stack_slots[32] = {};
+    int32_t* h_slots = (h_pinned_verify_ != nullptr) ? h_pinned_verify_->tree_slots : stack_slots;
     for (int i = 0; i < k_acc; ++i) h_slots[i] = static_cast<int32_t>(slots[i]);
     HF_CUDA_CHECK(cudaMemcpyAsync(d_tree_slots_, h_slots, size_t(k_acc) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, stream_));
@@ -3599,9 +3892,12 @@ void MuseGlimmerEngine::forward_layer_impl(
         const bool allow_x128 = (std::getenv("NEFON_NO_X128") == nullptr);
         if (use_q8in) {
             const bool all_q3 = lw.wq.is_q3_u16 && lw.wgate.is_q3_u16 && lw.wk.is_q3_u16 && lw.wv.is_q3_u16;
+            const bool mix_qwo = lw.wq.is_q3_u16 && lw.wgate.is_q3_u16 && lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16;
+            const bool kv_t16_unif = lw.wk.is_q4k_uniform && lw.wv.is_q4k_uniform;
+            const bool mix_qwo_x128 = mix_qwo && lw.wk.is_q4k_t16_kmaj && lw.wv.is_q4k_t16_kmaj && kv_t16_unif;
             const bool all_t16 = lw.wq.is_q4k_t16 && lw.wgate.is_q4k_t16 && lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16;
             const bool all_t16_unif = lw.wq.is_q4k_uniform && lw.wgate.is_q4k_uniform && lw.wk.is_q4k_uniform && lw.wv.is_q4k_uniform;
-            const bool qkv_x128 = allow_x128 && (all_q3 || (all_t16 && all_t16_unif && lw.wq.is_q4k_t16_kmaj));
+            const bool qkv_x128 = allow_x128 && (all_q3 || mix_qwo_x128 || (all_t16 && all_t16_unif && lw.wq.is_q4k_t16_kmaj));
             if (!has_pre_i8) {
                 launch_mg_rmsnorm_i8(d_x_, lw.attn_norm, d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_, 1.0f, qkv_x128);
             }
@@ -3612,6 +3908,15 @@ void MuseGlimmerEngine::forward_layer_impl(
                                                         d_x_i8_, d_x_scale_, d_x_sum_,
                                                         d_q_, d_gate_, d_k_, d_v_,
                                                         M, QD, QD, KVD, KVD, H, stream_, qkv_x128)
+                : mix_qwo
+                ? (ggml_q::launch_ggml_q3_u16_quad_q8_in(lw.wq.ptr, lw.wgate.ptr, nullptr, nullptr,
+                                                         d_x_i8_, d_x_scale_, d_x_sum_,
+                                                         d_q_, d_gate_, nullptr, nullptr,
+                                                         M, QD, QD, 0, 0, H, stream_, qkv_x128) &&
+                   ggml_q::launch_ggml_q4k_t16_quad_q8_in(lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
+                                                          d_x_i8_, d_x_scale_, d_x_sum_,
+                                                          d_k_, d_v_, nullptr, nullptr,
+                                                          M, KVD, KVD, 0, 0, H, stream_, lw.wk.is_q4k_t16_kmaj, kv_t16_unif, qkv_x128))
                 : all_t16
                 ? ggml_q::launch_ggml_q4k_t16_quad_q8_in(lw.wq.ptr, lw.wgate.ptr, lw.wk.ptr, lw.wv.ptr,
                                                          d_x_i8_, d_x_scale_, d_x_sum_,
@@ -3788,6 +4093,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                     // All 4 BF16 WMMA QKV+Gate projections computed in one fused launch (zero memsets/atomics).
                 } else if (lw.wq.is_q4k_t16 || lw.wgate.is_q4k_t16 || lw.wk.is_q4k_t16 || lw.wv.is_q4k_t16 ||
                     lw.wq.is_q3_u16 || lw.wgate.is_q3_u16 || lw.wk.is_q3_u16 || lw.wv.is_q3_u16 ||
+                    lw.wq.is_q2_u16 || lw.wgate.is_q2_u16 || lw.wk.is_q2_u16 || lw.wv.is_q2_u16 ||
                     lw.wq.is_iq_t32 || lw.wgate.is_iq_t32 || lw.wk.is_iq_t32 || lw.wv.is_iq_t32) {
                     linear_bf16_in(lw.wq, d_x_bf16_, d_q_, M);
                     linear_bf16_in(lw.wgate, d_x_bf16_, d_gate_, M);
@@ -4284,6 +4590,46 @@ void MuseGlimmerEngine::forward_layer_impl(
                                               layer_d_past_len, page_table,
                                               verify_tree_active_ ? d_tree_depth_ : nullptr);
 
+                const int32_t* attn_pt = page_table;
+                const int32_t* attn_d_past = layer_d_past_len;
+                if (!lw.is_swa && fixed_frame_global_ && ff_topk_ > 0 && d_ff_page_keys_ != nullptr &&
+                    page_table != nullptr && D == 128) {
+                    const size_t pk_layer_stride = size_t(num_global_pages_) * size_t(KVD);
+                    __half* layer_pk = d_ff_page_keys_ + size_t(lw.cache_ord) * pk_layer_stride;
+                    if (M > 32 && layer_d_past_len == nullptr) {
+                        const int sp = layer_past_len >> 7;
+                        const int ep = (layer_past_len + M - 1) >> 7;
+                        launch_mg_f16_update_page_keys(
+                            k_cache, layer_pk, page_table,
+                            1, layer_stride, pk_layer_stride,
+                            sp, ep - sp + 1, HKV, nullptr, stream_);
+                    } else if (M >= 1 && M <= 32) {
+                        if (layer_d_past_len != nullptr) {
+                            launch_mg_f16_update_page_keys(
+                                k_cache, layer_pk, page_table,
+                                1, layer_stride, pk_layer_stride,
+                                0, 1, HKV, layer_d_past_len, stream_);
+                        } else if ((layer_past_len >> 7) > 0) {
+                            launch_mg_f16_update_page_keys(
+                                k_cache, layer_pk, page_table,
+                                1, layer_stride, pk_layer_stride,
+                                (layer_past_len >> 7) - 1, 1, HKV, nullptr, stream_);
+                        }
+                        const int anchor_pages = (fixed_frame_cfg_.anchor_cap + 127) >> 7;
+                        const int rec_lo = fixed_frame_cfg_.recalled_start() >> 7;
+                        const int rec_hi = (fixed_frame_cfg_.tail_start() + 127) >> 7;
+                        launch_mg_ff_select_pages(
+                            d_q_, layer_pk, page_table,
+                            d_ff_active_pt_, d_ff_eff_past_,
+                            layer_past_len, layer_d_past_len,
+                            M, HQ, HKV, ff_topk_,
+                            anchor_pages, rec_lo, rec_hi, /*tail_pin_pages=*/16,
+                            stream_);
+                        attn_pt = d_ff_active_pt_;
+                        attn_d_past = d_ff_eff_past_;
+                    }
+                }
+
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
                     const bool wo_iq = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && (QD & 255) == 0 &&
                                         std::getenv("NEFON_NO_Q8IN") == nullptr &&
@@ -4296,8 +4642,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                         const bool wo_x128 = allow_x128 && !wo_iq && (lw.wo.is_q3_u16 || (lw.wo.is_q4k_t16 && lw.wo.is_q4k_t16_kmaj && lw.wo.is_q4k_uniform));
                         launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, layer_past_len, M, HQ, HKV, D,
                                                 lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                                d_gate_, d_attn_partial_, layer_d_past_len,
-                                                nullptr, page_table, nullptr,
+                                                d_gate_, d_attn_partial_, attn_d_past,
+                                                nullptr, attn_pt, nullptr,
                                                 verify_tree_active_ ? d_tree_mask_ : nullptr,
                                                 verify_tree_active_ ? d_tree_depth_ : nullptr,
                                                 fused_i8 ? d_x_i8_ : nullptr,
@@ -4334,8 +4680,8 @@ void MuseGlimmerEngine::forward_layer_impl(
 #endif
                         launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, layer_past_len, M, HQ, HKV, D,
                                                 lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                                d_gate_, d_attn_partial_, layer_d_past_len,
-                                                (is_exl3_ || wo_i8_prefill) ? nullptr : d_x_bf16_, page_table,
+                                                d_gate_, d_attn_partial_, attn_d_past,
+                                                (is_exl3_ || wo_i8_prefill) ? nullptr : d_x_bf16_, attn_pt,
                                                 is_exl3_ ? d_exl3_x_f16_ : nullptr,
                                                 verify_tree_active_ ? d_tree_mask_ : nullptr,
                                                 verify_tree_active_ ? d_tree_depth_ : nullptr,
@@ -4358,7 +4704,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 } else {
                     launch_mg_gqa_attention(d_q_, k_cache, v_cache, d_attn_out_, layer_past_len, M, HQ, HKV, D,
                                             lw.is_swa ? cfg_.sliding_window : 0, cache_cap, stream_,
-                                            d_gate_, (M == 1) ? d_attn_partial_ : nullptr, layer_d_past_len, nullptr, page_table,
+                                            d_gate_, (M == 1) ? d_attn_partial_ : nullptr, attn_d_past, nullptr, attn_pt,
                                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                             lw.is_swa ? nullptr : slot_bias);
                     linear_f32(lw.wo, d_attn_out_, d_res_, M);
@@ -4373,19 +4719,40 @@ void MuseGlimmerEngine::forward_layer_impl(
         if (use_q8in && lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
             lw.ffn_up.type == uint32_t(GgmlType::Q4_K) && lw.ffn_down.type == uint32_t(GgmlType::Q4_K) &&
             (FF & 255) == 0) {
+            const bool gu_q2 = lw.ffn_gate.is_q2_u16 && lw.ffn_up.is_q2_u16;
             const bool gu_q3 = lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16;
             const bool gu_t16_ok = lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
                                    lw.ffn_gate.is_q4k_t16_kmaj && (lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj);
             const bool gu_unif = lw.ffn_gate.is_q4k_uniform && lw.ffn_up.is_q4k_uniform;
-            const bool gu_x128 = allow_x128 && (gu_q3 || (gu_t16_ok && gu_unif));
+            const bool gu_x128 = allow_x128 && (gu_q2 || gu_q3 || (gu_t16_ok && gu_unif));
+            const bool gu_wht  = gu_q2 && lw.ffn_gate.is_wht128 && lw.ffn_up.is_wht128;
             launch_mg_rmsnorm_res_add_norm_i8(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
-                                              d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_, gu_x128);
+                                              d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_,
+                                              gu_x128 || gu_wht, gu_wht);
             bool gu_ok = false;
-            if (gu_q3) {
+            bool y_is_x128 = false;
+            if (gu_q2) {
                 if (M <= 32) {
-                    gu_ok = ggml_q::launch_ggml_q3_u16_gate_up_silu_q8_in(
+                    gu_ok = ggml_q::launch_ggml_q2_u16_gate_up_silu_q8_in(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                         d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_, gu_x128);
+                }
+                if (!gu_ok) {
+                    gu_ok = ggml_q::launch_ggml_q2_u16_linear_q8_in(
+                                lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, M, FF, H, stream_, gu_x128) &&
+                            ggml_q::launch_ggml_q2_u16_linear_q8_in(
+                                lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, M, FF, H, stream_, gu_x128);
+                    if (gu_ok) {
+                        launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, M, FF, stream_);
+                    }
+                }
+            } else if (gu_q3) {
+                if (M <= 32) {
+                    const bool want_out_x128 = allow_x128 && lw.ffn_down.is_q3_u16;
+                    gu_ok = ggml_q::launch_ggml_q3_u16_gate_up_silu_q8_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                        d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_, gu_x128,
+                        want_out_x128 ? &y_is_x128 : nullptr);
                 }
                 if (!gu_ok) {
                     gu_ok = ggml_q::launch_ggml_q3_u16_linear_q8_in(
@@ -4411,7 +4778,8 @@ void MuseGlimmerEngine::forward_layer_impl(
                         launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, M, FF, stream_);
                     }
                 }
-            } else if (!lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 && !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16) {
+            } else if (!lw.ffn_gate.is_q2_u16 && !lw.ffn_up.is_q2_u16 &&
+                       !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 && !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16) {
                 gu_ok = ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                     d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_);
@@ -4426,12 +4794,32 @@ void MuseGlimmerEngine::forward_layer_impl(
             }
             if (gu_ok) {
                 if (do_prof) cudaEventRecord(ev4, stream_);
-                if (lw.ffn_down.is_q3_u16) {
+                const bool dn_wht = lw.ffn_down.is_q2_u16 && lw.ffn_down.is_wht128;
+                const bool dn_wants_x128 = (allow_x128 && !y_is_x128 && (FF & 127) == 0 &&
+                    (std::getenv("NEFON_NO_FFN_DN_X128") == nullptr) &&
+                    (lw.ffn_down.is_q2_u16 || lw.ffn_down.is_q3_u16)) || dn_wht;
+                if (dn_wants_x128) {
+                    dim3 g_x128(((FF >> 7) + 3) / 4, M);
+                    mg_i8_g32_to_x128_inplace_kernel<<<g_x128, 128, 0, stream_>>>(
+                        d_y_i8_, d_y_scale_, d_y_sum_, M, FF, dn_wht);
+                    y_is_x128 = true;
+                }
+                const uint8_t* dn_mask = nullptr;
+                if (ffn_skip_ratio_ > 0.0f && y_is_x128 && M <= 16 && d_ffn_active_mask_ != nullptr &&
+                    (lw.ffn_down.is_q2_u16 || lw.ffn_down.is_q3_u16)) {
+                    mg_ffn_active_mask_128_kernel<<<1, 256, 0, stream_>>>(
+                        d_y_scale_, d_ffn_active_mask_, M, FF, ffn_skip_ratio_);
+                    dn_mask = d_ffn_active_mask_;
+                }
+                if (lw.ffn_down.is_q2_u16) {
+                    ggml_q::launch_ggml_q2_u16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
+                                                            d_res_, M, H, FF, stream_, y_is_x128, dn_mask);
+                } else if (lw.ffn_down.is_q3_u16) {
                     ggml_q::launch_ggml_q3_u16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
-                                                            d_res_, M, H, FF, stream_, false);
+                                                            d_res_, M, H, FF, stream_, y_is_x128, dn_mask);
                 } else if (lw.ffn_down.is_q4k_t16) {
                     ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
-                                                             d_res_, M, H, FF, stream_, lw.ffn_down.is_q4k_t16_kmaj, lw.ffn_down.is_q4k_uniform);
+                                                             d_res_, M, H, FF, stream_, lw.ffn_down.is_q4k_t16_kmaj, lw.ffn_down.is_q4k_uniform, y_is_x128);
                 } else {
                     ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
                                                          d_res_, M, H, FF, stream_);
@@ -4513,6 +4901,8 @@ void MuseGlimmerEngine::forward_layer_impl(
             }
         } else if (!is_exl3_ && M >= 16 && (H & 63) == 0) {
             auto u16_ffn_fmt = [](const QuantWeight& w) -> int {
+                if (w.is_q2_u16) return 2;
+                if (w.is_q3_u16) return 1;
                 if (w.is_q4k_t16 && w.is_q4k_t16_kmaj && w.is_q4k_uniform) return 0;
                 return -1;
             };
@@ -4528,13 +4918,21 @@ void MuseGlimmerEngine::forward_layer_impl(
                 false;
 #endif
             bool ffn_i8_done = false;
+            const bool gu_wht_pf = lw.ffn_gate.is_q2_u16 && lw.ffn_up.is_q2_u16 &&
+                                   lw.ffn_gate.is_wht128 && lw.ffn_up.is_wht128;
+            const bool dn_wht_pf = lw.ffn_down.is_q2_u16 && lw.ffn_down.is_wht128;
             if (can_ffn_i8_prefill) {
                 launch_mg_rmsnorm_res_add_norm_i8(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
-                                                  d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_, true);
+                                                  d_x_i8_, d_x_scale_, d_x_sum_, M, H, cfg_.rms_norm_eps, stream_, true, gu_wht_pf);
                 if (ggml_q::launch_ggml_u16_gate_up_silu_q8_prefill(
                         gu_fmt, lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                         d_y_i8_, d_y_scale_, d_y_sum_, M, FF, H, stream_)) {
                     if (do_prof) cudaEventRecord(ev4, stream_);
+                    if (dn_wht_pf) {
+                        dim3 g_x128(((FF >> 7) + 3) / 4, M);
+                        mg_i8_g32_to_x128_inplace_kernel<<<g_x128, 128, 0, stream_>>>(
+                            d_y_i8_, d_y_scale_, d_y_sum_, M, FF, true);
+                    }
                     ffn_i8_done = ggml_q::launch_ggml_u16_linear_q8_prefill(
                         dn_fmt, lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, M, H, FF, stream_);
                 }
@@ -4542,11 +4940,18 @@ void MuseGlimmerEngine::forward_layer_impl(
             if (!ffn_i8_done) {
                 if (!can_ffn_i8_prefill) {
                     launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
-                                                        d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
+                                                        d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_, gu_wht_pf);
                 } else {
                     launch_mg_rmsnorm_bf16(d_x_, lw.ffn_norm, d_x_bf16_, M, H, cfg_.rms_norm_eps, stream_);
+                    if (gu_wht_pf) launch_mg_fwht128_bf16_inplace(d_x_bf16_, M, H, stream_);
                 }
-                if (lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16 &&
+                if (lw.ffn_gate.is_q2_u16 && lw.ffn_up.is_q2_u16 &&
+                    ggml_q::launch_ggml_q2_u16_gate_up_silu_bf16_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, M, FF, H, stream_)) {
+                    if (do_prof) cudaEventRecord(ev4, stream_);
+                    if (dn_wht_pf) launch_mg_fwht128_bf16_inplace(d_y_bf16_, M, FF, stream_);
+                    linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, M);
+                } else if (lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16 &&
                     ggml_q::launch_ggml_q3_u16_gate_up_silu_bf16_in(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, M, FF, H, stream_)) {
                     if (do_prof) cudaEventRecord(ev4, stream_);
@@ -4565,6 +4970,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                     lw.ffn_up.type == uint32_t(GgmlType::Q4_K) &&
                     !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
                     !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
+                    !lw.ffn_gate.is_q2_u16 && !lw.ffn_up.is_q2_u16 &&
                     ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                         lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, M, FF, H, stream_)) {
                     if (do_prof) cudaEventRecord(ev4, stream_);
@@ -4584,6 +4990,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                 } else if (M > 16 &&
                            !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
                            !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
+                           !lw.ffn_gate.is_q2_u16 && !lw.ffn_up.is_q2_u16 &&
                            !lw.ffn_gate.is_iq_t32 && !lw.ffn_up.is_iq_t32 &&
                            ggml_q::launch_ggml_linear_gate_up_silu_bf16_in(
                                lw.ffn_gate.type, lw.ffn_gate.ptr,
@@ -4601,6 +5008,7 @@ void MuseGlimmerEngine::forward_layer_impl(
                     const size_t n_ff = size_t(M) * size_t(FF);
                     mg_silu_mul_to_bf16_kernel<<<int((n_ff + 255) / 256), 256, 0, stream_>>>(
                         d_ffn_gate_, d_ffn_up_, d_x_bf16_, n_ff);
+                    if (dn_wht_pf) launch_mg_fwht128_bf16_inplace(d_x_bf16_, M, FF, stream_);
                     linear_bf16_in(lw.ffn_down, d_x_bf16_, d_res_, M);
                 }
             }
@@ -4667,8 +5075,12 @@ void MuseGlimmerEngine::forward_layer_impl(
 #endif
             if (pre_i8_ready != nullptr && (next_q8in || next_iq_qkv || next_i8_prefill)) {
                 const bool next_all_q3 = nlw.wq.is_q3_u16 && nlw.wgate.is_q3_u16 && nlw.wk.is_q3_u16 && nlw.wv.is_q3_u16;
+                const bool next_mix_qwo_x128 = nlw.wq.is_q3_u16 && nlw.wgate.is_q3_u16 &&
+                                               nlw.wk.is_q4k_t16 && nlw.wv.is_q4k_t16 &&
+                                               nlw.wk.is_q4k_t16_kmaj && nlw.wv.is_q4k_t16_kmaj &&
+                                               nlw.wk.is_q4k_uniform && nlw.wv.is_q4k_uniform;
                 const bool next_x128 = next_i8_prefill || (next_q8in && allow_x128 &&
-                                       (next_all_q3 ||
+                                       (next_all_q3 || next_mix_qwo_x128 ||
                                         (nlw.wq.is_q4k_t16 && nlw.wgate.is_q4k_t16 && nlw.wk.is_q4k_t16 && nlw.wv.is_q4k_t16 &&
                                          nlw.wq.is_q4k_t16_kmaj &&
                                          nlw.wq.is_q4k_uniform && nlw.wgate.is_q4k_uniform && nlw.wk.is_q4k_uniform && nlw.wv.is_q4k_uniform)));
@@ -4789,7 +5201,8 @@ void MuseGlimmerEngine::verify_block_impl(
             (void)cudaGraphExecDestroy(g_exec);
             g_exec = nullptr;
         }
-        int32_t tok32[32];
+        int32_t stack_tok32[32];
+        int32_t* tok32 = (h_pinned_verify_ != nullptr) ? h_pinned_verify_->tok_ids : stack_tok32;
         for (int i = 0; i < B; ++i) {
             int64_t t = h_tokens[i];
             if (slot == 0) history_ids_.push_back(t);
@@ -4801,11 +5214,19 @@ void MuseGlimmerEngine::verify_block_impl(
         const int32_t swa_past = (fixed_frame_global_ && size_t(slot) < slot_swa_pos_.size())
             ? static_cast<int32_t>(slot_swa_pos_[size_t(slot)])
             : past;
+        const int32_t* past_src = &past;
+        const int32_t* swa_past_src = &swa_past;
+        if (h_pinned_verify_ != nullptr) {
+            h_pinned_verify_->cur_pos = past;
+            h_pinned_verify_->swa_cur_pos = swa_past;
+            past_src = &h_pinned_verify_->cur_pos;
+            swa_past_src = &h_pinned_verify_->swa_cur_pos;
+        }
         ensure_slot_pages(slot, past + B);
         HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, tok32, size_t(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_cur_pos_, &past, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_cur_pos_, past_src, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         if (fixed_frame_global_) {
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_swa_cur_pos_, &swa_past, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_swa_cur_pos_, swa_past_src, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         }
 
         if (g_exec == nullptr) {
@@ -4831,12 +5252,20 @@ void MuseGlimmerEngine::verify_block_impl(
             g_slot = slot;
         }
         HF_CUDA_CHECK(cudaGraphLaunch(g_exec, stream_));
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_argmax_all, d_argmax_, size_t(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        int32_t* dst_arg = (h_pinned_verify_ != nullptr) ? h_pinned_verify_->argmax : h_argmax_all;
+        int32_t* dst_tki = (h_pinned_verify_ != nullptr) ? h_pinned_verify_->topk_ids : h_topk_ids;
+        float*   dst_tkv = (h_pinned_verify_ != nullptr) ? h_pinned_verify_->topk_vals : h_topk_vals;
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst_arg, d_argmax_, size_t(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (want_topk) {
-            HF_CUDA_CHECK(cudaMemcpyAsync(h_topk_ids, d_topk_ids_, size_t(B) * 64ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-            HF_CUDA_CHECK(cudaMemcpyAsync(h_topk_vals, d_topk_vals_, size_t(B) * 64ULL * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst_tki, d_topk_ids_, size_t(B) * 64ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst_tkv, d_topk_vals_, size_t(B) * 64ULL * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (dst_arg != h_argmax_all) std::memcpy(h_argmax_all, dst_arg, size_t(B) * sizeof(int32_t));
+        if (want_topk) {
+            if (dst_tki != h_topk_ids) std::memcpy(h_topk_ids, dst_tki, size_t(B) * 64ULL * sizeof(int32_t));
+            if (dst_tkv != h_topk_vals) std::memcpy(h_topk_vals, dst_tkv, size_t(B) * 64ULL * sizeof(float));
+        }
         slot_pos_[size_t(slot)] = cur_slot_pos + B;
         if (fixed_frame_global_ && size_t(slot) < slot_logical_pos_.size()) {
             slot_logical_pos_[size_t(slot)] += B;
@@ -4857,7 +5286,14 @@ void MuseGlimmerEngine::verify_block_impl(
         slot_swa_pos_[size_t(slot)] += B;
     }
     verify_tree_active_ = false;
+    const bool prof_out = (std::getenv("NEFON_MUSE_PROFILE") != nullptr);
+    cudaEvent_t oev0 = nullptr, oev1 = nullptr, oev2 = nullptr;
+    if (prof_out) {
+        (void)cudaEventCreate(&oev0); (void)cudaEventCreate(&oev1); (void)cudaEventCreate(&oev2);
+        (void)cudaEventRecord(oev0, stream_);
+    }
     run_out_proj(B >= 4 && B <= 32);
+    if (prof_out) (void)cudaEventRecord(oev1, stream_);
 
     if (want_topk) {
         launch_mg_topk64_rows_f32(d_logits_, B, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_, logits_stride());
@@ -4898,6 +5334,15 @@ void MuseGlimmerEngine::verify_block_impl(
         HF_CUDA_CHECK(cudaMemcpyAsync(h_argmax_all, d_argmax_, size_t(B) * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost, stream_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    if (prof_out) {
+        (void)cudaEventRecord(oev2, stream_);
+        (void)cudaEventSynchronize(oev2);
+        float d_out = 0.f, d_arg = 0.f;
+        (void)cudaEventElapsedTime(&d_out, oev0, oev1);
+        (void)cudaEventElapsedTime(&d_arg, oev1, oev2);
+        std::fprintf(stderr, "[VerifyOutProfile B=%d V=%d] out_proj=%.2fms argmax_d2h=%.2fms\n", B, V, d_out, d_arg);
+        (void)cudaEventDestroy(oev0); (void)cudaEventDestroy(oev1); (void)cudaEventDestroy(oev2);
     }
 }
 
@@ -5856,14 +6301,26 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                                  std::getenv("NEFON_NO_Q8IN") == nullptr);
         if (use_q8in_p) {
             const bool p_all_q3 = lw.wq.is_q3_u16 && lw.wgate.is_q3_u16 && lw.wk.is_q3_u16 && lw.wv.is_q3_u16;
+            const bool p_mix_qwo = lw.wq.is_q3_u16 && lw.wgate.is_q3_u16 && lw.wk.is_q4k_t16 && lw.wv.is_q4k_t16;
+            const bool p_kv_unif = lw.wk.is_q4k_uniform && lw.wv.is_q4k_uniform;
+            const bool p_mix_qwo_x128 = p_mix_qwo && lw.wk.is_q4k_t16_kmaj && lw.wv.is_q4k_t16_kmaj && p_kv_unif;
             const bool p_unif = lw.wq.is_q4k_t16 && lw.wq.is_q4k_uniform && lw.wgate.is_q4k_uniform && lw.wk.is_q4k_uniform && lw.wv.is_q4k_uniform;
-            const bool p_x128 = (p_all_q3 || (p_unif && lw.wq.is_q4k_t16_kmaj)) && (std::getenv("NEFON_NO_X128") == nullptr);
+            const bool p_x128 = (p_all_q3 || p_mix_qwo_x128 || (p_unif && lw.wq.is_q4k_t16_kmaj)) && (std::getenv("NEFON_NO_X128") == nullptr);
             launch_mg_rmsnorm_i8(d_x_, lw.attn_norm, d_x_i8_, d_x_scale_, d_x_sum_, cur_m, H, cfg_.rms_norm_eps, stream_, 1.0f, p_x128);
             if (p_all_q3) {
                 ggml_q::launch_ggml_q3_u16_quad_q8_in(lw.wq.ptr, lw.wgate.ptr, lw.wk.ptr, lw.wv.ptr,
                                                       d_x_i8_, d_x_scale_, d_x_sum_,
                                                       d_q_, d_gate_, d_k_, d_v_,
                                                       cur_m, QD, QD, KVD, KVD, H, stream_, p_x128);
+            } else if (p_mix_qwo) {
+                ggml_q::launch_ggml_q3_u16_quad_q8_in(lw.wq.ptr, lw.wgate.ptr, nullptr, nullptr,
+                                                      d_x_i8_, d_x_scale_, d_x_sum_,
+                                                      d_q_, d_gate_, nullptr, nullptr,
+                                                      cur_m, QD, QD, 0, 0, H, stream_, p_x128);
+                ggml_q::launch_ggml_q4k_t16_quad_q8_in(lw.wk.ptr, lw.wv.ptr, nullptr, nullptr,
+                                                       d_x_i8_, d_x_scale_, d_x_sum_,
+                                                       d_k_, d_v_, nullptr, nullptr,
+                                                       cur_m, KVD, KVD, 0, 0, H, stream_, lw.wk.is_q4k_t16_kmaj, p_kv_unif, p_x128);
             } else if (lw.wq.is_q4k_t16) {
                 ggml_q::launch_ggml_q4k_t16_quad_q8_in(lw.wq.ptr, lw.wgate.ptr, lw.wk.ptr, lw.wv.ptr,
                                                        d_x_i8_, d_x_scale_, d_x_sum_,
@@ -5900,6 +6357,7 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 // Fused IQ_T32 BF16 WMMA QKV+Gate projections.
             } else if (lw.wq.is_q4k_t16 || lw.wgate.is_q4k_t16 || lw.wk.is_q4k_t16 || lw.wv.is_q4k_t16 ||
                 lw.wq.is_q3_u16 || lw.wgate.is_q3_u16 || lw.wk.is_q3_u16 || lw.wv.is_q3_u16 ||
+                lw.wq.is_q2_u16 || lw.wgate.is_q2_u16 || lw.wk.is_q2_u16 || lw.wv.is_q2_u16 ||
                 lw.wq.is_iq_t32 || lw.wgate.is_iq_t32 || lw.wk.is_iq_t32 || lw.wv.is_iq_t32) {
                 linear_bf16_in(lw.wq, d_x_bf16_, d_q_, cur_m);
                 linear_bf16_in(lw.wgate, d_x_bf16_, d_gate_, cur_m);
@@ -6041,42 +6499,52 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
         if (!is_exl3_ && cur_m >= 16 && (H & 63) == 0 &&
             ((lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) && lw.ffn_up.type == uint32_t(GgmlType::Q4_K)) ||
              (lw.ffn_gate.is_iq_t32 && lw.ffn_up.is_iq_t32))) {
+            const bool gu_wht_b = lw.ffn_gate.is_q2_u16 && lw.ffn_up.is_q2_u16 &&
+                                  lw.ffn_gate.is_wht128 && lw.ffn_up.is_wht128;
+            const bool dn_wht_b = lw.ffn_down.is_q2_u16 && lw.ffn_down.is_wht128;
             launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
-                                                d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            if (lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16 &&
+                                                d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_, gu_wht_b);
+            if (lw.ffn_gate.is_q2_u16 && lw.ffn_up.is_q2_u16 &&
+                ggml_q::launch_ggml_q2_u16_gate_up_silu_bf16_in(
+                    lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
+                if (dn_wht_b) launch_mg_fwht128_bf16_inplace(d_y_bf16_, cur_m, FF, stream_);
+                linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
+            } else if (lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16 &&
                 ggml_q::launch_ggml_q3_u16_gate_up_silu_bf16_in(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
                 linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
             } else if (lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
-                lw.ffn_up.type == uint32_t(GgmlType::Q4_K) &&
-                lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
-                lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj &&
-                lw.ffn_gate.is_q4k_uniform == lw.ffn_up.is_q4k_uniform &&
-                ggml_q::launch_ggml_q4k_t16_gate_up_silu_bf16_in(
-                    lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_,
-                    lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform)) {
+                       lw.ffn_up.type == uint32_t(GgmlType::Q4_K) &&
+                       lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
+                       lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj &&
+                       lw.ffn_gate.is_q4k_uniform == lw.ffn_up.is_q4k_uniform &&
+                       ggml_q::launch_ggml_q4k_t16_gate_up_silu_bf16_in(
+                           lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_,
+                           lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform)) {
                 linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
             } else if (lw.ffn_gate.type == uint32_t(GgmlType::Q4_K) &&
-                lw.ffn_up.type == uint32_t(GgmlType::Q4_K) &&
-                !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
-                !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
+                       lw.ffn_up.type == uint32_t(GgmlType::Q4_K) &&
+                       !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
+                       !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
+                       !lw.ffn_gate.is_q2_u16 && !lw.ffn_up.is_q2_u16 &&
                 ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
                     lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
                 linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
             } else if (lw.ffn_gate.is_iq_t32 && lw.ffn_up.is_iq_t32 &&
-                cur_m >= muse_iq_rocblas_min_m() &&
-                std::getenv("NEFON_NO_IQ_BF16_GU") == nullptr &&
-                ggml_q::launch_ggml_iq_t32_gate_up_silu_bf16_in(
-                    lw.ffn_gate.type, lw.ffn_gate.ptr,
-                    lw.ffn_up.type, lw.ffn_up.ptr,
-                    d_x_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_gate_),
-                    cur_m, FF, H, d_w_bf16_, w_bf16_elems_,
-                    d_y_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_up_),
-                    cublas_, stream_)) {
+                       cur_m >= muse_iq_rocblas_min_m() &&
+                       std::getenv("NEFON_NO_IQ_BF16_GU") == nullptr &&
+                       ggml_q::launch_ggml_iq_t32_gate_up_silu_bf16_in(
+                           lw.ffn_gate.type, lw.ffn_gate.ptr,
+                           lw.ffn_up.type, lw.ffn_up.ptr,
+                           d_x_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_gate_),
+                           cur_m, FF, H, d_w_bf16_, w_bf16_elems_,
+                           d_y_bf16_, reinterpret_cast<__nv_bfloat16*>(d_ffn_up_),
+                           cublas_, stream_)) {
                 linear_bf16_in(lw.ffn_down, reinterpret_cast<const __nv_bfloat16*>(d_ffn_gate_), d_res_, cur_m);
             } else if (cur_m > 16 &&
                 !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
                 !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
+                !lw.ffn_gate.is_q2_u16 && !lw.ffn_up.is_q2_u16 &&
                 !lw.ffn_gate.is_iq_t32 && !lw.ffn_up.is_iq_t32 &&
                 ggml_q::launch_ggml_linear_gate_up_silu_bf16_in(
                     lw.ffn_gate.type, lw.ffn_gate.ptr,
@@ -6092,6 +6560,7 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
                 const size_t n_ff = size_t(cur_m) * size_t(FF);
                 mg_silu_mul_to_bf16_kernel<<<int((n_ff + 255) / 256), 256, 0, stream_>>>(
                     d_ffn_gate_, d_ffn_up_, d_x_bf16_, n_ff);
+                if (dn_wht_b) launch_mg_fwht128_bf16_inplace(d_x_bf16_, cur_m, FF, stream_);
                 linear_bf16_in(lw.ffn_down, d_x_bf16_, d_res_, cur_m);
             }
         } else if (is_exl3_) {
@@ -6165,6 +6634,11 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
         slot_logical_pos_[size_t(slot_id)] += static_cast<int64_t>(M_out) * static_cast<int64_t>(C);
     }
     if (slot_id == 0) cur_pos_ = slot_pos_[0];
+    if (fixed_frame_global_ && ff_topk_ > 0 && d_ff_page_keys_ != nullptr && M_out > 0) {
+        const int sp = std::max(0, (slot_pos_[size_t(slot_id)] - M_out) >> 7);
+        const int ep = (slot_pos_[size_t(slot_id)] + 127) >> 7;
+        refresh_ff_page_keys(slot_id, sp, ep);
+    }
 }
 
 int32_t MuseGlimmerEngine::prefill_with_taps(
@@ -6220,6 +6694,88 @@ int32_t MuseGlimmerEngine::prefill_with_taps(
     return last_tok;
 }
 
+void MuseGlimmerEngine::prefill_with_taps_and_topk64(
+    const int64_t* h_tokens,
+    int num_tokens,
+    float* d_taps_buf,
+    const std::function<void(int past_len, int chunk_len, const float* d_taps,
+                             const int32_t* h_topk_ids, const float* h_topk_vals)>& on_chunk)
+{
+    HF_CUDA_CHECK(cudaSetDevice(device_id_));
+    if (num_tokens <= 0) return;
+    static constexpr int kTapLayers[5] = {2, 14, 26, 38, 50};
+    const int H = cfg_.hidden_size;
+    const int V = cfg_.vocab_size;
+    const float ls = (cfg_.logit_scale > 0.0f) ? cfg_.logit_scale : 1.0f;
+
+    std::vector<int32_t> h_tk_ids(size_t(dense_chunk_) * 64ULL);
+    std::vector<float>   h_tk_vals(size_t(dense_chunk_) * 64ULL);
+
+    int offset = 0;
+    while (offset < num_tokens) {
+        const int chunk = std::min(dense_chunk_, num_tokens - offset);
+        const int past = cur_pos_;
+        (void)forward_chunk(h_tokens + offset, chunk, /*compute_logits=*/false, nullptr,
+                            d_taps_buf, kTapLayers, 5);
+        // Compute exact target Top-64 logits for all `chunk` tokens in 32-row sub-batches
+        // (reuses existing d_logits_ / d_topk_ids_ / d_topk_vals_ with zero extra VRAM!).
+        for (int s = 0; s < chunk; s += 32) {
+            const int sub = std::min(32, chunk - s);
+            const float* d_xs = d_x_ + size_t(s) * size_t(H);
+            if (w_output_.type == uint32_t(GgmlType::Q4_K) && (H & 255) == 0 && w_output_.is_q4k_t16 &&
+                std::getenv("NEFON_NO_Q8IN") == nullptr) {
+                const bool out_x128 = w_output_.is_q4k_t16_kmaj && w_output_.is_q4k_uniform &&
+                                      (std::getenv("NEFON_NO_X128") == nullptr);
+                launch_mg_rmsnorm_i8(d_xs, w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_,
+                                     sub, H, cfg_.rms_norm_eps, stream_, ls, out_x128);
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                    w_output_.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_logits_, sub, V, H, stream_,
+                    w_output_.is_q4k_t16_kmaj, w_output_.is_q4k_uniform, out_x128);
+            } else {
+                launch_mg_rmsnorm(d_xs, w_out_norm_, d_x_norm_, sub, H, cfg_.rms_norm_eps, stream_);
+                if (ls != 1.0f) {
+                    launch_mg_scale_f32(d_x_norm_, ls, size_t(sub) * size_t(H), stream_);
+                }
+                output_logits_f32(d_x_norm_, sub);
+            }
+            launch_mg_topk64_rows_f32(d_logits_, sub, V, d_argmax_, d_topk_ids_, d_topk_vals_, stream_, logits_stride());
+            if (cfg_.final_logit_softcapping > 0.0f) {
+                launch_mg_softcap_f32(d_topk_vals_, cfg_.final_logit_softcapping, sub * 64, stream_);
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_tk_ids.data() + size_t(s) * 64ULL, d_topk_ids_,
+                                          size_t(sub) * 64ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_tk_vals.data() + size_t(s) * 64ULL, d_topk_vals_,
+                                          size_t(sub) * 64ULL * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (on_chunk) {
+            on_chunk(past, chunk, d_taps_buf, h_tk_ids.data(), h_tk_vals.data());
+        }
+        offset += chunk;
+    }
+}
+
+void MuseGlimmerEngine::refresh_ff_page_keys(int slot, int start_page, int end_page) {
+    if (!fixed_frame_global_ || ff_topk_ <= 0 || d_ff_page_keys_ == nullptr ||
+        d_global_k_cache_ == nullptr || d_global_page_table_ == nullptr ||
+        slot < 0 || slot >= max_batch_slots_) {
+        return;
+    }
+    const int sp = std::max(0, start_page);
+    const int ep = std::min(max_pages_per_slot_, end_page);
+    if (ep <= sp) return;
+    const int n_glob = std::max(1, cfg_.num_global_layers);
+    const int KVD = cfg_.kv_dim();
+    const size_t global_pool_tokens = size_t(num_global_pages_) * size_t(MG_KV_PAGE_SIZE);
+    const size_t layer_kv_stride = global_pool_tokens * size_t(KVD);
+    const size_t layer_pk_stride = size_t(num_global_pages_) * size_t(KVD);
+    const int32_t* pt = d_global_page_table_ + size_t(slot) * size_t(max_pages_per_slot_);
+    launch_mg_f16_update_page_keys(
+        d_global_k_cache_, d_ff_page_keys_, pt,
+        n_glob, layer_kv_stride, layer_pk_stride,
+        sp, ep - sp, cfg_.num_kv_heads, nullptr, stream_);
+}
+
 void MuseGlimmerEngine::compact_fixed_frame_slot(int slot, int min_free_needed) {
     if (!fixed_frame_global_ || !d_global_k_cache_ || !d_global_v_cache_ || !d_ff_gist_mass_) return;
     if (slot < 0 || slot >= max_batch_slots_) return;
@@ -6271,6 +6827,9 @@ void MuseGlimmerEngine::compact_fixed_frame_slot(int slot, int min_free_needed) 
     }
     if (slot < static_cast<int>(slot_has_photon_bias_.size())) {
         slot_has_photon_bias_[size_t(slot)] = 1u;
+    }
+    if (ff_topk_ > 0 && d_ff_page_keys_ != nullptr) {
+        refresh_ff_page_keys(slot, 0, (slot_pos_[size_t(slot)] + 127) >> 7);
     }
 }
 
@@ -6341,6 +6900,9 @@ void MuseGlimmerEngine::rehydrate_fixed_frame_recalled(
     if (size_t(slot) < slot_swa_pos_.size()) slot_swa_pos_[size_t(slot)] = saved_spos;
     if (slot == 0) cur_pos_ = slot_pos_[0];
     swa_slot_copy(slot, /*to_host=*/false, saved_swa);
+    if (ff_topk_ > 0 && d_ff_page_keys_ != nullptr) {
+        refresh_ff_page_keys(slot, write_start >> 7, (write_start + cap + 127) >> 7);
+    }
 }
 
 int32_t MuseGlimmerEngine::decode_step(int64_t token_id, float* h_logits_out) {

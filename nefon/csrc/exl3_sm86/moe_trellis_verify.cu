@@ -4143,7 +4143,9 @@ void moe_router_top8_m1_hip_fused_kernel(
     float* __restrict__ router_logits,           // [257] scratch
     int32_t* __restrict__ topk_ids,              // [8]
     float* __restrict__ topk_weights,            // [8]
-    float* __restrict__ shared_scale             // [1]
+    float* __restrict__ shared_scale,            // [1]
+    int max_k = 8,
+    float tail_skip = 0.0f
 ) {
     const int row  = blockIdx.x; // 0..256
     const int tid  = threadIdx.x; // 0..255 = 2 split-K halves x 128 threads
@@ -4250,8 +4252,23 @@ void moe_router_top8_m1_hip_fused_kernel(
         float w_sum = my_e;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) w_sum += __shfl_xor_sync(0xFFu, w_sum, off, 8);
-        topk_ids[lane]     = s_topk_ids[lane];
-        topk_weights[lane] = my_e / w_sum;
+        float rw = my_e / w_sum;
+        int32_t eid = s_topk_ids[lane];
+        if (max_k < 8 || tail_skip > 0.0f) {
+            const bool keep = (lane < max_k) && (lane < 2 || rw >= tail_skip);
+            float kw = keep ? rw : 0.0f;
+            float k_sum = kw;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) k_sum += __shfl_xor_sync(0xFFu, k_sum, off, 8);
+            if (keep && k_sum > 0.0f) {
+                rw = kw / k_sum;
+            } else {
+                rw = 0.0f;
+                eid = -1;
+            }
+        }
+        topk_ids[lane]     = eid;
+        topk_weights[lane] = rw;
     }
 }
 #endif
@@ -4482,6 +4499,7 @@ void moe_gate_up_m1_hip_fused_rot_kernel(
         const int e = (job - 2) >> 1;
         const int is_up = job & 1;
         eid = topk_ids[e];
+        if (eid < 0) return;
         su = (is_up ? up_suh : gate_suh) + static_cast<size_t>(eid) * K;
     }
 
@@ -4576,6 +4594,7 @@ void moe_reduce_swiglu_m1_36cta_kernel(
     constexpr int K_GRID = 4;
     const int nb     = blockIdx.x; // 0..3 (128 cols each)
     const int e_slot = blockIdx.y; // 0 = shared, 1..8 = routed
+    if (e_slot > 0 && topk_ids[e_slot - 1] < 0) return;
     const int lane   = threadIdx.x; // 0..31
     const int col    = (nb << 7) + (lane << 2);
 
@@ -4637,6 +4656,7 @@ void moe_down_m1_zero_smem_splitk_kernel(
     const int n_blk  = blockIdx.x; // 0..31
     const int ks     = blockIdx.y; // 0..1
     const int e_slot = blockIdx.z; // 0 = shared (6bpw FIRST!), 1..8 = routed
+    if (e_slot > 0 && topk_ids[e_slot - 1] < 0) return;
     const int warp   = threadIdx.x >> 5; // 0..3
     const int lane   = threadIdx.x & 31;
     const int n_tile = n_blk * 4 + warp;
@@ -4766,32 +4786,37 @@ void moe_down_m1_reduce_wht_sum_kernel(
     const int col4   = lane << 2;
     const int out_col = n_block * 128 + col4;
 
-    const float* p0 = down_partials + (static_cast<size_t>(e_slot) * 2 + 0) * N + out_col;
-    const float* p1 = down_partials + (static_cast<size_t>(e_slot) * 2 + 1) * N + out_col;
-    float4 f0 = *reinterpret_cast<const float4*>(p0);
-    float4 f1 = *reinterpret_cast<const float4*>(p1);
-    float v0 = f0.x + f1.x;
-    float v1 = f0.y + f1.y;
-    float v2 = f0.z + f1.z;
-    float v3 = f0.w + f1.w;
-
-    wht128_warp_f32(v0, v1, v2, v3, lane);
-
-    const half* sv_ptr = (e_slot == 0)
-        ? (sh_down_svh + out_col)
-        : (down_svh + static_cast<size_t>(topk_ids[e_slot - 1]) * N + out_col);
-    const float w = (e_slot == 0) ? shared_scale[0] : topk_weights[e_slot - 1];
-
-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(sv_ptr));
-    half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
-    half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
-    v0 *= __low2float(s0)  * w;
-    v1 *= __high2float(s0) * w;
-    v2 *= __low2float(s1)  * w;
-    v3 *= __high2float(s1) * w;
-
     __shared__ float s_exp[9][128];
-    *reinterpret_cast<float4*>(&s_exp[e_slot][col4]) = make_float4(v0, v1, v2, v3);
+    const int32_t eid = (e_slot == 0) ? 0 : topk_ids[e_slot - 1];
+    if (e_slot > 0 && eid < 0) {
+        *reinterpret_cast<float4*>(&s_exp[e_slot][col4]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        const float* p0 = down_partials + (static_cast<size_t>(e_slot) * 2 + 0) * N + out_col;
+        const float* p1 = down_partials + (static_cast<size_t>(e_slot) * 2 + 1) * N + out_col;
+        float4 f0 = *reinterpret_cast<const float4*>(p0);
+        float4 f1 = *reinterpret_cast<const float4*>(p1);
+        float v0 = f0.x + f1.x;
+        float v1 = f0.y + f1.y;
+        float v2 = f0.z + f1.z;
+        float v3 = f0.w + f1.w;
+
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+
+        const half* sv_ptr = (e_slot == 0)
+            ? (sh_down_svh + out_col)
+            : (down_svh + static_cast<size_t>(eid) * N + out_col);
+        const float w = (e_slot == 0) ? shared_scale[0] : topk_weights[e_slot - 1];
+
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(sv_ptr));
+        half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+        half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+        v0 *= __low2float(s0)  * w;
+        v1 *= __high2float(s0) * w;
+        v2 *= __low2float(s1)  * w;
+        v3 *= __high2float(s1) * w;
+
+        *reinterpret_cast<float4*>(&s_exp[e_slot][col4]) = make_float4(v0, v1, v2, v3);
+    }
     __syncthreads();
 
     if (e_slot == 0) {
@@ -5043,7 +5068,9 @@ void moe_top8_build_worklist_fused_kernel(
     int32_t* __restrict__ num_items,           // [1]
     int M_act = M_CAP,
     unsigned long long* __restrict__ d_fanout_sum = nullptr, // optional [17] unique-expert sum per M
-    unsigned long long* __restrict__ d_fanout_cnt = nullptr  // optional [17] call count per M
+    unsigned long long* __restrict__ d_fanout_cnt = nullptr, // optional [17] call count per M
+    int max_k = 8,
+    float tail_skip = 0.0f
 ) {
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
@@ -5127,8 +5154,23 @@ void moe_top8_build_worklist_fused_kernel(
             float w_sum = my_e;
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) w_sum += __shfl_xor_sync(0xFFu, w_sum, off, 8);
-            const float rw = my_e / w_sum;
-            topk_ids[slot]     = s_topk_id[slot];
+            float rw = my_e / w_sum;
+            int32_t eid = s_topk_id[slot];
+            if (max_k < 8 || tail_skip > 0.0f) {
+                const bool keep = (lane < max_k) && (lane < 2 || rw >= tail_skip);
+                float kw = keep ? rw : 0.0f;
+                float k_sum = kw;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) k_sum += __shfl_xor_sync(0xFFu, k_sum, off, 8);
+                if (keep && k_sum > 0.0f) {
+                    rw = kw / k_sum;
+                } else {
+                    rw = 0.0f;
+                    eid = -1;
+                }
+            }
+            s_topk_id[slot]    = eid;
+            topk_ids[slot]     = eid;
             topk_weights[slot] = rw;
             s_topk_w[slot]     = rw;
         }
@@ -5139,10 +5181,12 @@ void moe_top8_build_worklist_fused_kernel(
     const int total_slots = M_act * 8;
     if (tid < total_slots) {
         const int eid = s_topk_id[tid];
-        if (tid < 64) {
-            atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_lo[eid]), 1ULL << tid);
-        } else {
-            atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_hi[eid]), 1ULL << (tid - 64));
+        if (eid >= 0) {
+            if (tid < 64) {
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_lo[eid]), 1ULL << tid);
+            } else {
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_hi[eid]), 1ULL << (tid - 64));
+            }
         }
     }
     __syncthreads();
@@ -5254,6 +5298,7 @@ void moe_rotate_routed_verify_kernel(
     const int col   = ((chunk * 4 + warp) << 7) + (lane << 2);
 
     const bool is_shared = (slot >= max_slots);
+    if (!is_shared && topk_ids[slot] < 0) return;
     const int tok = is_shared ? (slot - max_slots) : (slot >> 3);
     const half* su = is_shared
         ? (is_up ? sh_up_suh : sh_gate_suh)
@@ -5641,6 +5686,7 @@ void moe_reduce_swiglu_verify_routed_kernel(
     const int col  = (nb << 7) + (lane << 2);
 
     const bool is_shared = (slot >= max_slots);
+    if (!is_shared && topk_ids[slot] < 0) return;
     const float* pg;
     const float* pu;
     if (is_shared) {
@@ -6049,23 +6095,28 @@ void moe_down_verify_routed_plus_shared_sum_kernel(
 
     if (e < 8) {
         const int slot = m * 8 + e;
-        float4 f0 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 0) * N + out_col);
-        float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
-        if constexpr (K_GRID == 2) {
-            float4 f1 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 1) * N + out_col);
-            v0 += f1.x; v1 += f1.y; v2 += f1.z; v3 += f1.w;
-        }
-        wht128_warp_f32(v0, v1, v2, v3, lane);
+        const int32_t eid = topk_ids[slot];
+        if (eid < 0) {
+            *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            float4 f0 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 0) * N + out_col);
+            float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
+            if constexpr (K_GRID == 2) {
+                float4 f1 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 1) * N + out_col);
+                v0 += f1.x; v1 += f1.y; v2 += f1.z; v3 += f1.w;
+            }
+            wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(
-            down_svh + static_cast<size_t>(topk_ids[slot]) * N + out_col));
-        const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
-        const float w = topk_weights[slot];
-        v0 *= __low2float(s0)  * w;
-        v1 *= __high2float(s0) * w;
-        v2 *= __low2float(s1)  * w;
-        v3 *= __high2float(s1) * w;
-        *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(v0, v1, v2, v3);
+            const uint2 sv = __ldg(reinterpret_cast<const uint2*>(
+                down_svh + static_cast<size_t>(eid) * N + out_col));
+            const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+            const float w = topk_weights[slot];
+            v0 *= __low2float(s0)  * w;
+            v1 *= __high2float(s0) * w;
+            v2 *= __low2float(s1)  * w;
+            v3 *= __high2float(s1) * w;
+            *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(v0, v1, v2, v3);
+        }
     } else if (sh_down_partials != nullptr) {
         float4 f0 = *reinterpret_cast<const float4*>(sh_down_partials + (static_cast<size_t>(m) * K_GRID + 0) * N + out_col);
         float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
@@ -7073,11 +7124,23 @@ void launch_moe_decode_verify(
         auto* down_partials   = sb.alloc_typed<float>(9ULL * 2ULL * ModelConfig::HIDDEN_SIZE);
 
 #if defined(__HIP_PLATFORM_AMD__)
+        static const int m1_moe_max_k = []() {
+            if (const char* s = std::getenv("HF_MOE_MAX_K")) {
+                return std::max(2, std::min(8, std::atoi(s)));
+            }
+            return 8;
+        }();
+        static const float m1_moe_tail_skip = []() {
+            if (const char* s = std::getenv("HF_MOE_TAIL_SKIP")) {
+                return std::max(0.0f, std::min(0.5f, static_cast<float>(std::atof(s))));
+            }
+            return 0.0f;
+        }();
         if (hip_fuse_epilogue_enabled(fuse_override)) {
             auto* router_logits = sb.alloc_typed<float>(257);
             moe_router_top8_m1_hip_fused_kernel<<<257, 256, 0, stream>>>(
                 x, moe.router_gate, moe.shared_expert_gate, router_logits,
-                topk_ids, topk_weights, shared_scale);
+                topk_ids, topk_weights, shared_scale, m1_moe_max_k, m1_moe_tail_skip);
             moe_gate_up_m1_hip_fused_rot_kernel<<<dim3(8, 4, 18), 128, 0, stream>>>(
                 topk_ids, x, moe.gate_suh, moe.up_suh, moe.shared_gate.suh, moe.shared_up.suh,
                 moe.gate_trellis, moe.up_trellis, moe.shared_gate.trellis, moe.shared_up.trellis,
@@ -7167,12 +7230,24 @@ void launch_moe_decode_verify(
         d_fanout_cnt = g_moe_fanout.d_cnt;
     }
 
+    static const int moe_max_k = []() {
+        if (const char* s = std::getenv("HF_MOE_MAX_K")) {
+            return std::max(2, std::min(8, std::atoi(s)));
+        }
+        return 8;
+    }();
+    static const float moe_tail_skip = []() {
+        if (const char* s = std::getenv("HF_MOE_TAIL_SKIP")) {
+            return std::max(0.0f, std::min(0.5f, static_cast<float>(std::atof(s))));
+        }
+        return 0.0f;
+    }();
     auto dispatch_router_worklist = [&]<int MCAP>() {
         moe_router_gemv_batch_splitk_kernel<MCAP><<<dim3(2, 257), 128, 0, stream>>>(
             x, moe.router_gate, moe.shared_expert_gate, router_partials, M);
         moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
             router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M,
-            d_fanout_sum, d_fanout_cnt);
+            d_fanout_sum, d_fanout_cnt, moe_max_k, moe_tail_skip);
     };
     switch (M) {
         case 1: dispatch_router_worklist.template operator()<2>(); break;

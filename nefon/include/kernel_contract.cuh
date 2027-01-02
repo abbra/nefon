@@ -473,6 +473,15 @@ void launch_quantize_hc_f16_to_i8(
     cudaStream_t stream
 );
 
+// GPU symmetric group-32 Q4 quantizer for GatedResidualWeights (HF_HC_Q4=1; 2x smaller than INT8).
+void launch_quantize_hc_f16_to_q4_g32(
+    const half* src_f16,
+    uint8_t* dst_q4,
+    half* dst_scale,
+    int num_groups_32,
+    cudaStream_t stream
+);
+
 void launch_gated_residual_mix(
     float* streams_f32,              // [M, 4, 2048] FP32 (updated in-place if y_prev != nullptr)
     const GatedResidualWeights& gr,

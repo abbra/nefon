@@ -229,6 +229,37 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
             slot_kv_cap_ = ff_cfg_.frame_cap();
             ff_layer_stride_tokens_ = static_cast<size_t>(max_batch_slots_) * static_cast<size_t>(slot_kv_cap_);
         } else {
+            // Auto-clamp max_seq_len so global KV + SWA/conv/scratch + reserved drafter bytes fit inside arena_.
+            if (opts_.reserve_drafter_bytes > 0) {
+                const int n_swa = static_cast<int>(schedule_.size()) - n_global_layers_;
+                const size_t swa_ring_per_slot =
+                    static_cast<size_t>(n_swa) * 2ULL *
+                    static_cast<size_t>(cfg.sliding_window_size + opts_.max_chunk_tokens) *
+                    static_cast<size_t>(H_kv) * static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+                const size_t non_kv_est =
+                    static_cast<size_t>(max_batch_slots_ + NUM_PREFIX_SNAPS) * swa_ring_per_slot +
+                    (1400ULL << 20) + opts_.reserve_drafter_bytes;
+                const size_t avail_for_kv = (arena_.capacity() > arena_.used() + non_kv_est)
+                    ? (arena_.capacity() - arena_.used() - non_kv_est) : 0ULL;
+                const int kv_v_bits = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+                const size_t kvarn_tile_b = kvarn::KVarNTileLayout::make(128, 4, kv_v_bits).tile_bytes;
+                const size_t bytes_per_tok = use_kvarn_global
+                    ? (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * kvarn_tile_b / 128ULL + 4ULL)
+                    : (opts_.int8_global_kv
+                        ? (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * (2ULL * D + 16ULL + (sparse_global_kv_ ? 8ULL : 0ULL)))
+                        : (static_cast<size_t>(n_global_layers_) * static_cast<size_t>(H_kv) * 2ULL * D * sizeof(__nv_bfloat16)));
+                if (bytes_per_tok > 0 && avail_for_kv > 0) {
+                    const int slot_align = use_kvarn_global ? 128 : 64;
+                    const int align = slot_align * std::max(1, max_batch_slots_);
+                    const int max_fit = static_cast<int>((avail_for_kv / bytes_per_tok) & ~static_cast<size_t>(align - 1));
+                    if (max_fit >= align && max_fit < opts_.max_seq_len) {
+                        std::printf("[Inkling2Engine] Clamping max_seq_len %d -> %d to reserve %.0f MiB for drafter\n",
+                                    opts_.max_seq_len, max_fit,
+                                    double(opts_.reserve_drafter_bytes) / (1024.0 * 1024.0));
+                        opts_.max_seq_len = max_fit;
+                    }
+                }
+            }
             const int slot_align = use_kvarn_global ? 128 : 64;
             slot_kv_cap_ = (max_batch_slots_ > 1) ? ((opts_.max_seq_len / max_batch_slots_) & ~(slot_align - 1)) : opts_.max_seq_len;
         }
@@ -2192,12 +2223,23 @@ void Inkling2Engine::run_layer(
     mark(7); // after mlp_res+mlp_mg+mlp_norm
 
     // 8. Sparse MoE Router (BF16 WMMA on prefill, fused BF16 GEMV+TopK on M=1, FP32 on M=2..8)
+    // Optional opt-in decode/verify top-k pruning (NEFON_INK2_MOE_MAX_K, default off = lossless).
+    static const int ink2_moe_max_k = []() {
+        if (const char* s = std::getenv("NEFON_INK2_MOE_MAX_K")) {
+            return std::max(2, std::min(16, std::atoi(s)));
+        }
+        return 16;
+    }();
+    const int eff_top_k = (num_tokens <= 16)
+        ? std::min(cfg.num_experts_per_tok, ink2_moe_max_k)
+        : cfg.num_experts_per_tok;
+
     if (num_tokens == 1 && lw.router_weight_bf16 != nullptr && (H & 7) == 0 &&
-        cfg.n_routed_experts <= 128 && cfg.num_experts_per_tok <= 16) {
+        cfg.n_routed_experts <= 128 && eff_top_k <= 16) {
         launch_router_gemv_topk_m1_bf16(
             d_proj_bf16_, lw.router_weight_bf16, lw.router_bias,
             d_router_logits_, d_sync_cnt_, d_topk_idx_, d_topk_w_,
-            cfg.n_routed_experts, H, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+            cfg.n_routed_experts, H, eff_top_k, cfg.route_scale, stream_);
     } else if (num_tokens >= 16 && lw.router_weight_bf16 != nullptr) {
 #if defined(__HIP_PLATFORM_AMD__)
         // Emit BF16 output with FP32 accumulation to avoid RDNA3 rocBLAS BF16->F32 fallback across all 48 layers.
@@ -2205,12 +2247,12 @@ void Inkling2Engine::run_layer(
         gemm_bf16(d_proj_bf16_, lw.router_weight_bf16, d_router_bf16, num_tokens, cfg.n_routed_experts, H);
         launch_router_topk_bf16(
             d_router_bf16, lw.router_bias, d_topk_idx_, d_topk_w_,
-            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+            num_tokens, cfg.n_routed_experts, eff_top_k, cfg.route_scale, stream_);
 #else
         gemm_bf16_to_f32(d_proj_bf16_, lw.router_weight_bf16, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
         launch_router_topk_f32(
             d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
-            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+            num_tokens, cfg.n_routed_experts, eff_top_k, cfg.route_scale, stream_);
 #endif
     } else if (num_tokens <= MAX_VERIFY_K && (H % 8) == 0) {
         if (lw.router_weight_bf16 != nullptr) {
@@ -2222,13 +2264,13 @@ void Inkling2Engine::run_layer(
         }
         launch_router_topk_f32(
             d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
-            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+            num_tokens, cfg.n_routed_experts, eff_top_k, cfg.route_scale, stream_);
     } else {
         launch_bf16_to_f32(d_proj_bf16_, d_router_x_, int(th), stream_);
         gemm_f32(d_router_x_, lw.router_weight, d_router_logits_, num_tokens, cfg.n_routed_experts, H);
         launch_router_topk_f32(
             d_router_logits_, lw.router_bias, d_topk_idx_, d_topk_w_,
-            num_tokens, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream_);
+            num_tokens, cfg.n_routed_experts, eff_top_k, cfg.route_scale, stream_);
     }
     mark(8); // after router+topk
 
@@ -2237,27 +2279,27 @@ void Inkling2Engine::run_layer(
         launch_moe_nvfp4_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.nvfp4_experts,
             d_moe_inter_, d_sconv_bf16_,
-            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            num_tokens, H, cfg.intermediate_size, eff_top_k,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts);
     } else if (lw.expert_format == ExpertFormat::MXFP8) {
         launch_moe_mxfp8_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.mxfp8_experts,
             d_moe_inter_, d_sconv_bf16_,
-            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            num_tokens, H, cfg.intermediate_size, eff_top_k,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_);
     } else if (lw.expert_format == ExpertFormat::INT8) {
         launch_moe_int8_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.int8_experts,
             d_moe_inter_, d_sconv_bf16_,
-            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            num_tokens, H, cfg.intermediate_size, eff_top_k,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts);
     } else if (lw.expert_format == ExpertFormat::Q4) {
         launch_moe_q4_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.q4_experts,
             d_moe_inter_, d_sconv_bf16_,
-            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            num_tokens, H, cfg.intermediate_size, eff_top_k,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts);
     } else if (lw.expert_format == ExpertFormat::EXL3) {
@@ -2266,7 +2308,7 @@ void Inkling2Engine::run_layer(
         launch_moe_exl3_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.exl3_experts,
             d_moe_inter_, d_sconv_bf16_,
-            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            num_tokens, H, cfg.intermediate_size, eff_top_k,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts,
             fused_mlp_sconv ? lw.mlp_sconv_weight : nullptr,
@@ -2277,7 +2319,7 @@ void Inkling2Engine::run_layer(
         launch_moe_bf16(
             d_proj_bf16_, d_topk_idx_, d_topk_w_, lw.bf16_experts,
             d_moe_inter_, d_sconv_bf16_,
-            num_tokens, H, cfg.intermediate_size, cfg.num_experts_per_tok,
+            num_tokens, H, cfg.intermediate_size, eff_top_k,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream_,
             &moe_scratch_, cfg.n_routed_experts);
     }

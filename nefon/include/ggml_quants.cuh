@@ -566,12 +566,17 @@ bool launch_ggml_q4k_to_q3_u16(
     const void* src_q4k, void* dst_q3_u16,
     int N, int K, cudaStream_t stream,
     const float* d_col_imp = nullptr);
+bool launch_ggml_q6k_to_q3_u16(
+    const void* src_q6k, void* dst_q3_u16,
+    int N, int K, cudaStream_t stream,
+    const float* d_col_imp = nullptr);
 
 bool launch_ggml_q3_u16_linear_q8_in(
     const void* W_q3,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y_f32, int M, int N, int K,
-    cudaStream_t stream, bool x128 = false);
+    cudaStream_t stream, bool x128 = false,
+    const uint8_t* d_g128_active = nullptr);
 
 bool launch_ggml_q3_u16_quad_q8_in(
     const void* W0_q3, const void* W1_q3, const void* W2_q3, const void* W3_q3,
@@ -585,7 +590,7 @@ bool launch_ggml_q3_u16_gate_up_silu_q8_in(
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     int8_t* out_i8, float* out_scale, float* out_sum,
     int M, int N, int K,
-    cudaStream_t stream, bool x128 = false);
+    cudaStream_t stream, bool x128 = false, bool* out_is_x128 = nullptr);
 
 void launch_ggml_q3_u16_linear_bf16_in(
     const void* W_q3,
@@ -597,6 +602,50 @@ void launch_ggml_q3_u16_linear_bf16_in(
 
 bool launch_ggml_q3_u16_gate_up_silu_bf16_in(
     const void* W_gate_q3, const void* W_up_q3,
+    const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
+    int M, int N, int K, cudaStream_t stream);
+
+// ============================================================================
+// ALU-Free Zero-LUT Uniform 2-Bit (`Q2_U16`, 2.25 bpw, per-128 FP16 scales)
+// Tile layout: 16 rows x 256 cols = 1,152 bytes (kmaj 64-tile bands):
+//   Two symmetric 576B halves (h=0: cols 0..127, h=1: cols 128..255):
+//     [0..63]     16 x half2(ds, dm) for half 0 (cols 0..127)
+//     [64..127]   16 x half2(ds, dm) for half 1 (cols 128..255)
+//     [128..639]  half 0 weights: 2 x 256B (128B-aligned uint4 u0/u1 arrays)
+//     [640..1151] half 1 weights: 2 x 256B (128B-aligned uint4 u0/u1 arrays)
+// ============================================================================
+constexpr size_t kQ2U16TileBytes = 1152ULL;
+
+bool launch_ggml_q4k_to_q2_u16(
+    const void* src_q4k, void* dst_q2_u16,
+    int N, int K, cudaStream_t stream,
+    const float* d_col_imp = nullptr,
+    bool wht128 = false);
+
+bool launch_ggml_q2_u16_linear_q8_in(
+    const void* W_q2,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K,
+    cudaStream_t stream, bool x128 = false,
+    const uint8_t* d_g128_active = nullptr);
+
+bool launch_ggml_q2_u16_gate_up_silu_q8_in(
+    const void* W_gate_q2, const void* W_up_q2,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K,
+    cudaStream_t stream, bool x128 = false);
+
+void launch_ggml_q2_u16_linear_bf16_in(
+    const void* W_q2,
+    const __nv_bfloat16* x_bf16_buf, float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas,
+    cudaStream_t stream);
+
+bool launch_ggml_q2_u16_gate_up_silu_bf16_in(
+    const void* W_gate_q2, const void* W_up_q2,
     const __nv_bfloat16* x_bf16_buf, __nv_bfloat16* y_bf16_out,
     int M, int N, int K, cudaStream_t stream);
 

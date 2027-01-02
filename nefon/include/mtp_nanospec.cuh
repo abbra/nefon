@@ -124,4 +124,19 @@ void launch_mtp_nanospec_argmax(
     float* d_out_logits_debug = nullptr
 );
 
+// Runtime NanoSpec sub-vocab multi-row Top-16 for DFlash-2 (1 <= M <= 7):
+//   Projects x_f16 [M, K] over head.active_count rows via INT8 __dp4a GEMM and extracts exact
+//   top-16 (global_token_id = d_active_to_global[slot], logit) into d_cand_ids [M, 16] / d_cand_vals [M, 16].
+void launch_mtp_nanospec_topk16(
+    const half* x_f16,
+    const Exl3Linear& lm_head,
+    const MtpNanoSpecHead& head,
+    int32_t* d_cand_ids,
+    float* d_cand_vals,
+    float* d_logits_sub,
+    float* d_scratch,
+    int M,
+    cudaStream_t stream
+);
+
 } // namespace hf

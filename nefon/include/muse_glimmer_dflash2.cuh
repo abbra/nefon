@@ -91,6 +91,13 @@ public:
         int32_t* out_ids, float* out_scores,
         int64_t* out_block = nullptr);
 
+    // Draft two concrete-prefix conditioned branches (`[anchor, c0, mask*6]` and `[anchor, c1, mask*6]`)
+    // for the same slot in a single M=16 graph-captured pass, outputting 6 conditioned continuation tokens
+    // per branch into `out_b0_6[0..5]` and `out_b1_6[0..5]`.
+    bool draft_dual_root_slot(
+        int slot, int64_t anchor_tok, int64_t c0, int64_t c1, int past_len,
+        int64_t* out_b0_6, int64_t* out_b1_6);
+
     // Draft `K_per_slot - 1` tokens for each of `B_slots` distinct slots in a single
     // batched pass (`B_slots * K_per_slot <= block_size_`, `K_per_slot >= 2`).
     // `out_blocks` has `B_slots * K_per_slot` elements: slot i receives
@@ -102,6 +109,11 @@ public:
         int B_slots,
         int K_per_slot,
         int64_t* out_blocks);
+
+    // Dynamically refresh the tail 4,096 session-hot rows of the FR-Spec draft lm_head
+    // (when active) with high-frequency out-of-static tokens from the current prompt/session.
+    // Zero extra VRAM, zero CUDA/HIP graph invalidation, and 100% lossless on target verify.
+    void update_session_hot_tokens(const int64_t* ids, size_t n);
 
     bool is_initialized() const { return initialized_; }
     bool has_selector() const { return has_selector_; }
@@ -120,6 +132,9 @@ private:
         bool is_q4k_t16 = false;
         bool is_q4k_t16_kmaj = false;
         bool is_q4k_uniform = false;
+        bool is_q3_u16 = false;
+        bool is_q2_u16 = false;
+        bool is_iq_t32 = false;
         bool is_i8_t16 = false;
         float* i8_row_scale = nullptr;
     };
@@ -143,7 +158,7 @@ private:
     float* upload_f32(const std::string& name, size_t expected_elems);
     void linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M, int N, int K);
     void linear_bf16_in(const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M, int N, int K, __nv_bfloat16* y_bf16_scratch = nullptr);
-    void run_draft_layers(int B_slots, int K_per_slot, int total_B, int past_len_hint, bool use_graph, bool compute_top2, bool lattice_only = false);
+    void run_draft_layers(int B_slots, int K_per_slot, int total_B, int past_len_hint, bool use_graph, bool compute_top2, bool lattice_only = false, bool dual_root = false);
 
     GgufLoader gguf_;
     StaticGpuArena arena_;
@@ -182,9 +197,16 @@ private:
     QuantWeight w_sel_hidden_;       // [256, H]
     QuantWeight w_sel_predecessor_;  // [V, 256] (BF16 or Q4_K)
     QuantWeight w_sel_successor_;    // [V, 256] (BF16 or Q4_K)
-    QuantWeight w_frspec_lm_;        // Optional FR-Spec draft lm_head [frspec_vocab_, H]
+    QuantWeight w_frspec_lm_;        // Optional FR-Spec / Q3_U16 / Q2_U16 draft lm_head [frspec_vocab_, H]
     int32_t*    d_frspec_d2t_ = nullptr; // [frspec_vocab_] draft_id -> target_id (null when full vocab)
     int         frspec_vocab_ = 0;
+    int         frspec_static_n_ = 0;
+    int         frspec_dyn_cap_ = 0;
+    int         frspec_fmt_ = 4;
+    bool        frspec_q4k_unif_ = false;
+    std::vector<uint8_t> frspec_static_mask_;
+    std::vector<int32_t> frspec_orig_tail_;
+    std::vector<int32_t> frspec_dyn_ids_;
     std::vector<LayerWeights> layers_;
 
     float* d_taps_buf_   = nullptr; // [5, max_tap_m, H]
@@ -200,10 +222,13 @@ private:
     int32_t* d_tap_rows_       = nullptr; // d_step_args_ + 80 [16]
     cudaGraphExec_t draft_graph_ = nullptr;
     cudaGraphExec_t lattice_graph_ = nullptr;
+    cudaGraphExec_t dual_root_graph_ = nullptr;
     std::unordered_map<int, cudaGraphExec_t> batched_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> accept_graphs_;
     int32_t* h_pinned_sel_ids_ = nullptr;
     float* h_pinned_sel_lattice_ = nullptr;
+    int32_t* h_pinned_step_args_ = nullptr;
+    int32_t* h_pinned_draft_out_ = nullptr;
     float* d_x_          = nullptr; // [16, H]
     float* d_x_norm_     = nullptr; // [16, H]
     float* d_dyn_        = nullptr; // [16, 1664]

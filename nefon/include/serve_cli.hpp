@@ -57,6 +57,7 @@ struct ServeCliOptions {
     float moe_tail_skip = 0.0f;         // 0.0 = 100% lossless; e.g. 0.06 skips cold VRAM misses with weight < 0.06
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
+    std::string eagle3_model_path;      // Optional Muse-Glimmer EAGLE-3 GGUF drafter (--eagle3-model)
     std::string mtp1_model_path;        // Optional Muse-Glimmer MTP-1 GGUF head (--mtp1-model)
     bool enable_dflash2 = true;         // Auto-enable DFlash-2 when available (--no-dflash2 to disable)
     bool log_prefix_diff = false;       // --log-prefix-diff -> NEFON_PREFIX_DIFF_LOG=1
@@ -511,6 +512,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
         else if (a == "--draft-corpus") opt.scfg.draft_corpus_path = next();
+        else if (a == "--eagle3-model") opt.eagle3_model_path = next();
         else if (a == "--mtp1-model") opt.mtp1_model_path = next();
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());

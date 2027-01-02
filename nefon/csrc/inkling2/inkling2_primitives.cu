@@ -6776,7 +6776,7 @@ __global__ void inkling2_attention_d128_kvarn_prefill_kernel(
 // Keeps Q in LDS (s_q[BQ][136]) with BK=32 so q_frag is loaded on the fly (0 VGPR spills!).
 // Rotates Q once via FWHT, dequantizes KVarN 32-token quarter-tiles directly into LDS for WMMA,
 // and un-rotates O once via FWHT at the end (~3x faster than spilling BK=64 kernel).
-template <int V_BITS, int BQ_WARPS>
+template <int V_BITS, int BQ_WARPS, bool SPARSE_PREFILL = false>
 __global__ void __launch_bounds__(BQ_WARPS * 32)
 inkling2_flash_attn_wmma_kvarn_d128_kernel(
     const __nv_bfloat16* __restrict__ q,
@@ -6824,6 +6824,8 @@ inkling2_flash_attn_wmma_kvarn_d128_kernel(
     __shared__ __nv_bfloat16 s_q[BQ][D_STRIDE];
     __shared__ __nv_bfloat16 s_p[BQ][K_STRIDE];
     __shared__ float s_kbias[BK];
+    __shared__ int32_t s_sel_tiles[96];
+    __shared__ int32_t s_n_sel;
 
     const int ld_r0 = tid >> 4;   // 0..LD_ROWS-1
     const int ld_d8 = tid & 15;   // 0..15 -> 8 elems/thread
@@ -6860,7 +6862,128 @@ inkling2_flash_attn_wmma_kvarn_d128_kernel(
     const int num_full_tiles = total_end >> 7;
     const int kv_stride = num_kv_heads * D;
 
-    for (int k0 = 0; k0 <= k_max; k0 += BK) {
+    int num_k_quarters = (k_max / BK) + 1;
+    if constexpr (SPARSE_PREFILL) {
+        // Quest-style Hadamard-space interval upper-bound selection over 128-token KVarN tiles.
+        // Uses existing KVarN per-tile (k_s_col, k_zp, k_s_row) metadata + s_kv/s_p scratch (0 extra VRAM).
+        constexpr int SP_SINK    = 1;    // tile 0 (tokens 0..127)
+        constexpr int SP_REC     = 16;   // 2,048 recent tokens before pos_q_first
+        constexpr int SP_TOPK    = 64;   // 8,192 highest-scoring middle tokens
+        constexpr int SP_MAX_MID = 2560; // fits in s_p[128][40] (10,240 B = 2,560 floats -> 327,680+ tok)
+        const int pos_q_first = start_pos + q_blk;
+        const int last_tile = k_max >> 7;
+        const int rec_beg   = max(SP_SINK, (pos_q_first >> 7) - SP_REC);
+        const int raw_mid   = min(rec_beg, num_full_tiles) - SP_SINK;
+        if (raw_mid <= SP_TOPK) {
+            if (tid == 0) {
+                const int nt = min(96, last_tile + 1);
+                for (int t = 0; t < nt; ++t) s_sel_tiles[t] = t;
+                s_n_sel = nt;
+            }
+            __syncthreads();
+        } else {
+            float* s_qmin = reinterpret_cast<float*>(&s_kv);
+            float* s_qmax = s_qmin + 128;
+            float* heap_v = s_qmax + 128;
+            int32_t* heap_i = reinterpret_cast<int32_t*>(heap_v + SP_TOPK);
+            float* s_scores = reinterpret_cast<float*>(&s_p[0][0]);
+
+            if (tid < 128) {
+                float mn = FLT_MAX, mx = -FLT_MAX;
+                for (int r = 0; r < q_cnt; ++r) {
+                    const float v = bf16_to_f32(s_q[r][tid]);
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                }
+                s_qmin[tid] = mn;
+                s_qmax[tid] = mx;
+            }
+            __syncthreads();
+
+            const int mid_cnt  = min(SP_MAX_MID, raw_mid);
+            const int mid_base = min(rec_beg, num_full_tiles) - mid_cnt;
+            const int d0 = lane * 4;
+            const float qmn0 = s_qmin[d0 + 0], qmn1 = s_qmin[d0 + 1], qmn2 = s_qmin[d0 + 2], qmn3 = s_qmin[d0 + 3];
+            const float qmx0 = s_qmax[d0 + 0], qmx1 = s_qmax[d0 + 1], qmx2 = s_qmax[d0 + 2], qmx3 = s_qmax[d0 + 3];
+
+            for (int mi = warp; mi < mid_cnt; mi += BQ_WARPS) {
+                const int tile_id = mid_base + mi;
+                const uint8_t* tptr = kvarn_tiles + (static_cast<size_t>(tile_id) * num_kv_heads + kvh) * L.tile_bytes;
+                const half* k_s_col = reinterpret_cast<const half*>(tptr + L.k_s_col_off);
+                const half* k_zp    = reinterpret_cast<const half*>(tptr + L.k_zp_off);
+                const half* k_s_row = reinterpret_cast<const half*>(tptr + L.k_s_row_off);
+
+                // Exact max over all 128 positive row scales in the tile (4 per lane -> 5 shuffles).
+                float sr_max = fmaxf(fmaxf(__half2float(k_s_row[d0 + 0]), __half2float(k_s_row[d0 + 1])),
+                                     fmaxf(__half2float(k_s_row[d0 + 2]), __half2float(k_s_row[d0 + 3])));
+                sr_max = fmaxf(sr_max, __shfl_xor_sync(0xFFFFFFFFu, sr_max, 16));
+                sr_max = fmaxf(sr_max, __shfl_xor_sync(0xFFFFFFFFu, sr_max, 8));
+                sr_max = fmaxf(sr_max, __shfl_xor_sync(0xFFFFFFFFu, sr_max, 4));
+                sr_max = fmaxf(sr_max, __shfl_xor_sync(0xFFFFFFFFu, sr_max, 2));
+                sr_max = fmaxf(sr_max, __shfl_xor_sync(0xFFFFFFFFu, sr_max, 1));
+
+                auto hi_prod = [](float a0, float a1, float b0, float b1) -> float {
+                    return fmaxf(fmaxf(a0 * b0, a0 * b1), fmaxf(a1 * b0, a1 * b1));
+                };
+                float dot = 0.0f;
+                const float qmns[4] = {qmn0, qmn1, qmn2, qmn3};
+                const float qmxs[4] = {qmx0, qmx1, qmx2, qmx3};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float zp = __half2float(k_zp[d0 + j]);
+                    const float sc = __half2float(k_s_col[d0 + j]);
+                    const float kmn = zp * sr_max;
+                    const float kmx = (15.0f * sc + zp) * sr_max;
+                    dot += hi_prod(qmns[j], qmxs[j], kmn, kmx);
+                }
+                float sc_tot = warp_sum(dot) * INV_SQRT128;
+                if (lane == 0) {
+                    if (kv_logit_bias) sc_tot += kv_logit_bias[tile_id << 7];
+                    s_scores[mi] = sc_tot;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                for (int k = 0; k < SP_TOPK; ++k) {
+                    heap_v[k] = -FLT_MAX;
+                    heap_i[k] = mid_base + k;
+                }
+                for (int mi = 0; mi < mid_cnt; ++mi) {
+                    const float v = s_scores[mi];
+                    if (v <= heap_v[0]) continue;
+                    heap_v[0] = v;
+                    heap_i[0] = mid_base + mi;
+                    int p = 0;
+                    while (true) {
+                        int l = 2 * p + 1;
+                        if (l >= SP_TOPK) break;
+                        int r = l + 1;
+                        int sm = (r < SP_TOPK && heap_v[r] < heap_v[l]) ? r : l;
+                        if (heap_v[p] <= heap_v[sm]) break;
+                        float tv = heap_v[p]; heap_v[p] = heap_v[sm]; heap_v[sm] = tv;
+                        int32_t ti = heap_i[p]; heap_i[p] = heap_i[sm]; heap_i[sm] = ti;
+                        p = sm;
+                    }
+                }
+                int out_n = 0;
+                for (int t = 0; t < SP_SINK; ++t) s_sel_tiles[out_n++] = t;
+                for (int k = 0; k < SP_TOPK; ++k) s_sel_tiles[out_n++] = heap_i[k];
+                for (int t = rec_beg; t <= last_tile && out_n < 96; ++t) s_sel_tiles[out_n++] = t;
+                s_n_sel = out_n;
+            }
+            __syncthreads();
+        }
+        num_k_quarters = s_n_sel * 4;
+    }
+
+    for (int kq = 0; kq < num_k_quarters; ++kq) {
+        const int k0 = SPARSE_PREFILL
+            ? ((s_sel_tiles[kq >> 2] << 7) + ((kq & 3) << 5))
+            : (kq * BK);
+        if constexpr (SPARSE_PREFILL) {
+            if (k0 > k_max) continue;
+        }
         const int k_cnt = min(BK, k_max - k0 + 1);
         const int tile_id = k0 >> 7;
         const int quarter_off = k0 & 96; // 0, 32, 64, 96 within the 128-token tile
@@ -7301,25 +7424,40 @@ void launch_inkling2_attention_kvarn(
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     if (!is_batch && num_tokens >= 16 && d_pos == nullptr) {
+        static const bool sparse_kvarn_prefill_en = (std::getenv("NEFON_NO_KVARN_SPARSE_PREFILL") == nullptr);
+        const bool use_sp = sparse_kvarn_prefill_en && (sparse_tile_scratch != nullptr) &&
+                            (start_pos + num_tokens > 12288);
         if (num_tokens >= 128) {
             dim3 grid(num_q_heads, (num_tokens + 127) / 128);
-            if (v_bits == 2) {
-                inkling2_flash_attn_wmma_kvarn_d128_kernel<2, 8><<<grid, 256, 0, stream>>>(
-                    q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
-                    num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+            if (use_sp) {
+                if (v_bits == 2) {
+                    inkling2_flash_attn_wmma_kvarn_d128_kernel<2, 8, true><<<grid, 256, 0, stream>>>(
+                        q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+                        num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+                } else {
+                    inkling2_flash_attn_wmma_kvarn_d128_kernel<4, 8, true><<<grid, 256, 0, stream>>>(
+                        q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+                        num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+                }
             } else {
-                inkling2_flash_attn_wmma_kvarn_d128_kernel<4, 8><<<grid, 256, 0, stream>>>(
-                    q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
-                    num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+                if (v_bits == 2) {
+                    inkling2_flash_attn_wmma_kvarn_d128_kernel<2, 8, false><<<grid, 256, 0, stream>>>(
+                        q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+                        num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+                } else {
+                    inkling2_flash_attn_wmma_kvarn_d128_kernel<4, 8, false><<<grid, 256, 0, stream>>>(
+                        q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+                        num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+                }
             }
         } else {
             dim3 grid(num_q_heads, (num_tokens + 63) / 64);
             if (v_bits == 2) {
-                inkling2_flash_attn_wmma_kvarn_d128_kernel<2, 4><<<grid, 128, 0, stream>>>(
+                inkling2_flash_attn_wmma_kvarn_d128_kernel<2, 4, false><<<grid, 128, 0, stream>>>(
                     q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
                     num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
             } else {
-                inkling2_flash_attn_wmma_kvarn_d128_kernel<4, 4><<<grid, 128, 0, stream>>>(
+                inkling2_flash_attn_wmma_kvarn_d128_kernel<4, 4, false><<<grid, 128, 0, stream>>>(
                     q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
                     num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
             }

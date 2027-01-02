@@ -1384,7 +1384,8 @@ struct OpenAiHttpServer::BatchScheduler {
                                     a.job->cv.notify_all();
                                 }
                                 a.pending_tok = r.emitted_tokens[r.num_emitted - 1];
-                                a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                                if (r.skipped_to_m1) a.spec.observe_m1(step_ms, had_oh);
+                                else                 a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                             } else {
                                 owner.engine_.forward_tokens(&a.pending_tok, 1, true);
                                 a.pending_tok = owner.engine_.sample_token_gpu(a.job->sp, a.step_ctr++);
@@ -2445,7 +2446,8 @@ void OpenAiHttpServer::run() {
                             cont = emit_token(r.emitted_tokens[j]);
                         }
                         pending = r.emitted_tokens[r.num_emitted - 1];
-                        spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                        if (r.skipped_to_m1) spec.observe_m1(step_ms, had_oh);
+                        else                 spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
                         pending = cg->sample_next(engine_, sp, step_ctr++);
@@ -3883,7 +3885,8 @@ void OpenAiHttpServer::run() {
                         const bool had_oh = engine_.consume_step_overhead();
                         for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_token(r.emitted_tokens[j]);
                         pending = r.emitted_tokens[r.num_emitted - 1];
-                        spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                        if (r.skipped_to_m1) spec.observe_m1(step_ms, had_oh);
+                        else                 spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
                         pending = cg->sample_next(engine_, sp, step_ctr++);

@@ -29,6 +29,7 @@ struct Inkling2EngineOptions {
     bool fixed_frame_kv = false;            // Optional O(1) Fixed-Frame BF16 global KV compaction
     hf::fixed_frame::FixedFrameConfig fixed_frame_cfg = hf::fixed_frame::FixedFrameConfig::inkling2_default();
     int max_batch_slots = 0;                // 0 = auto (4 on discrete GPU w/ INT8 global KV & >=8K ctx, else 1); 1..8 explicit
+    size_t reserve_drafter_bytes = 0;       // Arena headroom reserved for DFlash-2/D-Spark before sizing global KV
 };
 
 // Complete 48-logical-layer looped inference engine for thinkingmachines/Inkling-2-Mini.

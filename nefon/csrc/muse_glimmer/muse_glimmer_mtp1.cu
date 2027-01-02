@@ -235,7 +235,8 @@ int64_t MuseGlimmerMtp1::predict_next(int64_t anchor_tok, const float* d_target_
     HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_, &tok32, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     if (target_->embed_is_q4k_t16()) {
         ggml_q::launch_ggml_q4k_t16_embed_lookup(
-            target_->embed_ptr(), d_tok_, d_emb_, 1, V, H, stream, target_->embed_is_q4k_t16_kmaj());
+            target_->embed_ptr(), d_tok_, d_emb_, 1, V, H, stream,
+            target_->embed_is_q4k_t16_kmaj(), target_->embed_is_q4k_uniform());
     } else {
         ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_emb_, 1, H, stream);
     }
@@ -283,10 +284,13 @@ int64_t MuseGlimmerMtp1::predict_next(int64_t anchor_tok, const float* d_target_
         launch_mg_argmax_rows_f32(d_logits_, 1, V, d_argmax_, stream, target_->logits_stride());
     } else if (target_->output_is_q4k_t16()) {
         bool ok = false;
+        const bool out_unif = target_->output_is_q4k_uniform();
+        const bool out_kmaj = target_->output_is_q4k_t16_kmaj();
+        const bool out_x128 = out_unif && out_kmaj && (std::getenv("NEFON_NO_X128") == nullptr);
         if (allow_q8 && target_->output_type() == 12u) {
-            launch_mg_rmsnorm_i8(d_x_, w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, 1, H, rms_eps_, stream, ls_mult);
+            launch_mg_rmsnorm_i8(d_x_, w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, 1, H, rms_eps_, stream, ls_mult, out_x128);
             ok = ggml_q::launch_ggml_q4k_t16_linear_q8_in(
-                target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_, d_logits_, 1, V, H, stream, target_->output_is_q4k_t16_kmaj());
+                target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_, d_logits_, 1, V, H, stream, out_kmaj, out_unif, out_x128);
         }
         if (!ok) {
             launch_mg_rmsnorm(d_x_, w_out_norm_, d_x_norm_, 1, H, rms_eps_, stream);
@@ -294,7 +298,7 @@ int64_t MuseGlimmerMtp1::predict_next(int64_t anchor_tok, const float* d_target_
             ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(H), stream);
             ggml_q::launch_ggml_q4k_t16_linear_bf16_in(
                 target_->output_ptr(), d_x_bf16_, d_logits_, 1, V, H,
-                d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, target_->output_is_q4k_t16_kmaj());
+                d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, out_kmaj, out_unif);
         }
         launch_mg_argmax_rows_f32(d_logits_, 1, V, d_argmax_, stream, target_->logits_stride());
     } else {

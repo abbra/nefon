@@ -223,10 +223,91 @@ public:
         return corpus_->try_match_fastpath(text_.data(), static_cast<int>(text_.size()), anchor_tok, B, out_block, min_avail, min_match);
     }
 
+    // Full-history (up to 405K–2M+) verbatim fast-path over `text_` using `places4_`.
+    // Complements the 128K-window NgramDraftMatcher so long-context repetitions beyond
+    // 128K skip the DFlash-2 forward pass cleanly with zero KL impact.
+    bool try_history_fastpath(int64_t anchor_tok, int B, int64_t* out_block, int min_avail = 8, int min_match = 6) const {
+        if (fastpath_cooldown_ > 0 || out_block == nullptr || B < 2) return false;
+        const int tn = static_cast<int>(text_.size());
+        const int total = tn + 1;
+        if (total < std::max(4, min_match)) return false;
+        const int32_t a32 = static_cast<int32_t>(anchor_tok);
+        auto tail_at = [&](int back) -> int32_t {
+            return (back == 0) ? a32 : text_[size_t(tn - back)];
+        };
+        const auto it = places4_.find(quad_key(tail_at(3), tail_at(2), tail_at(1), tail_at(0)));
+        if (it == places4_.end()) return false;
+
+        const auto& hits = it->second;
+        int best_at = -1;
+        int best_len = 0;
+        int best_avail = 0;
+        float best_w = 0.0f;
+        float tot_w = 0.0f;
+        int32_t best_next = -1;
+        int scanned = 0;
+
+        for (int i = static_cast<int>(hits.size()) - 1; i >= 0 && scanned < kMaxHitsPerBigram; --i) {
+            const int at = hits[size_t(i)];
+            if (at + min_avail >= tn || at < min_match - 1) continue;
+            int len = 0;
+            const int max_len = std::min({kReach, total, at + 1});
+            while (len < max_len && text_[size_t(at - len)] == tail_at(len)) {
+                ++len;
+            }
+            if (len < min_match) continue;
+            const int avail = std::min(B - 1, tn - (at + 1));
+            if (avail < min_avail) continue;
+            ++scanned;
+            const float w = static_cast<float>(len * len);
+            tot_w += w;
+            if (len > best_len || (len == best_len && avail > best_avail)) {
+                best_len = len;
+                best_at = at;
+                best_avail = avail;
+                best_next = text_[size_t(at + 1)];
+                best_w = w;
+            } else if (text_[size_t(at + 1)] == best_next) {
+                best_w += w;
+            }
+        }
+        if (best_at < 0) return false;
+        const float share = (tot_w > 0.0f) ? (best_w / tot_w) : 0.0f;
+        if (best_len < 8 && share < 0.90f) return false;
+
+        out_block[0] = anchor_tok;
+        for (int j = 0; j < B - 1; ++j) {
+            out_block[j + 1] = (j < best_avail)
+                ? static_cast<int64_t>(text_[size_t(best_at + 1 + j)])
+                : anchor_tok;
+        }
+        return true;
+    }
+
+    void reset_fastpath() {
+        fastpath_cooldown_ = 0;
+        fastpath_streak_ = false;
+    }
+    bool has_fastpath_streak() const { return fastpath_streak_; }
+    void note_fastpath_result(int k_acc) {
+        if (k_acc < 4) {
+            fastpath_cooldown_ = 4;
+            fastpath_streak_ = false;
+        } else {
+            fastpath_cooldown_ = 0;
+            fastpath_streak_ = (k_acc >= 6);
+        }
+    }
+    void note_non_fastpath() {
+        if (fastpath_cooldown_ > 0) --fastpath_cooldown_;
+        fastpath_streak_ = false;
+    }
+
     void clear() {
         places_.clear();
         places4_.clear();
         text_.clear();
+        reset_fastpath();
     }
 
     // Incrementally sync with full token history `past` (rebuilds only if prefix diverged).
@@ -264,6 +345,12 @@ public:
         if (idx >= 3) {
             places4_[quad_key(text_[idx - 3], text_[idx - 2], text_[idx - 1], t)].push_back(static_cast<int32_t>(idx));
         }
+    }
+
+    int32_t tail_at(int back) const {
+        const int tn = static_cast<int>(text_.size());
+        if (back < 0 || back >= tn) return -1;
+        return text_[size_t(tn - 1 - back)];
     }
 
     // Query suffix match given extra branch tokens appended after `text_`.
@@ -373,6 +460,102 @@ private:
     std::unordered_map<uint64_t, std::vector<int32_t>> places4_;
     std::vector<int32_t> text_;
     std::shared_ptr<const CorpusDraftIndex> corpus_;
+    int fastpath_cooldown_ = 0;
+    bool fastpath_streak_ = false;
+};
+
+// Bounded online session cache of exact target model bigram transitions `(prev2, prev1) -> top-4`.
+// Populated for free after every verify step (0.0 ms GPU overhead, 100% lossless on verify).
+class TargetLogitCache {
+public:
+    static constexpr size_t kMaxEntries = 4096;
+
+    void clear() { table_.clear(); }
+
+    void observe(int32_t prev2, int32_t prev1, int32_t target_tok, float weight = 1.0f) {
+        if (prev2 < 0 || prev1 < 0 || target_tok < 0) return;
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(prev2)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(prev1));
+        auto it = table_.find(key);
+        if (it == table_.end()) {
+            if (table_.size() >= kMaxEntries) return;
+            Entry e{};
+            e.tok[0] = target_tok;
+            e.wt[0]  = weight;
+            e.n      = 1;
+            table_.emplace(key, e);
+            return;
+        }
+        Entry& e = it->second;
+        for (int i = 0; i < e.n; ++i) e.wt[i] *= 0.92f;
+        for (int i = 0; i < e.n; ++i) {
+            if (e.tok[i] == target_tok) {
+                e.wt[i] += weight;
+                return;
+            }
+        }
+        if (e.n < 4) {
+            e.tok[e.n] = target_tok;
+            e.wt[e.n]  = weight;
+            ++e.n;
+        } else {
+            int min_i = 0;
+            for (int i = 1; i < 4; ++i) if (e.wt[i] < e.wt[min_i]) min_i = i;
+            if (weight >= e.wt[min_i]) {
+                e.tok[min_i] = target_tok;
+                e.wt[min_i]  = weight;
+            }
+        }
+    }
+
+    void observe_step(const int64_t* accepted_toks, int k_acc, int64_t bonus_tok,
+                      int32_t hist_m2, int32_t hist_m1) {
+        int32_t p2 = hist_m2, p1 = hist_m1;
+        for (int i = 0; i < k_acc; ++i) {
+            const int32_t t = static_cast<int32_t>(accepted_toks[i]);
+            if (i > 0) observe(p2, p1, t, 1.0f);
+            p2 = p1;
+            p1 = t;
+        }
+        if (bonus_tok >= 0) {
+            observe(p2, p1, static_cast<int32_t>(bonus_tok), 1.0f);
+        }
+    }
+
+    MuseDraftEchoVote ask(int32_t prev2, int32_t prev1) const {
+        MuseDraftEchoVote out;
+        if (prev2 < 0 || prev1 < 0 || table_.empty()) return out;
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(prev2)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(prev1));
+        const auto it = table_.find(key);
+        if (it == table_.end()) return out;
+        const Entry& e = it->second;
+        float tot = 0.0f, w1 = 0.0f, w2 = 0.0f;
+        for (int i = 0; i < e.n; ++i) {
+            tot += e.wt[i];
+            if (e.wt[i] > w1) {
+                w2 = w1; out.token2 = out.token;
+                w1 = e.wt[i]; out.token = e.tok[i];
+            } else if (e.wt[i] > w2) {
+                w2 = e.wt[i]; out.token2 = e.tok[i];
+            }
+        }
+        if (tot > 0.0f) {
+            out.share  = w1 / tot;
+            out.share2 = (out.token2 >= 0) ? (w2 / tot) : 0.0f;
+            out.count  = tot;
+            out.length = 2.0f;
+        }
+        return out;
+    }
+
+private:
+    struct Entry {
+        int32_t tok[4] = {-1, -1, -1, -1};
+        float wt[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+        int n          = 0;
+    };
+    std::unordered_map<uint64_t, Entry> table_;
 };
 
 struct MuseDraftTreeNode {
@@ -421,7 +604,23 @@ public:
 
     void reset() {
         doubt_ = 0.35f;
+        t0_doubt_ = 0.35f;
         echo.clear();
+    }
+
+    TargetLogitCache target_cache;
+
+    void reset_step_state() {
+        doubt_ = 0.35f;
+        t0_doubt_ = 0.35f;
+        echo.reset_fastpath();
+    }
+
+    // Track rolling acceptance at T=0 (and T>0) so uncertain reasoning turns
+    // automatically widen tree branching while high-acceptance code turns stay deep.
+    void note_step_acceptance(int k_acc) {
+        const float obs = std::clamp((6.0f - static_cast<float>(k_acc)) / 4.0f, 0.0f, 1.25f);
+        t0_doubt_ += (obs - t0_doubt_) * 0.20f;
     }
 
     static double next_u01(uint64_t& rng_state) {
@@ -476,22 +675,35 @@ public:
         branches.reserve(static_cast<size_t>(max_nodes));
 
         // Raw selector lattice scores (`output @ z + selector`) are unscaled logits.
-        // For T > 0 speculative rejection sampling, dividing unscaled logits by `temperature`
-        // makes the draft proposal distribution `q` ~5x sharper than the `logit_scale`-scaled
-        // target `p`, inflating rejections (`min(1, p/q)`). Calibrating by `clamp(2*logit_scale, 0.25, 1.0)`
-        // (~0.392 for Muse-Glimmer) matches target entropy and boosts T>0 E[k_acc] by +25% with KL=0.
+        // Without `logit_scale` calibration (~0.196 for Muse-Glimmer), raw scores are ~5x sharper
+        // than target logits: at T > 0 this inflates rejection sampling; at T = 0 it collapses the
+        // greedy tree into a dead-end 1x15 chain even on uncertain reasoning turns.
+        // Calibrating both T > 0 and T = 0 (with rolling acceptance doubt modulation at T = 0)
+        // builds bushy trees on uncertain reasoning turns and deep chains on confident code turns
+        // with strictly zero KL / bit-exact target output.
         const double scale_mult = [&]() -> double {
             if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE"); es && es[0] != '\0') {
                 const double v = std::atof(es);
                 if (v > 0.0) return v;
             }
-            if (temperature > 0.0 && logit_scale > 0.0f) {
-                if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE_TS"); es && es[0] != '\0') {
-                    const double v = std::atof(es);
-                    if (v > 0.0) return v;
-                }
-                if (std::getenv("NEFON_DF2_NO_TS_CAL") == nullptr) {
-                    return std::clamp(2.0 * static_cast<double>(logit_scale), 0.25, 1.0);
+            if (logit_scale > 0.0f) {
+                if (temperature > 0.0) {
+                    if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE_TS"); es && es[0] != '\0') {
+                        const double v = std::atof(es);
+                        if (v > 0.0) return v;
+                    }
+                    if (std::getenv("NEFON_DF2_NO_TS_CAL") == nullptr) {
+                        return std::clamp(2.0 * static_cast<double>(logit_scale), 0.25, 1.0);
+                    }
+                } else {
+                    if (const char* es = std::getenv("NEFON_DF2_TREE_SCALE_T0"); es && es[0] != '\0') {
+                        const double v = std::atof(es);
+                        if (v > 0.0) return v;
+                    }
+                    if (const char* tc = std::getenv("NEFON_DF2_T0_CAL"); tc && tc[0] != '\0' && std::atoi(tc) != 0) {
+                        const double base_cal = std::clamp(3.5 * static_cast<double>(logit_scale), 0.45, 1.0);
+                        return std::clamp(base_cal / (1.0 + 0.35 * static_cast<double>(t0_doubt_)), 0.42, 1.0);
+                    }
                 }
             }
             return 1.0;
@@ -575,15 +787,40 @@ public:
             const double a1 = (total_echo > 0.0) ? (echo_alpha * (total_echo / (echo_alpha + echo_alpha2))) : 0.0;
             const double a2 = (total_echo > 0.0) ? (echo_alpha2 * (total_echo / (echo_alpha + echo_alpha2))) : 0.0;
 
+            // Online session target-logit bigram prior (opt-in NEFON_DF2_TARGET_CACHE=1; 0.0 ms GPU cost,
+            // 100% lossless on target verify). Kept opt-in because empirically on diverse prompts a 2-token
+            // bigram prior competes with DFlash-2's 5-layer conditioned tree budget.
+            double tc_a1 = 0.0;
+            int32_t tc_tok = -1;
+            int tc_pos = -1;
+            if (total_echo < 0.35 && std::getenv("NEFON_DF2_NO_TARGET_CACHE") == nullptr) {
+                const char* tc_env = std::getenv("NEFON_DF2_TARGET_CACHE");
+                if (tc_env != nullptr && tc_env[0] != '\0' && tc_env[0] != '0') {
+                    const int wn = static_cast<int>(b.words.size());
+                    const int32_t p1 = (wn >= 1) ? b.words[size_t(wn - 1)] : echo.tail_at(0);
+                    const int32_t p2 = (wn >= 2) ? b.words[size_t(wn - 2)] : echo.tail_at(wn == 1 ? 0 : 1);
+                    const MuseDraftEchoVote tv = target_cache.ask(p2, p1);
+                    if (tv.token >= 0 && tv.count >= 1.8f && tv.share >= 0.55f) {
+                        tc_tok = tv.token;
+                        tc_a1 = std::min(0.32, 0.08 * static_cast<double>(tv.count) * static_cast<double>(tv.share)) * (1.0 - total_echo);
+                        for (int k = 0; k < kWide; ++k) {
+                            if (ids[depth * kWide + k] == tc_tok) { tc_pos = k; break; }
+                        }
+                    }
+                }
+            }
+            const double total_prior = std::min(0.95, total_echo + tc_a1);
+
             b.children.clear();
-            b.children.reserve(kWide + 2);
+            b.children.reserve(kWide + 3);
             for (int k = 0; k < kWide; ++k) {
                 Child c;
                 c.token = ids[depth * kWide + k];
                 c.cand_idx = k;
-                c.prob = probs[size_t(k)] * (1.0 - total_echo);
+                c.prob = probs[size_t(k)] * (1.0 - total_prior);
                 if (k == echo_pos) c.prob += a1;
                 if (k == echo_pos2) c.prob += a2;
+                if (k == tc_pos) c.prob += tc_a1;
                 b.children.push_back(c);
             }
             if (a1 > 0.0 && echo_pos < 0) {
@@ -599,6 +836,13 @@ public:
                 ec2.cand_idx = -1;
                 ec2.prob = a2;
                 b.children.push_back(ec2);
+            }
+            if (tc_a1 > 0.0 && tc_pos < 0 && tc_tok != vote.token && tc_tok != vote.token2) {
+                Child tc_c;
+                tc_c.token = tc_tok;
+                tc_c.cand_idx = -1;
+                tc_c.prob = tc_a1;
+                b.children.push_back(tc_c);
             }
 
             // Proposal distribution `draw` for T > 0 speculative rejection sampling:
@@ -694,6 +938,88 @@ public:
         return tree;
     }
 
+    // Detect a true coin-flip fork at depth 0 (position 1) from Pass-1 DFlash-2 lattice scores.
+    // Opt-in via NEFON_DF2_DUAL_ROOT=1 (running a second conditioned DFlash-2 pass adds ~4.5 ms,
+    // so only trigger on high-uncertainty coin-flips: top-1 < 0.42 && top-2 >= 0.25 by default).
+    bool check_dual_root_fork(
+        const int32_t* ids, const float* scores, float logit_scale, double temperature,
+        int32_t& out_c0, int32_t& out_c1, int32_t& out_c2,
+        float& out_p0, float& out_p1, bool force_enable = false) const
+    {
+        if (ids == nullptr || scores == nullptr) return false;
+        if (!force_enable) {
+            const char* dr_env = std::getenv("NEFON_DF2_DUAL_ROOT");
+            if (dr_env == nullptr || dr_env[0] == '\0' || dr_env[0] == '0') return false;
+        }
+        double p0_thresh = 0.42;
+        if (const char* et = std::getenv("NEFON_DF2_DUAL_ROOT_P0"); et && et[0]) {
+            p0_thresh = std::clamp(std::atof(et), 0.20, 0.95);
+        }
+        const double cal = (logit_scale > 0.0f) ? std::clamp(2.0 * static_cast<double>(logit_scale), 0.25, 1.0) : 1.0;
+        const double inv_t = ((temperature > 0.0) ? (1.0 / std::max(temperature, 0.25)) : 1.0) * cal;
+        std::array<double, kWide> logits{};
+        double max_l = -1e30;
+        for (int k = 0; k < kWide; ++k) {
+            logits[size_t(k)] = static_cast<double>(scores[k]);
+            max_l = std::max(max_l, logits[size_t(k)]);
+        }
+        std::array<double, kWide> probs{};
+        double psum = 0.0;
+        for (int k = 0; k < kWide; ++k) {
+            probs[size_t(k)] = std::exp((logits[size_t(k)] - max_l) * inv_t);
+            psum += probs[size_t(k)];
+        }
+        if (psum <= 0.0) return false;
+        for (int k = 0; k < kWide; ++k) probs[size_t(k)] /= psum;
+
+        int i0 = 0, i1 = -1, i2 = -1;
+        for (int k = 1; k < kWide; ++k) {
+            if (probs[size_t(k)] > probs[size_t(i0)]) { i2 = i1; i1 = i0; i0 = k; }
+            else if (i1 < 0 || probs[size_t(k)] > probs[size_t(i1)]) { i2 = i1; i1 = k; }
+            else if (i2 < 0 || probs[size_t(k)] > probs[size_t(i2)]) { i2 = k; }
+        }
+        if (i1 < 0 || ids[i0] == ids[i1]) return false;
+        out_c0 = ids[i0];
+        out_c1 = ids[i1];
+        out_c2 = (i2 >= 0 && ids[i2] != out_c0 && ids[i2] != out_c1) ? ids[i2] : out_c0;
+        out_p0 = static_cast<float>(probs[size_t(i0)]);
+        out_p1 = static_cast<float>(probs[size_t(i1)]);
+        return (out_p0 < p0_thresh && out_p1 >= 0.25f);
+    }
+
+    // Build an exact 16-node dual-root conditioned tree:
+    //   node 0     : anchor_tok
+    //   nodes 1..7 : c0 -> b0_cont[0..5] (6 tokens conditioned on [anchor, c0])
+    //   nodes 8..14: c1 -> b1_cont[0..5] (6 tokens conditioned on [anchor, c1])
+    //   node 15    : c2 (3rd root candidate)
+    // 100% lossless on target verify at both T=0 and T>0 (choose_stochastic falls back to exact target dist).
+    MuseDraftTree build_dual_root_tree(
+        int64_t anchor_tok, int32_t c0, int32_t c1, int32_t c2,
+        const int64_t* b0_cont, const int64_t* b1_cont) const
+    {
+        MuseDraftTree tree;
+        tree.nodes.reserve(16);
+        auto add_node = [&](int32_t tok, int32_t parent, int32_t depth, float reach) {
+            MuseDraftTreeNode n;
+            n.token = tok;
+            n.parent = parent;
+            n.depth = depth;
+            n.reach = reach;
+            tree.nodes.push_back(std::move(n));
+        };
+        add_node(static_cast<int32_t>(anchor_tok), -1, 0, 1.0f);
+        add_node(c0, 0, 1, 0.6f);
+        for (int j = 0; j < 6; ++j) {
+            add_node(static_cast<int32_t>(b0_cont[j]), 1 + j, 2 + j, 0.5f);
+        }
+        add_node(c1, 0, 1, 0.3f);
+        for (int j = 0; j < 6; ++j) {
+            add_node(static_cast<int32_t>(b1_cont[j]), 8 + j, 2 + j, 0.25f);
+        }
+        add_node(c2, 0, 1, 0.1f);
+        return tree;
+    }
+
     // Mathematically exact speculative rejection sampling at tree node `at` for T > 0.
     // `target_choices`: normalized target distribution [(tok_id, prob), ...] (e.g. from top-64).
     // Returns the sampled next token (exact target distribution) and updates running entropy `doubt_`.
@@ -768,9 +1094,11 @@ public:
     }
 
     float doubt() const { return doubt_; }
+    float t0_doubt() const { return t0_doubt_; }
 
 private:
     float doubt_ = 0.35f;
+    float t0_doubt_ = 0.35f;
 };
 
 } // namespace muse_glimmer

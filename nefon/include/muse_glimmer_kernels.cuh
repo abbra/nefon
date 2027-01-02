@@ -65,7 +65,7 @@ void launch_mg_rmsnorm_i8(
     float out_scale_mult = 1.0f,
     bool per128 = false);
 
-// FP32 -> Q8_32 (or Q8_128 when per128=true) quantization (H % 32 == 0)
+// FP32 -> Q8_32 (or Q8_128 when per128=true, with optional orthonormal WHT-128 when wht128=true)
 void launch_mg_f32_to_i8(
     const float* x,
     int8_t* out_i8,
@@ -73,7 +73,14 @@ void launch_mg_f32_to_i8(
     float* out_sum,
     int M, int H,
     cudaStream_t stream,
-    bool per128 = false);
+    bool per128 = false,
+    bool wht128 = false);
+
+// In-place orthonormal 128-point FWHT on BF16 [M, H] (H % 128 == 0)
+void launch_mg_fwht128_bf16_inplace(
+    __nv_bfloat16* x,
+    int M, int H,
+    cudaStream_t stream);
 
 // residual[m, d] += x[m, d] * rsqrt(mean(x[m, :]^2) + eps) * w[d]
 void launch_mg_rmsnorm_res_add(
@@ -98,11 +105,11 @@ void launch_mg_rmsnorm_res_add_norm(
 void launch_mg_rmsnorm_res_add_norm_i8(
     float* residual, const float* x, const float* w_post, const float* w_next,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream, bool per128 = false);
+    int M, int H, float eps, cudaStream_t stream, bool per128 = false, bool wht128 = false);
 
 void launch_mg_rmsnorm_res_add_norm_bf16(
     float* residual, const float* x, const float* w_post, const float* w_next,
-    __nv_bfloat16* out_bf16, int M, int H, float eps, cudaStream_t stream);
+    __nv_bfloat16* out_bf16, int M, int H, float eps, cudaStream_t stream, bool wht128 = false);
 
 void launch_mg_rmsnorm_res_add_norm_f16(
     float* residual, const float* x, const float* w_post, const float* w_next,
@@ -527,6 +534,34 @@ void launch_mg_gather_scatter_strided_bytes(
     uint8_t* pool_base, uint8_t* packed_buf,
     int n_slices, size_t slice_stride_bytes, size_t slice_offset_bytes,
     size_t elem_bytes, bool gather, cudaStream_t stream);
+
+// Fixed-Frame FP16 global KV page-key centroid update (D=128).
+// Computes mean K per 128-token page into `d_page_keys[layer, phys_page, hkv, 128]`.
+// When `d_past_len != nullptr` (and `n_pages == 1`), updates page `(*d_past_len >> 7) - 1`
+// dynamically for CUDA/HIP Graph capture.
+void launch_mg_f16_update_page_keys(
+    const __half* k_cache,
+    __half* d_page_keys,
+    const int32_t* d_page_table,
+    int n_layers, size_t layer_kv_stride_elems, size_t layer_pk_stride_elems,
+    int start_page, int n_pages, int n_kv_heads,
+    const int32_t* d_past_len,
+    cudaStream_t stream);
+
+// Fixed-Frame FP16 global sparse page selection (D=128, single-block, Graph-safe).
+// Always pins `[0..anchor_pages)`, `[recalled_lo..recalled_hi)`, the last `tail_pin_pages`
+// full pages, and the active tail page(s) containing `[past_len..past_len+M-1]`.
+// When `total_pages <= topk`, copies `d_page_table` verbatim and sets `*d_out_eff_past = past_len`.
+void launch_mg_ff_select_pages(
+    const float* q,
+    const __half* page_keys,
+    const int32_t* d_page_table,
+    int32_t* d_out_page_table,
+    int32_t* d_out_eff_past,
+    int past_len, const int32_t* d_past_len,
+    int M, int n_q_heads, int n_kv_heads, int topk,
+    int anchor_pages, int recalled_lo, int recalled_hi, int tail_pin_pages,
+    cudaStream_t stream);
 
 } // namespace muse_glimmer
 } // namespace hf

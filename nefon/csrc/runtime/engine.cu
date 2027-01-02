@@ -2499,7 +2499,7 @@ void HyperFoldEngine::clear_mrope_positions() {
 void HyperFoldEngine::append_recent_tokens(const int64_t* toks, int n, bool advance_cursor) {
     if (toks == nullptr || n <= 0) return;
     if (advance_cursor) advance_live_cursor(toks, n);
-    constexpr size_t MAX_KEEP = 65536;
+    constexpr size_t MAX_KEEP = 131072;
     if (static_cast<size_t>(n) >= MAX_KEEP) {
         recent_tokens_.assign(toks + (n - static_cast<int>(MAX_KEEP)), toks + n);
         return;
@@ -2517,7 +2517,7 @@ int HyperFoldEngine::lookup_ngram_draft(int64_t pending_token, int max_k, int64_
     const int64_t p1 = recent_tokens_[L - 1];
     const int64_t p2 = recent_tokens_[L - 2];
     const int64_t p3 = recent_tokens_[L - 3];
-    const int scan_lo = std::max(3, L - 32768);
+    const int scan_lo = std::max(3, L - 131072);
     // High-precision 4-gram suffix match [p3, p2, p1, pending_token] (avoids noisy 3-gram false positives)
     for (int i = L - 3; i >= scan_lo; --i) {
         if (recent_tokens_[i] == pending_token &&
@@ -7086,6 +7086,9 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
                                   cudaMemcpyDeviceToDevice, stream_compute_));
 
     kv_.seq_len += num_accepted;
+    if (weights_.mtp_nanospec.valid()) {
+        weights_.mtp_nanospec.ingest_tokens(verify_tokens, num_accepted, stream_compute_);
+    }
     if (dflash2_.loaded()) {
         dflash2_.ingest_taps(past_before, num_accepted, stream_compute_);
     }
@@ -7452,33 +7455,58 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         HF_CUDA_CHECK(cudaEventRecord(td0, stream_compute_));
     }
 
-    // 1. Parallel 5-layer Block-8 draft -> 7 hidden states [7, 2048] FP16 in d_mixed_
-    dflash2_.forward_block8_hidden(pending_token, kv_.seq_len, d_embed_mapped_, d_mixed_, stream_compute_);
-    // 2. Graph-captured shared target lm_head + topk16 [draft_k, 248320 -> draft_k, 16]
-    bool ran_topk_in_graph = false;
-    if (use_m1_cuda_graph_) {
-        if (graph_df2_head_exec_[draft_k] == nullptr) {
-            cudaGraph_t g = nullptr;
-            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+    // 0. Zero-cost 4-gram prompt-echo fast path (greedy T=0): when recent context (up to 128K)
+    //    contains an exact 4-gram suffix match, verify the echoed continuation directly and skip
+    //    both the 5-layer DFlash-2 forward pass and the 248K lm_head GEMM!
+    static const bool ngram_echo_en = (std::getenv("NEFON_NO_NGRAM_ECHO") == nullptr);
+    int64_t draft_tokens[Qwen4DFlash2::BLOCK_SIZE] = {};
+    int nd = 0;
+    bool used_ngram_echo = false;
+    if (ngram_echo_en && params.temperature <= 1e-5f) {
+        const int n_echo = lookup_ngram_draft(pending_token, draft_k, draft_tokens);
+        if (n_echo >= 2) {
+            nd = n_echo;
+            used_ngram_echo = true;
+        }
+    }
+
+    if (!used_ngram_echo) {
+        // 1. Parallel 5-layer Block-8 draft -> 7 hidden states [7, 2048] FP16 in d_mixed_
+        dflash2_.forward_block8_hidden(pending_token, kv_.seq_len, d_embed_mapped_, d_mixed_, stream_compute_);
+        // 2. Sub-vocab NanoSpec INT8 LM-head (when enabled via NEFON_DF2_NANOSPEC=1) OR
+        //    graph-captured shared target lm_head + topk16 [draft_k, 248320 -> draft_k, 16]
+        bool ran_topk_in_graph = false;
+        if (weights_.mtp_nanospec.valid()) {
+            weights_.mtp_nanospec.ingest_tokens(&pending_token, 1, stream_compute_);
+            launch_mtp_nanospec_topk16(
+                d_mixed_, weights_.lm_head, weights_.mtp_nanospec,
+                dflash2_.cand_ids_buf(), dflash2_.cand_vals_buf(),
+                d_logits_, reinterpret_cast<float*>(d_work_scratch_),
+                draft_k, stream_compute_);
+            ran_topk_in_graph = true;
+        } else if (use_m1_cuda_graph_) {
+            if (graph_df2_head_exec_[draft_k] == nullptr) {
+                cudaGraph_t g = nullptr;
+                HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+                launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
+                                   draft_k, stream_compute_);
+                dflash2_.launch_topk16(d_logits_, ModelConfig::VOCAB_SIZE, draft_k, stream_compute_);
+                HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
+                HF_CUDA_CHECK(cudaGraphInstantiate(&graph_df2_head_exec_[draft_k], g, nullptr, nullptr, 0));
+                HF_CUDA_CHECK(cudaGraphDestroy(g));
+            }
+            HF_CUDA_CHECK(cudaGraphLaunch(graph_df2_head_exec_[draft_k], stream_compute_));
+            ran_topk_in_graph = true;
+        } else {
             launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
                                draft_k, stream_compute_);
-            dflash2_.launch_topk16(d_logits_, ModelConfig::VOCAB_SIZE, draft_k, stream_compute_);
-            HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
-            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_df2_head_exec_[draft_k], g, nullptr, nullptr, 0));
-            HF_CUDA_CHECK(cudaGraphDestroy(g));
         }
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_df2_head_exec_[draft_k], stream_compute_));
-        ran_topk_in_graph = true;
-    } else {
-        launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
-                           draft_k, stream_compute_);
+        // 3. Exact bilinear CandidateSelector lattice walk (top-16/slot, rank-256)
+        nd = dflash2_.select_candidates(
+            pending_token, d_logits_, ModelConfig::VOCAB_SIZE, draft_k,
+            params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_,
+            params.top_p, params.top_k, ran_topk_in_graph);
     }
-    // 3. Exact bilinear CandidateSelector lattice walk (top-16/slot, rank-256)
-    int64_t draft_tokens[Qwen4DFlash2::BLOCK_SIZE] = {};
-    const int nd = dflash2_.select_candidates(
-        pending_token, d_logits_, ModelConfig::VOCAB_SIZE, draft_k,
-        params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_,
-        params.top_p, params.top_k, ran_topk_in_graph);
     if (td1) HF_CUDA_CHECK(cudaEventRecord(td1, stream_compute_));
 
     // 4. Parallel target verify: generalized multi-token 2-branch tree
@@ -7527,7 +7555,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     }();
     const bool kvarn_tree_ok = (kv_.kvarn_mode == kvarn::KVarNMode::OFF) ||
         (kvarn_tree_en && kv_.seq_len >= 128 && ((kv_.seq_len & 127) + tree_max_m < 128));
-    const bool tree_infra_ok = tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
+    const bool tree_infra_ok = !used_ngram_echo && tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
         && kvarn_tree_ok
         && (kv_.seq_len + tree_max_m <= kv_.max_tokens)
         && draft_k >= 2;
@@ -7650,7 +7678,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
 #else
         : 0.0f;
 #endif
-    if (min_verify_yield > 0.0f) {
+    if (!used_ngram_echo && min_verify_yield > 0.0f) {
         const float* confs = dflash2_.last_slot_confs();
         float cum_p = 1.0f;
         float exp_tok = 1.0f;
@@ -7673,6 +7701,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
             SpeculativeAcceptResult res{};
             res.num_accepted_drafts = 0;
             res.num_emitted = 1;
+            res.skipped_to_m1 = true;
             res.emitted_tokens[0] = tok;
             gaad_lite_truncate_emitted(res, stop_token);
             if (tv1) {

@@ -109,6 +109,15 @@ public:
         const std::function<void(int past_len, int chunk_len, const float* d_taps)>& on_chunk,
         float* h_logits_out = nullptr);
 
+    // Fast M=chunk BF16 WMMA prefill dumping BOTH 5-layer hidden taps `[5, chunk, H]` and exact
+    // per-token Top-64 target logits `[chunk, 64]` (used by offline EAGLE-3 distillation dumper).
+    void prefill_with_taps_and_topk64(
+        const int64_t* h_tokens,
+        int num_tokens,
+        float* d_taps_buf,
+        const std::function<void(int past_len, int chunk_len, const float* d_taps,
+                                 const int32_t* h_topk_ids, const float* h_topk_vals)>& on_chunk);
+
     // Single-token decode at `cur_pos_`.
     int32_t decode_step(int64_t token_id, float* h_logits_out = nullptr);
 
@@ -139,10 +148,14 @@ public:
     bool tree_mode() const { return tree_mode_; }
     bool supports_verify_b32() const {
         return !is_exl3_ && !layers_.empty() &&
-               layers_[0].wq.is_q4k_t16 && layers_[0].wgate.is_q4k_t16 &&
-               layers_[0].wk.is_q4k_t16 && layers_[0].wv.is_q4k_t16 &&
-               layers_[0].wo.is_q4k_t16 && layers_[0].ffn_gate.is_q4k_t16 &&
-               layers_[0].ffn_up.is_q4k_t16 && layers_[0].ffn_down.is_q4k_t16 &&
+               (layers_[0].wq.is_q4k_t16 || layers_[0].wq.is_q3_u16) &&
+               (layers_[0].wgate.is_q4k_t16 || layers_[0].wgate.is_q3_u16) &&
+               (layers_[0].wk.is_q4k_t16 || layers_[0].wk.is_q3_u16) &&
+               (layers_[0].wv.is_q4k_t16 || layers_[0].wv.is_q3_u16) &&
+               (layers_[0].wo.is_q4k_t16 || layers_[0].wo.is_q3_u16) &&
+               (layers_[0].ffn_gate.is_q4k_t16 || layers_[0].ffn_gate.is_q3_u16 || layers_[0].ffn_gate.is_q2_u16) &&
+               (layers_[0].ffn_up.is_q4k_t16 || layers_[0].ffn_up.is_q3_u16 || layers_[0].ffn_up.is_q2_u16) &&
+               (layers_[0].ffn_down.is_q4k_t16 || layers_[0].ffn_down.is_q3_u16 || layers_[0].ffn_down.is_q2_u16) &&
                w_output_.is_q4k_t16;
     }
     void commit_tree_slots(
@@ -352,6 +365,8 @@ private:
         bool is_q4k_t16_kmaj = false;
         bool is_q4k_uniform = false;
         bool is_q3_u16  = false;
+        bool is_q2_u16  = false;
+        bool is_wht128  = false;
         bool is_iq_t32  = false;
     };
 
@@ -482,6 +497,15 @@ private:
     float* d_dosa_ff_k_               = nullptr;
     float* d_dosa_ff_v_               = nullptr;
     float* d_dosa_ff_bias_            = nullptr;
+
+    // Fixed-Frame FP16 global sparse page-key centroids & active page table
+    int ff_topk_                      = 0;
+    __half* d_ff_page_keys_           = nullptr; // [num_global_layers, num_global_pages_, HKV, 128]
+    int32_t* d_ff_active_pt_          = nullptr; // [max_pages_per_slot_]
+    int32_t* d_ff_eff_past_           = nullptr; // [1]
+    uint8_t* d_ffn_active_mask_       = nullptr; // [FF / 128] dynamic 128-ch skip mask for ffn_down
+    float ffn_skip_ratio_             = 0.0f;    // opt-in NEFON_FFN_SKIP_RATIO (e.g. 0.15)
+    void refresh_ff_page_keys(int slot, int start_page, int end_page);
 
     // Scratch buffers
     void verify_block_impl(
@@ -635,6 +659,18 @@ private:
     void update_host_prefix_metrics();
     uint8_t* h_dma_bounce_ = nullptr;
     size_t dma_bounce_bytes_ = 0;
+    struct PinnedVerifyStage {
+        int32_t tok_ids[32];
+        int32_t cur_pos;
+        int32_t swa_cur_pos;
+        uint32_t tree_mask[32];
+        int32_t tree_depth[32];
+        int32_t tree_slots[32];
+        int32_t argmax[32];
+        int32_t topk_ids[32 * 64];
+        float   topk_vals[32 * 64];
+    };
+    PinnedVerifyStage* h_pinned_verify_ = nullptr;
     void dma_transfer_paged(
         uint8_t* pool_base, uint8_t* host_buf,
         const int32_t* d_page_ids, int n_layers, int n_pages,

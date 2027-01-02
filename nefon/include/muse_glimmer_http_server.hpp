@@ -5,6 +5,7 @@
 #include "muse_glimmer_chat.hpp"
 #include "muse_draft_tree.hpp"
 #include "muse_glimmer_dflash2.cuh"
+#include "muse_glimmer_eagle3.cuh"
 #include "muse_glimmer_engine.hpp"
 #include "muse_glimmer_mtp1.cuh"
 #include "muse_glimmer_vision.hpp"
@@ -79,7 +80,8 @@ public:
                           const ServerConfig& cfg,
                           MuseGlimmerDFlash2* dflash = nullptr,
                           MuseGlimmerMtp1* mtp1 = nullptr,
-                          MuseGlimmerVisionTower* vision = nullptr);
+                          MuseGlimmerVisionTower* vision = nullptr,
+                          MuseGlimmerEagle3* eagle3 = nullptr);
     ~MuseGlimmerHttpServer();
 
     void run();
@@ -133,6 +135,7 @@ private:
     const MuseGlimmerTokenizer& tok_;
     ServerConfig cfg_;
     MuseGlimmerDFlash2* dflash_ = nullptr;
+    MuseGlimmerEagle3* eagle3_ = nullptr;
     MuseGlimmerMtp1* mtp1_ = nullptr;
     MuseGlimmerVisionTower* vision_ = nullptr;
     struct VisionCacheEntry {
