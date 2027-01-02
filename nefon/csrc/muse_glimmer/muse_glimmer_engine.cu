@@ -3677,13 +3677,16 @@ void MuseGlimmerEngine::forward_layer_impl(
         if (ensure_pages && !lw.is_swa) ensure_slot_pages(slot_id, past_len + M);
         if (do_prof) cudaEventRecord(ev1, stream_);
 
-        if (is_batched) {
-            launch_mg_q_norm_rope_batched(d_q_, lw.q_norm, layer_d_batch_pos, M, HQ, theta,
-                                          cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_);
-        } else {
-            launch_mg_q_norm_rope(d_q_, lw.q_norm, layer_past_len, M, HQ, D, cfg_.rope_dim, theta,
-                                  cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_, layer_d_past_len,
-                                  verify_tree_active_ ? d_tree_depth_ : nullptr);
+        const bool fp16_kv_path = !(!lw.is_swa && use_kvarn_global_) && !(!lw.is_swa && kv_int8_);
+        if (!fp16_kv_path) {
+            if (is_batched) {
+                launch_mg_q_norm_rope_batched(d_q_, lw.q_norm, layer_d_batch_pos, M, HQ, theta,
+                                              cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_);
+            } else {
+                launch_mg_q_norm_rope(d_q_, lw.q_norm, layer_past_len, M, HQ, D, cfg_.rope_dim, theta,
+                                      cfg_.rms_norm_eps, apply_rope, rope_neox_, stream_, layer_d_past_len,
+                                      verify_tree_active_ ? d_tree_depth_ : nullptr);
+            }
         }
         if (!lw.is_swa && use_kvarn_global_) {
             const int v_bits = (kvarn_mode_ == kvarn::KVarNMode::K4V2) ? 2 : 4;
@@ -4027,10 +4030,10 @@ void MuseGlimmerEngine::forward_layer_impl(
             __half* v_cache = (lw.is_swa ? d_swa_v_cache_ : d_global_v_cache_) + size_t(lw.cache_ord) * layer_stride + s_kv_off;
 
             if (is_batched) {
-                launch_mg_kv_norm_rope_store_batched(d_k_, d_v_, lw.k_norm, k_cache, v_cache,
-                                                     layer_d_batch_pos, d_batch_slots_, slot_kv_stride,
-                                                     M, HKV, theta, cfg_.rms_norm_eps, apply_rope, rope_neox_,
-                                                     cache_cap, stream_, page_table, page_table_stride);
+                launch_mg_qkv_norm_rope_store_batched(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm, k_cache, v_cache,
+                                                      layer_d_batch_pos, d_batch_slots_, slot_kv_stride,
+                                                      M, HQ, HKV, theta, cfg_.rms_norm_eps, apply_rope, rope_neox_,
+                                                      cache_cap, stream_, page_table, page_table_stride);
                 const bool wo_iq = (!is_exl3_ && M >= 2 && (QD & 255) == 0 &&
                                     std::getenv("NEFON_NO_Q8IN") == nullptr &&
                                     ggml_q::supports_iq_linear_q8_in(lw.wo.type));
@@ -4076,10 +4079,11 @@ void MuseGlimmerEngine::forward_layer_impl(
                                             slot_has_photon_bias_[size_t(slot_id)] != 0u)))
                                              ? d_global_kv_logit_bias_
                                              : nullptr;
-                launch_mg_kv_norm_rope_store(d_k_, d_v_, lw.k_norm, k_cache, v_cache, layer_past_len, M, HKV, D,
-                                             cfg_.rope_dim, theta, cfg_.rms_norm_eps, apply_rope, rope_neox_,
-                                             cache_cap, stream_, layer_d_past_len, page_table,
-                                             verify_tree_active_ ? d_tree_depth_ : nullptr);
+                launch_mg_qkv_norm_rope_store(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm, k_cache, v_cache,
+                                              layer_past_len, M, HQ, HKV, D, cfg_.rope_dim, theta,
+                                              cfg_.rms_norm_eps, apply_rope, rope_neox_, cache_cap, stream_,
+                                              layer_d_past_len, page_table,
+                                              verify_tree_active_ ? d_tree_depth_ : nullptr);
 
                 if (M > 1 && HQ / HKV == 16 && D == 128) {
                     const bool wo_iq = (!is_exl3_ && !use_iq_bf16_prefill && M >= 2 && (QD & 255) == 0 &&

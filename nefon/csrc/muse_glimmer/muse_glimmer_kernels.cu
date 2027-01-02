@@ -602,6 +602,134 @@ void mg_kv_norm_rope_store_d128_kernel(
     reinterpret_cast<uint2*>(v_cache + dst_off)[lane] = pack_h4(vv);
 }
 
+// Fused 1-warp-per-head D=128 Q-norm+RoPE + KV-norm+RoPE+FP16 store (zero intra-warp divergence).
+// Warps [0 .. M*n_q_heads) handle Q; warps [M*n_q_heads .. M*(n_q_heads+n_kv_heads)) handle K/V.
+__global__ __launch_bounds__(128)
+void mg_qkv_norm_rope_store_d128_kernel(
+    float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    __half* __restrict__ k_cache,
+    __half* __restrict__ v_cache,
+    int past_len_arg, const int32_t* __restrict__ d_past_len,
+    int M, int n_q_heads, int n_kv_heads, float rope_theta, float eps,
+    bool apply_rope, bool neox, int cache_capacity,
+    const int32_t* __restrict__ d_batch_pos = nullptr,
+    const int32_t* __restrict__ d_batch_slots = nullptr,
+    size_t slot_kv_stride = 0,
+    const int32_t* __restrict__ d_page_table = nullptr,
+    int page_table_stride = 0,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
+{
+    const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int q_warps = M * n_q_heads;
+    const int kv_warps = M * n_kv_heads;
+    if (warp_global >= q_warps + kv_warps) return;
+
+    auto apply_rope_f4 = [&](float4& vec, int pos_int) {
+        const float pos = float(pos_int);
+        if (!neox) {
+            const float f0 = powf(rope_theta, -2.0f * float(lane * 2 + 0) / 128.0f);
+            const float f1 = powf(rope_theta, -2.0f * float(lane * 2 + 1) / 128.0f);
+            float s0, c0, s1, c1;
+            sincosf(pos * f0, &s0, &c0);
+            sincosf(pos * f1, &s1, &c1);
+            const float vx = vec.x, vy = vec.y, vz = vec.z, vw = vec.w;
+            vec.x = vx * c0 - vy * s0;
+            vec.y = vy * c0 + vx * s0;
+            vec.z = vz * c1 - vw * s1;
+            vec.w = vw * c1 + vz * s1;
+        } else {
+            const int half_lane = lane & 15;
+            const bool second = (lane >= 16);
+            const float4 peer = {
+                __shfl_xor_sync(0xFFFFFFFFu, vec.x, 16),
+                __shfl_xor_sync(0xFFFFFFFFu, vec.y, 16),
+                __shfl_xor_sync(0xFFFFFFFFu, vec.z, 16),
+                __shfl_xor_sync(0xFFFFFFFFu, vec.w, 16)
+            };
+            auto rot = [&](float a, float b, int idx) -> float {
+                const float freq = powf(rope_theta, -2.0f * float(idx) / 128.0f);
+                float sn, cs;
+                sincosf(pos * freq, &sn, &cs);
+                return second ? (a * cs + b * sn) : (a * cs - b * sn);
+            };
+            vec.x = rot(vec.x, peer.x, half_lane * 4 + 0);
+            vec.y = rot(vec.y, peer.y, half_lane * 4 + 1);
+            vec.z = rot(vec.z, peer.z, half_lane * 4 + 2);
+            vec.w = rot(vec.w, peer.w, half_lane * 4 + 3);
+        }
+    };
+
+    if (warp_global < q_warps) {
+        const int m = warp_global / n_q_heads;
+        const int q_pos_int = d_batch_pos ? d_batch_pos[m] : ((d_past_len ? *d_past_len : past_len_arg) + (d_tree_depth ? d_tree_depth[m] : m));
+        float4* q4 = reinterpret_cast<float4*>(q + size_t(warp_global) * 128);
+        float4 vec = q4[lane];
+        if (q_norm != nullptr) {
+            const float4 w = reinterpret_cast<const float4*>(q_norm)[lane];
+            float sq = vec.x * vec.x + vec.y * vec.y + vec.z * vec.z + vec.w * vec.w;
+            sq = warp_reduce_sum32(sq);
+            const float inv = rsqrtf(__shfl_sync(0xFFFFFFFFu, sq, 0) / 128.0f + eps);
+            vec.x *= inv * w.x;
+            vec.y *= inv * w.y;
+            vec.z *= inv * w.z;
+            vec.w *= inv * w.w;
+        }
+        if (apply_rope) apply_rope_f4(vec, q_pos_int);
+        q4[lane] = vec;
+        return;
+    }
+
+    const int kv_idx = warp_global - q_warps;
+    const int m = kv_idx / n_kv_heads;
+    const int h = kv_idx - m * n_kv_heads;
+    const int base_pos_int = d_past_len ? *d_past_len : past_len_arg;
+    const int k_pos_int = d_batch_pos ? d_batch_pos[m] : (base_pos_int + (d_tree_depth ? d_tree_depth[m] : m));
+    const int slot_pos_int = d_batch_pos ? d_batch_pos[m] : (base_pos_int + m);
+    const int32_t* pt = d_page_table;
+    if (d_batch_slots != nullptr) {
+        const size_t b_slot = size_t(d_batch_slots[m]);
+        if (d_page_table != nullptr) {
+            pt = d_page_table + b_slot * size_t(page_table_stride);
+        } else {
+            const size_t s_off = b_slot * slot_kv_stride;
+            k_cache += s_off;
+            v_cache += s_off;
+        }
+    }
+
+    float4 kv = reinterpret_cast<const float4*>(k + size_t(kv_idx) * 128)[lane];
+    const float4 vv = reinterpret_cast<const float4*>(v + size_t(kv_idx) * 128)[lane];
+    if (k_norm != nullptr) {
+        const float4 w = reinterpret_cast<const float4*>(k_norm)[lane];
+        float sq = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+        sq = warp_reduce_sum32(sq);
+        const float inv = rsqrtf(__shfl_sync(0xFFFFFFFFu, sq, 0) / 128.0f + eps);
+        kv.x *= inv * w.x;
+        kv.y *= inv * w.y;
+        kv.z *= inv * w.z;
+        kv.w *= inv * w.w;
+    }
+    if (apply_rope) apply_rope_f4(kv, k_pos_int);
+
+    const int slot = mg_kv_slot_index(slot_pos_int, cache_capacity, pt);
+    const size_t dst_off = (size_t(slot) * size_t(n_kv_heads) + size_t(h)) * 128;
+    auto pack_h4 = [](const float4& f) -> uint2 {
+        const __half2 h0 = __halves2half2(__float2half(f.x), __float2half(f.y));
+        const __half2 h1 = __halves2half2(__float2half(f.z), __float2half(f.w));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&h0);
+        u.y = *reinterpret_cast<const uint32_t*>(&h1);
+        return u;
+    };
+    reinterpret_cast<uint2*>(k_cache + dst_off)[lane] = pack_h4(kv);
+    reinterpret_cast<uint2*>(v_cache + dst_off)[lane] = pack_h4(vv);
+}
+
 __global__ __launch_bounds__(256)
 void mg_q_norm_rope_kernel(
     float* __restrict__ q,
@@ -1601,6 +1729,29 @@ void launch_mg_kv_norm_rope_store(
     mg_kv_norm_rope_store_kernel<<<grid, 256, 0, stream>>>(
         k, v, k_norm, k_cache, v_cache, past_len, d_past_len, M, n_kv_heads, head_dim,
         rope_dim, rope_theta, eps, apply_rope, neox, cache_capacity, d_page_table);
+}
+
+void launch_mg_qkv_norm_rope_store(
+    float* q, const float* k, const float* v,
+    const float* q_norm, const float* k_norm,
+    __half* k_cache, __half* v_cache,
+    int past_len, int M, int n_q_heads, int n_kv_heads, int head_dim,
+    int rope_dim, float rope_theta, float eps,
+    bool apply_rope, bool neox, int cache_capacity, cudaStream_t stream,
+    const int32_t* d_past_len, const int32_t* d_page_table,
+    const int32_t* d_tree_depth)
+{
+    if (M <= 0) return;
+    if (head_dim == 128 && rope_dim == 128 && std::getenv("NEFON_NO_FUSED_QKV_ROPE") == nullptr) {
+        const int warps = M * (n_q_heads + n_kv_heads);
+        mg_qkv_norm_rope_store_d128_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
+            q, k, v, q_norm, k_norm, k_cache, v_cache, past_len, d_past_len,
+            M, n_q_heads, n_kv_heads, rope_theta, eps, apply_rope, neox, cache_capacity,
+            nullptr, nullptr, 0, d_page_table, 0, d_tree_depth);
+        return;
+    }
+    launch_mg_q_norm_rope(q, q_norm, past_len, M, n_q_heads, head_dim, rope_dim, rope_theta, eps, apply_rope, neox, stream, d_past_len, d_tree_depth);
+    launch_mg_kv_norm_rope_store(k, v, k_norm, k_cache, v_cache, past_len, M, n_kv_heads, head_dim, rope_dim, rope_theta, eps, apply_rope, neox, cache_capacity, stream, d_past_len, d_page_table, d_tree_depth);
 }
 
 __global__ __launch_bounds__(128)
@@ -4227,6 +4378,30 @@ void launch_mg_kv_norm_rope_store_batched(
         k, v, k_norm, k_cache, v_cache, 0, nullptr,
         M, n_kv_heads, rope_theta, eps, apply_rope, neox, cache_capacity,
         d_batch_pos, d_batch_slots, slot_kv_stride, d_page_table, page_table_stride);
+}
+
+void launch_mg_qkv_norm_rope_store_batched(
+    float* q, const float* k, const float* v,
+    const float* q_norm, const float* k_norm,
+    __half* k_cache, __half* v_cache,
+    const int32_t* d_batch_pos, const int32_t* d_batch_slots, size_t slot_kv_stride,
+    int M, int n_q_heads, int n_kv_heads, float rope_theta, float eps,
+    bool apply_rope, bool neox, int cache_capacity, cudaStream_t stream,
+    const int32_t* d_page_table, int page_table_stride)
+{
+    if (M <= 0) return;
+    if (std::getenv("NEFON_NO_FUSED_QKV_ROPE") == nullptr) {
+        const int warps = M * (n_q_heads + n_kv_heads);
+        mg_qkv_norm_rope_store_d128_kernel<<<(warps + 3) / 4, 128, 0, stream>>>(
+            q, k, v, q_norm, k_norm, k_cache, v_cache, 0, nullptr,
+            M, n_q_heads, n_kv_heads, rope_theta, eps, apply_rope, neox, cache_capacity,
+            d_batch_pos, d_batch_slots, slot_kv_stride, d_page_table, page_table_stride);
+        return;
+    }
+    launch_mg_q_norm_rope_batched(q, q_norm, d_batch_pos, M, n_q_heads, rope_theta, eps, apply_rope, neox, stream);
+    launch_mg_kv_norm_rope_store_batched(k, v, k_norm, k_cache, v_cache, d_batch_pos, d_batch_slots, slot_kv_stride,
+                                         M, n_kv_heads, rope_theta, eps, apply_rope, neox, cache_capacity, stream,
+                                         d_page_table, page_table_stride);
 }
 
 void launch_mg_kv_norm_rope_store_batched_i8(
