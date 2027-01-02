@@ -1131,12 +1131,23 @@ inline MediaOmitAlignment find_media_omission_suffix_alignment(
 // - Period 1: >= 12 identical tokens in a row (avoids false positives on normal indentation)
 // - Period 2: >= 10 alternating tokens (5 full cycles, e.g. `.\n\n` x 5)
 // - Period 3..16: >= 4 full identical cycles and >= 20 total tokens
+// Generalized degenerate periodic token-loop detector (periods 1..16).
+// Thresholds are set high enough that valid code literals (e.g. 6-tuples like
+// `(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)` where BPE splits `"0.0, "` into 5 tokens,
+// 16-element zero/hex arrays, markdown tables, ASCII dividers, or repeated
+// boilerplate lines) never false-trigger mid-tool-call or mid-thought, while
+// genuine degenerate loops still terminate promptly.
+// Runtime opt-out: NEFON_NO_REPEAT_LOOP_BREAK=1.
 template <typename IntT>
 inline bool has_token_repeat_loop_impl(const IntT* ids, size_t n) {
-    if (n < 10) return false;
+    static const bool disabled = []() {
+        const char* s = std::getenv("NEFON_NO_REPEAT_LOOP_BREAK");
+        return (s != nullptr) && (std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0);
+    }();
+    if (disabled || n < 64) return false;
     for (size_t p = 1; p <= 16; ++p) {
         if (p == 2 && ids[n - 1] == ids[n - 2]) continue;
-        const size_t need = (p == 1) ? 12 : ((p == 2) ? 10 : std::max<size_t>(20, p * 4));
+        const size_t need = (p <= 2) ? 64 : std::max<size_t>(96, p * 8);
         if (n < need) continue;
         bool ok = true;
         for (size_t k = p; k < need; ++k) {
