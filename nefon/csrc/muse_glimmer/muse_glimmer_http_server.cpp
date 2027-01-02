@@ -1122,6 +1122,9 @@ void MuseGlimmerHttpServer::batch_loop() {
         MuseDraftPlanner planner;
         uint64_t planner_rid = 0;
         int mtp_hidden_row = -1;
+        double df2_ema_acc = 2.5;
+        int df2_last_acc = 0;
+        bool adaptive_b16 = true;
     };
     std::vector<ActiveSlot> slots(static_cast<size_t>(max_slots));
     if (draft_corpus_) {
@@ -2696,9 +2699,28 @@ void MuseGlimmerHttpServer::batch_loop() {
             auto& as = slots[static_cast<size_t>(solo_s)];
             const auto& p = *as.req->params;
             const int B_df2 = dflash_->block_size();
+            const char* env_verify_b = std::getenv("NEFON_MUSE_VERIFY_B");
+            const bool has_explicit_verify_b = (env_verify_b && env_verify_b[0] != '\0');
+            const bool adaptive_verify_b = (!has_explicit_verify_b &&
+                                            std::getenv("NEFON_NO_ADAPTIVE_VERIFY_B") == nullptr &&
+                                            (std::getenv("NEFON_ADAPTIVE_VERIFY_B") != nullptr ||
+                                             []() {
+                                                 static const bool v = []() {
+                                                     int dev = 0;
+                                                     cudaDeviceProp prop{};
+                                                     if (cudaGetDevice(&dev) == cudaSuccess &&
+                                                         cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                                                         return (prop.integrated != 0 &&
+                                                                 prop.multiProcessorCount > 0 &&
+                                                                 prop.multiProcessorCount <= 16);
+                                                     }
+                                                     return false;
+                                                 }();
+                                                 return v;
+                                             }()));
             const int max_tree_B = [&]() {
-                if (const char* eb = std::getenv("NEFON_MUSE_VERIFY_B"); eb && eb[0] != '\0') {
-                    const int v = std::atoi(eb);
+                if (has_explicit_verify_b) {
+                    const int v = std::atoi(env_verify_b);
                     if (v <= 8) return std::min(B_df2, 8);
                     if (v <= 16) return B_df2;
                     if (v >= 32) return (B_df2 == 16 && engine_.supports_verify_b32()) ? 32 : B_df2;
@@ -2706,8 +2728,8 @@ void MuseGlimmerHttpServer::batch_loop() {
                 return B_df2;
             }();
             const int max_ngram_B = [&]() {
-                if (const char* eb = std::getenv("NEFON_MUSE_VERIFY_B"); eb && eb[0] != '\0' && std::atoi(eb) <= 16) {
-                    return std::min(B_df2, std::max(8, std::atoi(eb)));
+                if (has_explicit_verify_b && std::atoi(env_verify_b) <= 16) {
+                    return std::min(B_df2, std::max(8, std::atoi(env_verify_b)));
                 }
                 return (B_df2 == 16 && engine_.supports_verify_b32()) ? 32 : B_df2;
             }();
@@ -2769,17 +2791,21 @@ void MuseGlimmerHttpServer::batch_loop() {
                         const bool kvarn_fits_16 = (!engine_.use_kvarn_global() || ((base_pos & 127) + 16 < 128));
                         const bool kvarn_fits_8  = (!engine_.use_kvarn_global() || ((base_pos & 127) + 8 < 128));
                         const bool want_tree_b32 = (max_tree_B >= 32) && want_ngram_b32;
-                        const int tree_cap = want_tree_b32 ? 32 : ((max_tree_B >= 16 && kvarn_fits_16) ? 16 : 8);
-                        int verify_B = B_df2;
+                        const bool eff_cap_8 = adaptive_verify_b && !as.adaptive_b16;
+                        const int eff_max_tree_B = eff_cap_8 ? std::min(max_tree_B, 8) : max_tree_B;
+                        const int tree_cap = (want_tree_b32 && !eff_cap_8) ? 32 : ((eff_max_tree_B >= 16 && kvarn_fits_16) ? 16 : 8);
+                        const int ngram_B = std::min(B_df2, max_ngram_B);
+                        const int ngram_min_avail = std::min(8, ngram_B);
+                        int verify_B = std::min(B_df2, eff_max_tree_B);
                         bool ngram_hit = false;
                         if (use_df2_ngram) {
                             const int b32_req_len = as.ngram.has_streak() ? 4 : 6;
                             if (want_ngram_b32 && as.ngram.try_match_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, b32_req_len)) {
                                 ngram_hit = true;
                                 verify_B = 32;
-                            } else if (as.ngram.try_match_fastpath(as.next_tok, B_df2, draft_block, /*min_avail=*/8, 4)) {
+                            } else if (as.ngram.try_match_fastpath(as.next_tok, ngram_B, draft_block, ngram_min_avail, 4)) {
                                 ngram_hit = true;
-                                verify_B = B_df2;
+                                verify_B = ngram_B;
                             }
                         }
                         if (!ngram_hit && draft_corpus_ && df2_greedy) {
@@ -2791,9 +2817,9 @@ void MuseGlimmerHttpServer::batch_loop() {
                             if (want_ngram_b32 && as.planner.echo.try_corpus_fastpath(as.next_tok, 32, draft_block, /*min_avail=*/16, /*min_match=*/8)) {
                                 ngram_hit = true;
                                 verify_B = 32;
-                            } else if (as.planner.echo.try_corpus_fastpath(as.next_tok, B_df2, draft_block, /*min_avail=*/8, /*min_match=*/6)) {
+                            } else if (as.planner.echo.try_corpus_fastpath(as.next_tok, ngram_B, draft_block, ngram_min_avail, /*min_match=*/6)) {
                                 ngram_hit = true;
-                                verify_B = B_df2;
+                                verify_B = ngram_B;
                             }
                         }
                         const bool can_tree = (B_df2 == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
@@ -3088,7 +3114,12 @@ void MuseGlimmerHttpServer::batch_loop() {
                         if (ngram_hit) as.ngram.note_fastpath_result(k_acc);
                         else as.ngram.note_non_fastpath();
                         ++as.req->res.spec_steps;
-                        as.req->res.spec_accepted += static_cast<uint64_t>(k_acc - 1);
+                        const int acc_draft = std::max(0, k_acc - 1);
+                        as.req->res.spec_accepted += static_cast<uint64_t>(acc_draft);
+                        as.df2_last_acc = acc_draft;
+                        as.df2_ema_acc = 0.85 * as.df2_ema_acc + 0.15 * double(acc_draft);
+                        if (acc_draft >= 6) as.adaptive_b16 = true;
+                        else if (acc_draft <= 4) as.adaptive_b16 = false;
 
                         if (stopped) {
                             finish_slot(solo_s, stop_reason, stop_seq, stop_aborted);
@@ -4281,9 +4312,28 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     bool df2_fallback_m1 = false;
     if (use_df2 && limit > 1) {
         const int B = dflash_->block_size();
+        const char* env_verify_b = std::getenv("NEFON_MUSE_VERIFY_B");
+        const bool has_explicit_verify_b = (env_verify_b && env_verify_b[0] != '\0');
+        const bool adaptive_verify_b = (!has_explicit_verify_b &&
+                                        std::getenv("NEFON_NO_ADAPTIVE_VERIFY_B") == nullptr &&
+                                        (std::getenv("NEFON_ADAPTIVE_VERIFY_B") != nullptr ||
+                                         []() {
+                                             static const bool v = []() {
+                                                 int dev = 0;
+                                                 cudaDeviceProp prop{};
+                                                 if (cudaGetDevice(&dev) == cudaSuccess &&
+                                                     cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                                                     return (prop.integrated != 0 &&
+                                                             prop.multiProcessorCount > 0 &&
+                                                             prop.multiProcessorCount <= 16);
+                                                 }
+                                                 return false;
+                                             }();
+                                             return v;
+                                         }()));
         const int max_tree_B = [&]() {
-            if (const char* eb = std::getenv("NEFON_MUSE_VERIFY_B"); eb && eb[0] != '\0') {
-                const int v = std::atoi(eb);
+            if (has_explicit_verify_b) {
+                const int v = std::atoi(env_verify_b);
                 if (v <= 8) return std::min(B, 8);
                 if (v <= 16) return B;
                 if (v >= 32) return (B == 16 && engine_.supports_verify_b32()) ? 32 : B;
@@ -4291,8 +4341,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             return B;
         }();
         const int max_ngram_B = [&]() {
-            if (const char* eb = std::getenv("NEFON_MUSE_VERIFY_B"); eb && eb[0] != '\0' && std::atoi(eb) <= 16) {
-                return std::min(B, std::max(8, std::atoi(eb)));
+            if (has_explicit_verify_b && std::atoi(env_verify_b) <= 16) {
+                return std::min(B, std::max(8, std::atoi(env_verify_b)));
             }
             return (B == 16 && engine_.supports_verify_b32()) ? 32 : B;
         }();
@@ -4329,6 +4379,19 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         }
         double dbg_draft_ms = 0.0, dbg_verify_ms = 0.0, dbg_accept_ms = 0.0;
         int mtp_hidden_row = -1;
+        const bool df2_adaptive_enabled = []() {
+            const char* s = std::getenv("NEFON_DF2_ADAPTIVE");
+            if (s && s[0] != '\0') return std::atoi(s) != 0;
+            return true;
+        }();
+        const double df2_adaptive_min_acc = []() {
+            const char* s = std::getenv("NEFON_DF2_ADAPTIVE_MIN_ACC");
+            if (s && s[0] != '\0') return std::max(0.0, std::atof(s));
+            return 0.45;
+        }();
+        double df2_ema_acc = 1.5;
+        int df2_low_ema_streak = 0;
+        bool adaptive_b16 = true;
 
         while (static_cast<int>(res.gen_ids.size()) < limit) {
             if (tok_.is_stop_token(next_tok)) {
@@ -4357,26 +4420,30 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const bool kvarn_fits_16 = (!engine_.use_kvarn_global() || ((base_pos & 127) + 16 < 128));
             const bool kvarn_fits_8  = (!engine_.use_kvarn_global() || ((base_pos & 127) + 8 < 128));
             const bool want_tree_b32 = (max_tree_B >= 32) && want_ngram_b32;
-            const int tree_cap = want_tree_b32 ? 32 : ((max_tree_B >= 16 && kvarn_fits_16) ? 16 : 8);
-            int verify_B = B;
+            const bool eff_cap_8 = adaptive_verify_b && !adaptive_b16;
+            const int eff_max_tree_B = eff_cap_8 ? std::min(max_tree_B, 8) : max_tree_B;
+            const int tree_cap = (want_tree_b32 && !eff_cap_8) ? 32 : ((eff_max_tree_B >= 16 && kvarn_fits_16) ? 16 : 8);
+            const int ngram_B = std::min(B, max_ngram_B);
+            const int ngram_min_avail = std::min(8, ngram_B);
+            int verify_B = std::min(B, eff_max_tree_B);
             bool ngram_hit = false;
             if (use_ngram) {
                 const int b32_req_len = ngram.has_streak() ? 4 : 6;
                 if (want_ngram_b32 && ngram.try_match_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, b32_req_len)) {
                     ngram_hit = true;
                     verify_B = 32;
-                } else if (ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8, 4)) {
+                } else if (ngram.try_match_fastpath(next_tok, ngram_B, draft_block.data(), ngram_min_avail, 4)) {
                     ngram_hit = true;
-                    verify_B = B;
+                    verify_B = ngram_B;
                 }
             }
             if (!ngram_hit && draft_corpus_ && greedy) {
                 if (want_ngram_b32 && planner.echo.try_corpus_fastpath(next_tok, 32, draft_block.data(), /*min_avail=*/16, /*min_match=*/8)) {
                     ngram_hit = true;
                     verify_B = 32;
-                } else if (planner.echo.try_corpus_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8, /*min_match=*/6)) {
+                } else if (planner.echo.try_corpus_fastpath(next_tok, ngram_B, draft_block.data(), ngram_min_avail, /*min_match=*/6)) {
                     ngram_hit = true;
-                    verify_B = B;
+                    verify_B = ngram_B;
                 }
             }
             const bool can_tree = (B == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
@@ -4448,13 +4515,17 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             }
             engine_.set_tree_mode(false);
             const auto td2 = std::chrono::steady_clock::now();
+            const double step_draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+            const double step_verify_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
             if (df2_dbg) {
-                dbg_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
-                dbg_verify_ms += std::chrono::duration<double, std::milli>(td2 - td1).count();
+                dbg_draft_ms += step_draft_ms;
+                dbg_verify_ms += step_verify_ms;
             }
             ++res.spec_steps;
-            if (res.spec_steps <= 2 && std::getenv("NEFON_DF2_DEBUG") != nullptr) {
-                std::fprintf(stderr, "[DF2 step=%llu] draft:", (unsigned long long)res.spec_steps);
+            if (df2_dbg && res.spec_steps <= 8) {
+                std::fprintf(stderr, "[DF2 step=%llu B=%d tree=%d pos=%d draft=%.1fms verify=%.1fms] draft:",
+                             (unsigned long long)res.spec_steps, verify_B, used_dyn_tree ? 2 : (can_tree ? 1 : 0),
+                             base_pos, step_draft_ms, step_verify_ms);
                 for (int j = 0; j < 6; ++j) std::fprintf(stderr, " %lld", (long long)draft_block[j]);
                 std::fprintf(stderr, " | target:");
                 for (int j = 0; j < 5; ++j) std::fprintf(stderr, " %d", argmax_all[j]);
@@ -4728,9 +4799,18 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 pending_lp = std::move(bonus_lp);
                 has_pending_lp = true;
             }
-            if (B >= 8 && res.spec_steps >= 6 &&
-                double(res.spec_accepted) < 0.4 * double(res.spec_steps) &&
-                std::getenv("NEFON_DF2_ADAPTIVE") != nullptr) {
+            const int acc_draft = std::max(0, k_acc - 1);
+            df2_ema_acc = 0.85 * df2_ema_acc + 0.15 * double(acc_draft);
+            if (acc_draft >= 6) adaptive_b16 = true;
+            else if (acc_draft <= 4) adaptive_b16 = false;
+            if (df2_ema_acc < df2_adaptive_min_acc) {
+                ++df2_low_ema_streak;
+            } else {
+                df2_low_ema_streak = 0;
+            }
+            if (B >= 8 && res.spec_steps >= 8 &&
+                df2_adaptive_enabled &&
+                df2_low_ema_streak >= 4) {
                 df2_fallback_m1 = true;
                 break;
             }
